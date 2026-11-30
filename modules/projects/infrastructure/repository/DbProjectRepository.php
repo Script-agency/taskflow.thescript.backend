@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\infrastructure\repository;
 
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\IdRange;
 use core\domain\valueObject\UserId;
 use DateTimeImmutable;
@@ -29,6 +30,34 @@ class DbProjectRepository implements IProjectRepository
     public function __construct(Connection $db)
     {
         $this->db = $db;
+    }
+
+    private const SORTABLE_FIELDS = ['id', 'name', 'type', 'created_at', 'updated_at'];
+    private const DEFAULT_ORDER = ['id' => SORT_ASC];
+
+    /**
+     * "name,-created_at" => ['name' => SORT_ASC, 'created_at' => SORT_DESC]
+     * TODO: переделать
+     * @throws ValidationException
+     */
+    private function parseOrderBy(?string $raw): array
+    {
+        if ($raw === null || $raw === '') {
+            return self::DEFAULT_ORDER;
+        }
+
+        $order = [];
+        foreach (explode(',', $raw) as $part) {
+            $part = trim($part);
+            $desc = str_starts_with($part, '-');
+            $field = ltrim($part, '-');
+
+            if (!in_array($field, self::SORTABLE_FIELDS, true)) {
+                throw new ValidationException("Cannot sort by field: {$field}");
+            }
+            $order[$field] = $desc ? SORT_DESC : SORT_ASC;
+        }
+        return $order;
     }
 
     /**
@@ -67,6 +96,9 @@ class DbProjectRepository implements IProjectRepository
         return array_map([$this, 'mapARToEntity'], $ars);
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function findByUserWithFilters(UserId $userId, ProjectFiltersDto $filters): array
     {
         // Проекты, где пользователь владелец ИЛИ участник
@@ -82,7 +114,7 @@ class DbProjectRepository implements IProjectRepository
             ]);
 
         $this->applyFilters($query, $filters);
-        $query->orderBy($filters->orderBy ?? ['id' => SORT_ASC]);
+        $query->orderBy($this->parseOrderBy($filters->orderBy));
         $query->limit($filters->limit)->offset($filters->offset);
         return array_map([$this, 'mapARToEntity'], $query->all());
     }
