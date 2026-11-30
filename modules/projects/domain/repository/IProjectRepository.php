@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace modules\projects\domain\repository;
 
 use core\domain\valueObject\UserId;
+use modules\projects\application\dto\ProjectFiltersDto;
 use modules\projects\domain\entity\Project;
 use modules\projects\domain\valueObject\ProjectId;
 
@@ -22,7 +23,7 @@ interface IProjectRepository
     /**
      * @return Project[]
      */
-    public function findByUser(UserId $userId): array; // проекты, где пользователь участник (включая владельца)
+    public function findByUserWithFilters(UserId $userId, ProjectFiltersDto $filters): array; // проекты, где пользователь участник (включая владельца)
     public function countByOwner(UserId $ownerId): int;
     public function remove(Project $project): void;
 

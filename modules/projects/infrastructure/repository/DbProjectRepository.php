@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace modules\projects\infrastructure\repository;
 
+use core\domain\valueObject\IdRange;
 use core\domain\valueObject\UserId;
 use DateTimeImmutable;
+use modules\projects\application\dto\ProjectFiltersDto;
 use modules\projects\domain\entity\Project;
 use modules\projects\domain\repository\IProjectRepository;
 use modules\projects\domain\valueObject\ProjectId;
@@ -14,8 +16,10 @@ use modules\projects\domain\valueObject\Settings;
 use modules\projects\infrastructure\persistence\ProjectAR;
 use RuntimeException;
 use Throwable;
+use yii\db\ActiveQuery;
 use yii\db\Connection;
 use Exception;
+use yii\db\Query;
 use yii\db\StaleObjectException;
 
 class DbProjectRepository implements IProjectRepository
@@ -63,17 +67,22 @@ class DbProjectRepository implements IProjectRepository
         return array_map([$this, 'mapARToEntity'], $ars);
     }
 
-    public function findByUser(UserId $userId): array
+    public function findByUserWithFilters(UserId $userId, ProjectFiltersDto $filters): array
     {
         // Проекты, где пользователь владелец ИЛИ участник
-        $ars = ProjectAR::find()
-            ->leftJoin('{{%project_user}}', 'project.id = project_user.project_id AND project_user.is_left = 0')
+        $query = ProjectAR::find()
+            ->distinct()
+            ->leftJoin(
+                '{{%project_user}} pu',
+                '{{%project}}.[[id]] = pu.[[project_id]] AND pu.[[is_left]] = 0',
+            )
             ->where(['or',
-                ['project.owner_id' => $userId->value()],
-                ['project_user.user_id' => $userId->value()],
-            ])
-            ->all();
-        return array_map([$this, 'mapARToEntity'], $ars);
+                ['{{%project}}.[[owner_id]]' => $userId->value()],
+                ['pu.[[user_id]]' => $userId->value()],
+            ]);
+
+        $this->applyFilters($query, $filters);
+        return array_map([$this, 'mapARToEntity'], $query->all());
     }
 
     private function findARById(ProjectId $id): ?ProjectAR
@@ -135,5 +144,41 @@ class DbProjectRepository implements IProjectRepository
             new DateTimeImmutable($ar->created_at),
             new DateTimeImmutable($ar->updated_at),
         );
+    }
+
+    private function applyFilters(ActiveQuery $query, ProjectFiltersDto $filters): void
+    {
+        if ($filters->ids !== null) {
+            $ids = (new IdRange($filters->ids))->toArray();
+            if (!empty($ids)) {
+                $query->andWhere(['id' => $ids]);
+            }
+        }
+        if ($filters->owner_id !== null) {
+            $query->andWhere(['passport_id' => $filters->owner_id]);
+        }
+        if ($filters->type !== null) {
+            $query->andWhere(['type' => $filters->type]);
+        }
+
+        // LIKE searches
+        if ($filters->name !== null) {
+            $query->andWhere(['like', 'name', $filters->name]);
+        }
+
+        // Date ranges
+        if ($filters->createdFrom !== null) {
+            $query->andWhere(['>=', 'created_at', $filters->createdFrom]);
+        }
+        if ($filters->createdTo !== null) {
+            $query->andWhere(['<=', 'created_at', $filters->createdTo]);
+        }
+        if ($filters->updatedFrom !== null) {
+            $query->andWhere(['>=', 'updated_at', $filters->updatedFrom]);
+        }
+        if ($filters->updatedTo !== null) {
+            $query->andWhere(['<=', 'updated_at', $filters->updatedTo]);
+        }
+
     }
 }

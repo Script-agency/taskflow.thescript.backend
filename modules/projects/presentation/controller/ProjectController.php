@@ -8,10 +8,12 @@ use core\application\dto\CollectionDto;
 use core\application\dto\ErrorDto;
 use core\application\dto\ItemDto;
 use core\application\dto\SuccessDto;
+use core\domain\exception\ValidationException;
 use core\presentation\controller\BaseController;
 use modules\projects\application\command\CreateProjectCommand;
 use modules\projects\application\command\DeleteProjectCommand;
 use modules\projects\application\command\UpdateProjectCommand;
+use modules\projects\application\dto\ProjectFiltersDto;
 use modules\projects\application\handler\CreateProjectHandler;
 use modules\projects\application\handler\DeleteProjectHandler;
 use modules\projects\application\handler\GetProjectHandler;
@@ -48,6 +50,9 @@ class ProjectController extends BaseController
         parent::__construct($id, $module, $config);
     }
 
+    /**
+     * @throws ValidationException
+     */
     #[OA\Get(
         path: '/project',
         description: 'Возвращает список проектов текущего пользователя',
@@ -57,6 +62,19 @@ class ProjectController extends BaseController
             ['accessTokenCookie' => []],
         ],
         tags: ['projects'],
+        parameters: [
+            new OA\Parameter(name: 'ids', in: 'query', schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'limit', in: 'query', schema: new OA\Schema(type: 'integer')),
+            new OA\Parameter(name: 'offset', in: 'query', schema: new OA\Schema(type: 'integer')),
+            new OA\Parameter(name: 'orderBy', in: 'query', schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'name', in: 'query', schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'type', in: 'query', schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'ownerId', in: 'query', schema: new OA\Schema(type: 'integer')),
+            new OA\Parameter(name: 'createdFrom', in: 'query', schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'createdTo', in: 'query', schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'updatedFrom', in: 'query', schema: new OA\Schema(type: 'string')),
+            new OA\Parameter(name: 'updatedTo', in: 'query', schema: new OA\Schema(type: 'string')),
+        ],
         responses: [
             new OA\Response(
                 response: 200,
@@ -86,7 +104,22 @@ class ProjectController extends BaseController
             return $this->error('User not authenticated', 401);
         }
 
-        $query = new ListUserProjectsQuery($userId);
+        $params = Yii::$app->request->get();
+        $filters = new ProjectFiltersDto(
+            ids: $params['ids'] ?? null,
+            limit: $this->getLimit(),
+            offset: isset($params['offset']) ? (int)$params['offset'] : null,
+            orderBy: $params['orderBy'] ?? null,
+            name: $params['name'] ?? null,
+            type: $params['type'] ?? null,
+            owner_id: isset($params['ownerId']) ? (int)$params['ownerId'] : null,
+            createdFrom: $params['createdFrom'] ?? null,
+            createdTo: $params['createdTo'] ?? null,
+            updatedFrom: $params['updatedFrom'] ?? null,
+            updatedTo: $params['updatedTo'] ?? null,
+        );
+
+        $query = new ListUserProjectsQuery($userId, $filters);
         $projects = $this->listUserProjectsHandler->handle($query);
 
         return $this->collection($projects);

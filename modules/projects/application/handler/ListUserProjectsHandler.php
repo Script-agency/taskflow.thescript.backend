@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\application\handler;
 
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use modules\projects\application\assembler\ProjectDtoAssembler;
 use modules\projects\application\dto\ProjectDto;
@@ -25,10 +26,11 @@ class ListUserProjectsHandler
 
     /**
      * @return ProjectDto[]
+     * @throws ValidationException
      */
     public function handle(ListUserProjectsQuery $query): array
     {
-        $projects = $this->projectRepository->findByUser(new UserId($query->userId));
+        $projects = $this->projectRepository->findByUserWithFilters(new UserId($query->userId), $query->filters);
         return $this->projectDtoAssembler->toDtoList($projects);
     }
 }
