@@ -122,7 +122,12 @@ class ProjectController extends BaseController
         $query = new ListUserProjectsQuery($userId, $filters);
         $projects = $this->listUserProjectsHandler->handle($query);
 
-        return $this->collection($projects);
+        return $this->collection(
+            $projects,
+            count($projects),
+            $filters->offset ? (int)($filters->offset / ($filters->limit ?: 1)) + 1 : 1,
+            $filters->limit,
+        );
     }
 
     #[OA\Get(
