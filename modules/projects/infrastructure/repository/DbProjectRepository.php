@@ -82,6 +82,8 @@ class DbProjectRepository implements IProjectRepository
             ]);
 
         $this->applyFilters($query, $filters);
+        $query->orderBy($filters->orderBy ?? ['id' => SORT_ASC]);
+        $query->limit($filters->limit)->offset($filters->offset);
         return array_map([$this, 'mapARToEntity'], $query->all());
     }
 
