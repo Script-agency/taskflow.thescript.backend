@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\application\handler;
 
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use modules\projects\application\command\RemoveProjectMemberCommand;
 use modules\projectRbac\application\port\IProjectAccessService;
@@ -15,20 +16,16 @@ use RuntimeException;
 
 class RemoveProjectMemberHandler
 {
-    private IProjectUserRepository $projectUserRepository;
-    private IProjectAccessService $projectAccess;
-    private IEventDispatcher $eventDispatcher;
-
     public function __construct(
-        IProjectUserRepository $projectUserRepository,
-        IProjectAccessService $projectAccess,
-        IEventDispatcher $eventDispatcher,
+        private readonly IProjectUserRepository $projectUserRepository,
+        private readonly IProjectAccessService  $projectAccess,
+        private readonly IEventDispatcher       $eventDispatcher,
     ) {
-        $this->projectUserRepository    = $projectUserRepository;
-        $this->projectAccess            = $projectAccess;
-        $this->eventDispatcher          = $eventDispatcher;
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function handle(RemoveProjectMemberCommand $command): void
     {
         $projectId = new ProjectId($command->projectId);

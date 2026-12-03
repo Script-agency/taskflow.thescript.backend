@@ -15,9 +15,9 @@ class ProjectCreatedEvent implements IProjectDomainEvent
 
     public function __construct(Project $project)
     {
-        $this->projectId = $project->getId()->value();
-        $this->ownerId = $project->getOwnerId()->value();
-        $this->occurredAt = new DateTimeImmutable();
+        $this->projectId    = $project->getId()->value();
+        $this->ownerId      = $project->getOwnerId()->value();
+        $this->occurredAt   = new DateTimeImmutable();
     }
 
     public function getAggregateId(): int

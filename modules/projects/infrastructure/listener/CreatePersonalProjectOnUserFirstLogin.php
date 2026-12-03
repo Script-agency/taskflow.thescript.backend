@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace modules\projects\infrastructure\listener;
 
 use core\domain\event\UserFirstLoginEvent;
+use core\domain\exception\ValidationException;
 use modules\projects\application\command\CreateProjectCommand;
 use modules\projects\application\handler\CreateProjectHandler;
 use RuntimeException;
@@ -19,6 +20,9 @@ class CreatePersonalProjectOnUserFirstLogin
         $this->createProjectHandler = $createProjectHandler;
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function handle(UserFirstLoginEvent $event): void
     {
         $command = new CreateProjectCommand(

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\infrastructure\access;
 
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use modules\projectRbac\application\port\ILocalRbacService;
 use modules\projectRbac\application\port\IProjectRoleRepository;
@@ -25,63 +26,61 @@ use modules\company\domain\repository\ICompanyMemberRepository;
  */
 class ProjectAccess implements IProjectAccessService
 {
-    private ILocalRbacService $rbac;
-    private IProjectRepository $projectRepository;
-    private IBoardRepository $boardRepository;
-    private IProjectUserRepository $projectUserRepository;
-    private ICompanyMemberRepository $companyMemberRepository;
-    private IBillingLimitsService $billingLimits;
-    private IProjectRoleRepository $roleRepository;
-    private ProjectRoleService $roleService;
-
     public function __construct(
-        ILocalRbacService $rbac,
-        IProjectRepository $projectRepository,
-        IBoardRepository $boardRepository,
-        IProjectUserRepository $projectUserRepository,
-        ICompanyMemberRepository $companyMemberRepository,
-        IBillingLimitsService $billingLimits,
-        IProjectRoleRepository $roleRepository,
-        ProjectRoleService $roleService,
+        private readonly ILocalRbacService        $rbac,
+        private readonly IProjectRepository       $projectRepository,
+        private readonly IBoardRepository         $boardRepository,
+        private readonly IProjectUserRepository   $projectUserRepository,
+        private readonly ICompanyMemberRepository $companyMemberRepository,
+        private readonly IBillingLimitsService    $billingLimits,
+        private readonly IProjectRoleRepository   $roleRepository,
+        private readonly ProjectRoleService       $roleService,
     ) {
-        $this->rbac                    = $rbac;
-        $this->projectRepository       = $projectRepository;
-        $this->boardRepository         = $boardRepository;
-        $this->projectUserRepository   = $projectUserRepository;
-        $this->companyMemberRepository = $companyMemberRepository;
-        $this->billingLimits           = $billingLimits;
-        $this->roleRepository         = $roleRepository;
-        $this->roleService            = $roleService;
     }
 
-    // ── Utility ─────────────────────────────────────────────
+    // -------------------- Utility --------------------
 
+    /**
+     * @throws ValidationException
+     */
     public function getUserProjectIds(int $userId): array
     {
         $projects = $this->projectRepository->findByUser(new UserId($userId));
         return array_map(fn (Project $p) => $p->getId()->value(), $projects);
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function getProjectBoardIds(int $projectId): array
     {
         $boards = $this->boardRepository->findByProject(new ProjectId($projectId));
         return array_map(fn (Board $b) => $b->getId()->value(), $boards);
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function getProjectIdByBoardId(int $boardId): ?int
     {
         $board = $this->boardRepository->findById(new BoardId($boardId));
         return $board?->getProjectId()->value();
     }
 
-    // ── View ────────────────────────────────────────────────
+    // -------------------- View --------------------
 
+    /**
+     * @throws ValidationException
+     */
     public function canViewProject(int $userId, int $projectId): bool
     {
         return $this->rbac->hasPermission($userId, $projectId, 'project.view')
             || $this->isUserInProject($userId, $projectId);
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function canViewBoard(int $userId, int $boardId): bool
     {
         $projectId = $this->getProjectIdByBoardId($boardId);
@@ -92,8 +91,11 @@ class ProjectAccess implements IProjectAccessService
             || $this->isUserInProject($userId, $projectId);
     }
 
-    // ── Manage ──────────────────────────────────────────────
+    // -------------------- Manage --------------------
 
+    /**
+     * @throws ValidationException
+     */
     public function canManageProject(int $userId, int $projectId): bool
     {
         // Manage project = either owner or admin
@@ -101,6 +103,9 @@ class ProjectAccess implements IProjectAccessService
             || $this->rbac->hasPermission($userId, $projectId, 'project.settings.manage');
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function canManageBoard(int $userId, int $boardId): bool
     {
         $projectId = $this->getProjectIdByBoardId($boardId);
@@ -111,8 +116,11 @@ class ProjectAccess implements IProjectAccessService
             || $this->isOwner($userId, $projectId);
     }
 
-    // ── Participants ────────────────────────────────────────
+    // -------------------- Participants --------------------
 
+    /**
+     * @throws ValidationException
+     */
     public function canManageUser(int $userId, int $targetUserId, int $projectId): bool
     {
         // Нельзя управлять владельцем
@@ -135,6 +143,9 @@ class ProjectAccess implements IProjectAccessService
         return $this->rbac->hasPermission($userId, $projectId, 'member.role.change');
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function canAddMember(int $userId, int $targetUserId, int $projectId): bool
     {
         $project = $this->projectRepository->findById(new ProjectId($projectId));
@@ -165,6 +176,9 @@ class ProjectAccess implements IProjectAccessService
             && $this->rbac->hasPermission($userId, $projectId, 'member.add');
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function canInviteUser(int $userId, int $targetUserId, int $projectId): bool
     {
         $project = $this->projectRepository->findById(new ProjectId($projectId));
@@ -193,6 +207,9 @@ class ProjectAccess implements IProjectAccessService
             && $this->rbac->hasPermission($userId, $projectId, 'member.invite');
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function canRemoveUser(int $userId, int $targetUserId, int $projectId): bool
     {
         $project = $this->projectRepository->findById(new ProjectId($projectId));
@@ -221,6 +238,9 @@ class ProjectAccess implements IProjectAccessService
     }
 
 
+    /**
+     * @throws ValidationException
+     */
     private function canManageTargetRole(int $actorUserId, int $targetUserId, int $projectId): bool
     {
         $targetMember = $this->projectUserRepository->find(new ProjectId($projectId), new UserId($targetUserId));
@@ -234,8 +254,11 @@ class ProjectAccess implements IProjectAccessService
             && $this->roleService->canRemoveRoleAssignment($actorUserId, $projectId, $targetRole);
     }
 
-    // ── Delete ──────────────────────────────────────────────
+    // -------------------- Delete --------------------
 
+    /**
+     * @throws ValidationException
+     */
     public function canDeleteProject(int $userId, int $projectId): bool
     {
         $project = $this->projectRepository->findById(new ProjectId($projectId));
@@ -252,6 +275,9 @@ class ProjectAccess implements IProjectAccessService
         return $project->getOwnerId()->value() === $userId;
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function canDeleteBoard(int $userId, int $boardId): bool
     {
         $projectId = $this->getProjectIdByBoardId($boardId);
@@ -272,7 +298,7 @@ class ProjectAccess implements IProjectAccessService
         return $this->rbac->hasPermission($userId, $projectId, 'board.delete');
     }
 
-    // ── Create (с лимитами) ────────────────────────────────
+    // -------------------- Create (с лимитами) --------------------
 
     public function canCreateBoard(int $userId, int $projectId): bool
     {
@@ -292,8 +318,11 @@ class ProjectAccess implements IProjectAccessService
         return $this->billingLimits->canCreateProject($userId);
     }
 
-    // ── Private: business rules helpers ──────────────────────
+    // -------------------- Private: business rules helpers --------------------
 
+    /**
+     * @throws ValidationException
+     */
     private function isUserInProject(int $userId, int $projectId): bool
     {
         $projectUser = $this->projectUserRepository->find(
@@ -303,6 +332,9 @@ class ProjectAccess implements IProjectAccessService
         return $projectUser !== null;
     }
 
+    /**
+     * @throws ValidationException
+     */
     private function isAdmin(int $userId, int $projectId): bool
     {
         $projectUser = $this->projectUserRepository->find(
@@ -316,33 +348,47 @@ class ProjectAccess implements IProjectAccessService
         return $role !== null && $role->getProjectId() === $projectId && $role->getSlug() === 'admin' && $role->isSystem();
     }
 
+    /**
+     * @throws ValidationException
+     */
     private function isOwner(int $userId, int $projectId): bool
     {
         $project = $this->projectRepository->findById(new ProjectId($projectId));
         return $project && $project->getOwnerId()->value() === $userId;
     }
 
+    /**
+     * @throws ValidationException
+     */
     private function getOwnerId(int $projectId): ?int
     {
         $project = $this->projectRepository->findById(new ProjectId($projectId));
         return $project?->getOwnerId()->value();
     }
 
+    /**
+     * @throws ValidationException
+     */
     private function countAdmins(int $projectId): int
     {
         $members = $this->projectUserRepository->findByProject(new ProjectId($projectId));
         return count(array_filter($members, function ($member) use ($projectId): bool {
             $roleId = $member->getRoleId();
-            if ($roleId === null) { return false; }
+            if ($roleId === null) {
+                return false;
+            }
             $role = $this->roleRepository->findRoleById($roleId);
             return $role !== null && $role->getProjectId() === $projectId && $role->getSlug() === 'admin' && $role->isSystem();
         }));
     }
 
+    /**
+     * @throws ValidationException
+     */
     private function getUserCompanyId(int $userId): ?int
     {
         $members = $this->companyMemberRepository->findByUser(
-            new \core\domain\valueObject\UserId($userId),
+            new UserId($userId),
         );
         if (empty($members)) {
             return null;

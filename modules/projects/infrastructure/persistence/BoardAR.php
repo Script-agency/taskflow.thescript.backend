@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\infrastructure\persistence;
 
+use yii\db\ActiveQuery;
 use yii\db\ActiveRecord;
 
 /**
@@ -23,7 +24,7 @@ class BoardAR extends ActiveRecord
         return '{{%board}}';
     }
 
-    public function getProject()
+    public function getProject(): ActiveQuery
     {
         return $this->hasOne(ProjectAR::class, ['id' => 'project_id']);
     }

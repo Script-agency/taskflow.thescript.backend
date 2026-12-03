@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\application\handler;
 
+use core\domain\exception\ValidationException;
 use modules\projects\application\assembler\BoardDtoAssembler;
 use modules\projects\application\command\UpdateBoardCommand;
 use modules\projects\application\dto\BoardDto;
@@ -14,20 +15,16 @@ use RuntimeException;
 
 class UpdateBoardHandler
 {
-    private IBoardRepository $boardRepository;
-    private BoardDtoAssembler $boardDtoAssembler;
-    private IProjectAccessService $projectAccess;
-
     public function __construct(
-        IBoardRepository $boardRepository,
-        BoardDtoAssembler $boardDtoAssembler,
-        IProjectAccessService $projectAccess,
+        private readonly IBoardRepository      $boardRepository,
+        private readonly BoardDtoAssembler     $boardDtoAssembler,
+        private readonly IProjectAccessService $projectAccess,
     ) {
-        $this->boardRepository      = $boardRepository;
-        $this->boardDtoAssembler    = $boardDtoAssembler;
-        $this->projectAccess        = $projectAccess;
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function handle(UpdateBoardCommand $command): BoardDto
     {
         $boardId = new BoardId($command->id);

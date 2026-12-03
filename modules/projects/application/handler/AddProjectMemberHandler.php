@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace modules\projects\application\handler;
 
 use core\application\port\IUserRepository;
+use core\domain\exception\UserNotFoundException;
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use modules\projects\application\assembler\ProjectUserDtoAssembler;
 use modules\projects\application\command\AddProjectMemberCommand;
@@ -23,35 +25,22 @@ use RuntimeException;
 
 class AddProjectMemberHandler
 {
-    private IProjectUserRepository $projectUserRepository;
-    private IProjectRepository $projectRepository;
-    private ProjectUserDtoAssembler $projectUserDtoAssembler;
-    private IProjectAccessService $projectAccess;
-    private IUserRepository $userRepository;
-    private IEventDispatcher $eventDispatcher;
-    private IProjectRoleRepository $roleRepository;
-    private ProjectRoleService $roleService;
-
     public function __construct(
-        IProjectUserRepository $projectUserRepository,
-        IProjectRepository $projectRepository,
-        ProjectUserDtoAssembler $projectUserDtoAssembler,
-        IProjectAccessService $projectAccess,
-        IUserRepository $userRepository,
-        IEventDispatcher $eventDispatcher,
-        IProjectRoleRepository $roleRepository,
-        ProjectRoleService $roleService,
+        private readonly IProjectUserRepository  $projectUserRepository,
+        private readonly IProjectRepository      $projectRepository,
+        private readonly ProjectUserDtoAssembler $projectUserDtoAssembler,
+        private readonly IProjectAccessService   $projectAccess,
+        private readonly IUserRepository         $userRepository,
+        private readonly IEventDispatcher        $eventDispatcher,
+        private readonly IProjectRoleRepository  $roleRepository,
+        private readonly ProjectRoleService      $roleService,
     ) {
-        $this->projectUserRepository    = $projectUserRepository;
-        $this->projectRepository        = $projectRepository;
-        $this->projectUserDtoAssembler  = $projectUserDtoAssembler;
-        $this->projectAccess            = $projectAccess;
-        $this->userRepository           = $userRepository;
-        $this->eventDispatcher          = $eventDispatcher;
-        $this->roleRepository           = $roleRepository;
-        $this->roleService              = $roleService;
     }
 
+    /**
+     * @throws ValidationException
+     * @throws UserNotFoundException
+     */
     public function handle(AddProjectMemberCommand $command): ProjectUserDto
     {
         $projectId = new ProjectId($command->projectId);
@@ -65,7 +54,8 @@ class AddProjectMemberHandler
             throw new RuntimeException('You are not allowed to add users to this project');
         }
 
-        $user = $this->userRepository->findById(new UserId($command->userId));
+        // Проверяет пользователя на существование, выбрасывает ошибку, если не найдёт
+        $this->userRepository->findById(new UserId($command->userId));
 
         $existing = $this->projectUserRepository->find($projectId, new UserId($command->userId));
         if ($existing !== null) {

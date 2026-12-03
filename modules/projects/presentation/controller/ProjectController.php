@@ -23,10 +23,8 @@ use modules\projects\application\query\GetProjectQuery;
 use modules\projects\application\query\ListUserProjectsQuery;
 use modules\projects\presentation\request\CreateProjectRequest;
 use modules\projects\presentation\request\UpdateProjectRequest;
-use RuntimeException;
 use Throwable;
 use Yii;
-use yii\web\NotFoundHttpException;
 use yii\web\ServerErrorHttpException;
 use OpenApi\Attributes as OA;
 use yii\web\UnauthorizedHttpException;
@@ -166,8 +164,8 @@ class ProjectController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws UnauthorizedHttpException
+     * @throws ValidationException
      */
     public function actionView(int $id): ItemDto|array
     {
@@ -176,11 +174,7 @@ class ProjectController extends BaseController
             throw new UnauthorizedHttpException('User not authenticated');
         }
         $query = new GetProjectQuery($id, $userId);
-        try {
-            $project = $this->getProjectHandler->handle($query);
-        } catch (RuntimeException $e) {
-            throw new NotFoundHttpException($e->getMessage());
-        }
+        $project = $this->getProjectHandler->handle($query);
 
         return $this->item($project);
     }
@@ -290,7 +284,6 @@ class ProjectController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws ServerErrorHttpException
      */
     public function actionUpdate(int $id): ErrorDto|ItemDto|array
@@ -315,14 +308,6 @@ class ProjectController extends BaseController
 
         try {
             $projectDto = $this->updateProjectHandler->handle($command);
-        } catch (RuntimeException $e) {
-            if (str_contains($e->getMessage(), 'not found')) {
-                throw new NotFoundHttpException($e->getMessage());
-            }
-            if (str_contains($e->getMessage(), 'not allowed')) {
-                return $this->error($e->getMessage(), 403);
-            }
-            throw new ServerErrorHttpException('Failed to update project', 0, $e);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to update project', 0, $e);
@@ -366,7 +351,6 @@ class ProjectController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws ServerErrorHttpException
      */
     public function actionDelete(int $id): SuccessDto|ErrorDto|array
@@ -380,14 +364,6 @@ class ProjectController extends BaseController
 
         try {
             $this->deleteProjectHandler->handle($command);
-        } catch (RuntimeException $e) {
-            if (str_contains($e->getMessage(), 'not found')) {
-                throw new NotFoundHttpException($e->getMessage());
-            }
-            if (str_contains($e->getMessage(), 'not allowed') || str_contains($e->getMessage(), 'cannot be deleted')) {
-                return $this->error($e->getMessage(), 403);
-            }
-            throw new ServerErrorHttpException('Failed to delete project', 0, $e);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to delete project', 0, $e);

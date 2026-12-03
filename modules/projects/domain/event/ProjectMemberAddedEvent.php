@@ -17,11 +17,11 @@ class ProjectMemberAddedEvent implements IProjectDomainEvent
 
     public function __construct(ProjectUser $projectUser, int $addedBy)
     {
-        $this->projectId = $projectUser->getProjectId()->value();
-        $this->userId = $projectUser->getUserId()->value();
-        $this->role = $projectUser->getRole()->value();
-        $this->addedBy = $addedBy;
-        $this->occurredAt = new DateTimeImmutable();
+        $this->projectId    = $projectUser->getProjectId()->value();
+        $this->userId       = $projectUser->getUserId()->value();
+        $this->role         = $projectUser->getRole()->value();
+        $this->addedBy      = $addedBy;
+        $this->occurredAt   = new DateTimeImmutable();
     }
 
     public function getAggregateId(): int

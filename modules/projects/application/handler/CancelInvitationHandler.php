@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace modules\projects\application\handler;
 
 use core\application\port\IUserRepository;
+use core\domain\exception\UserNotFoundException;
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use modules\projects\application\command\CancelInvitationCommand;
 use modules\projectRbac\application\port\IProjectAccessService;
@@ -16,23 +18,18 @@ use RuntimeException;
 
 class CancelInvitationHandler
 {
-    private IInvitationRepository $invitationRepository;
-    private IProjectAccessService $projectAccess;
-    private IUserRepository $userRepository;
-    private IEventDispatcher $eventDispatcher;
-
     public function __construct(
-        IInvitationRepository $invitationRepository,
-        IProjectAccessService $projectAccess,
-        IUserRepository $userRepository,
-        IEventDispatcher $eventDispatcher,
+        private readonly IInvitationRepository $invitationRepository,
+        private readonly IProjectAccessService $projectAccess,
+        private readonly IUserRepository       $userRepository,
+        private readonly IEventDispatcher      $eventDispatcher,
     ) {
-        $this->invitationRepository = $invitationRepository;
-        $this->projectAccess        = $projectAccess;
-        $this->userRepository       = $userRepository;
-        $this->eventDispatcher      = $eventDispatcher;
     }
 
+    /**
+     * @throws ValidationException
+     * @throws UserNotFoundException
+     */
     public function handle(CancelInvitationCommand $command): void
     {
         $projectId = new ProjectId($command->projectId);

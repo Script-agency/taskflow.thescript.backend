@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\application\handler;
 
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use modules\projects\application\assembler\BoardDtoAssembler;
 use modules\projects\application\command\CreateBoardCommand;
@@ -22,26 +23,18 @@ use RuntimeException;
 
 class CreateBoardHandler
 {
-    private IBoardRepository $boardRepository;
-    private IProjectRepository $projectRepository;
-    private BoardDtoAssembler $boardDtoAssembler;
-    private IProjectAccessService $projectAccess;
-    private IEventDispatcher $eventDispatcher;
-
     public function __construct(
-        IBoardRepository $boardRepository,
-        IProjectRepository $projectRepository,
-        BoardDtoAssembler $boardDtoAssembler,
-        IProjectAccessService $projectAccess,
-        IEventDispatcher $eventDispatcher,
+        private readonly IBoardRepository      $boardRepository,
+        private readonly IProjectRepository    $projectRepository,
+        private readonly BoardDtoAssembler     $boardDtoAssembler,
+        private readonly IProjectAccessService $projectAccess,
+        private readonly IEventDispatcher      $eventDispatcher,
     ) {
-        $this->boardRepository      = $boardRepository;
-        $this->projectRepository    = $projectRepository;
-        $this->boardDtoAssembler    = $boardDtoAssembler;
-        $this->projectAccess        = $projectAccess;
-        $this->eventDispatcher      = $eventDispatcher;
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function handle(CreateBoardCommand $command): BoardDto
     {
         $projectId = new ProjectId($command->projectId);

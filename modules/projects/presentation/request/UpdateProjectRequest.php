@@ -8,7 +8,7 @@ use yii\base\Model;
 
 class UpdateProjectRequest extends Model
 {
-    public ?string $name = null;
+    public ?string $name    = null;
     public ?array $settings = null;
 
     public function rules(): array

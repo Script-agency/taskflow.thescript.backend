@@ -15,12 +15,15 @@ class ProjectMemberRemovedEvent implements IProjectDomainEvent
     private int $removedBy;
     private DateTimeImmutable $occurredAt;
 
-    public function __construct(ProjectId $projectId, UserId $userId, int $removedBy)
-    {
-        $this->projectId = $projectId->value();
-        $this->userId = $userId->value();
-        $this->removedBy = $removedBy;
-        $this->occurredAt = new DateTimeImmutable();
+    public function __construct(
+        ProjectId $projectId,
+        UserId $userId,
+        int $removedBy,
+    ) {
+        $this->projectId    = $projectId->value();
+        $this->userId       = $userId->value();
+        $this->removedBy    = $removedBy;
+        $this->occurredAt   = new DateTimeImmutable();
     }
 
     public function getAggregateId(): int

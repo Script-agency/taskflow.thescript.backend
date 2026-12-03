@@ -10,8 +10,9 @@ use modules\projectRbac\application\port\IProjectRoleRepository;
 
 class ProjectUserDtoAssembler
 {
-    public function __construct(private IProjectRoleRepository $roleRepository)
-    {
+    public function __construct(
+        private readonly IProjectRoleRepository $roleRepository
+    ) {
     }
 
     public function toDto(ProjectUser $projectUser): ProjectUserDto

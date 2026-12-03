@@ -15,7 +15,7 @@ class ProjectUser
     private ProjectId $projectId;
     private UserId $userId;
     private UserRole $role;
-    private ?int $roleId;                   // FK → project_roles.id (projectRbac)
+    private ?int $roleId; // FK → project_roles.id (projectRbac)
     private ?UserId $invitedBy;
     private ?DateTimeImmutable $invitedAt;
     private ?DateTimeImmutable $acceptedAt;
@@ -25,11 +25,11 @@ class ProjectUser
         ProjectId $projectId,
         UserId $userId,
         UserRole $role,
-        ?int $roleId = null,
-        ?UserId $invitedBy = null,
-        ?DateTimeImmutable $invitedAt = null,
-        ?DateTimeImmutable $acceptedAt = null,
-        ?DateTimeImmutable $joinedAt = null,
+        ?int $roleId                    = null,
+        ?UserId $invitedBy              = null,
+        ?DateTimeImmutable $invitedAt   = null,
+        ?DateTimeImmutable $acceptedAt  = null,
+        ?DateTimeImmutable $joinedAt    = null,
     ) {
         $this->projectId    = $projectId;
         $this->userId       = $userId;
@@ -55,7 +55,7 @@ class ProjectUser
     }
 
     /**
-     * @return ?int  project role id (FK → project_roles.id), null if not migrated yet
+     * @return ?int project role id (FK → project_roles.id), null if not migrated yet
      */
     public function getRoleId(): ?int
     {

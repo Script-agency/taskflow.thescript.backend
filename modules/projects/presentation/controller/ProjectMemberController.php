@@ -8,6 +8,7 @@ use core\application\dto\CollectionDto;
 use core\application\dto\ErrorDto;
 use core\application\dto\ItemDto;
 use core\application\dto\SuccessDto;
+use core\domain\exception\ValidationException;
 use core\presentation\controller\BaseController;
 use modules\projects\application\command\AddProjectMemberCommand;
 use modules\projects\application\command\ChangeMemberRoleCommand;
@@ -19,10 +20,8 @@ use modules\projects\application\handler\RemoveProjectMemberHandler;
 use modules\projects\application\query\ListProjectMembersQuery;
 use modules\projects\presentation\request\AddProjectMemberRequest;
 use modules\projects\presentation\request\ChangeProjectMemberRoleRequest;
-use RuntimeException;
 use Throwable;
 use Yii;
-use yii\web\NotFoundHttpException;
 use yii\web\ServerErrorHttpException;
 use OpenApi\Attributes as OA;
 use yii\web\UnauthorizedHttpException;
@@ -87,8 +86,8 @@ class ProjectMemberController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws UnauthorizedHttpException
+     * @throws ValidationException
      */
     public function actionIndex(int $projectId): CollectionDto|array
     {
@@ -97,11 +96,7 @@ class ProjectMemberController extends BaseController
             throw new UnauthorizedHttpException('User not authenticated');
         }
         $query = new ListProjectMembersQuery($projectId, $userId);
-        try {
-            $members = $this->listMembersHandler->handle($query);
-        } catch (RuntimeException $e) {
-            throw new NotFoundHttpException($e->getMessage());
-        }
+        $members = $this->listMembersHandler->handle($query);
 
         return $this->collection($members);
     }
@@ -148,7 +143,6 @@ class ProjectMemberController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws ServerErrorHttpException
      */
     public function actionCreate(int $projectId): ErrorDto|ItemDto|array
@@ -173,14 +167,6 @@ class ProjectMemberController extends BaseController
 
         try {
             $memberDto = $this->addMemberHandler->handle($command);
-        } catch (RuntimeException $e) {
-            if (str_contains($e->getMessage(), 'not found')) {
-                throw new NotFoundHttpException($e->getMessage());
-            }
-            if (str_contains($e->getMessage(), 'not allowed')) {
-                return $this->error($e->getMessage(), 403);
-            }
-            throw new ServerErrorHttpException('Failed to add member', 0, $e);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to add member', 0, $e);
@@ -238,7 +224,6 @@ class ProjectMemberController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws ServerErrorHttpException
      */
     public function actionUpdateRole(int $projectId, int $userId): ErrorDto|ItemDto|array
@@ -263,14 +248,6 @@ class ProjectMemberController extends BaseController
 
         try {
             $memberDto = $this->changeRoleHandler->handle($command);
-        } catch (RuntimeException $e) {
-            if (str_contains($e->getMessage(), 'not found') || str_contains($e->getMessage(), 'not a member')) {
-                throw new NotFoundHttpException($e->getMessage());
-            }
-            if (str_contains($e->getMessage(), 'not allowed')) {
-                return $this->error($e->getMessage(), 403);
-            }
-            throw new ServerErrorHttpException('Failed to change role', 0, $e);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to change role', 0, $e);
@@ -321,7 +298,6 @@ class ProjectMemberController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws ServerErrorHttpException
      */
     public function actionDelete(int $projectId, int $userId): SuccessDto|ErrorDto|array
@@ -335,14 +311,6 @@ class ProjectMemberController extends BaseController
 
         try {
             $this->removeMemberHandler->handle($command);
-        } catch (RuntimeException $e) {
-            if (str_contains($e->getMessage(), 'not found') || str_contains($e->getMessage(), 'not a member')) {
-                throw new NotFoundHttpException($e->getMessage());
-            }
-            if (str_contains($e->getMessage(), 'not allowed')) {
-                return $this->error($e->getMessage(), 403);
-            }
-            throw new ServerErrorHttpException('Failed to remove member', 0, $e);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to remove member', 0, $e);

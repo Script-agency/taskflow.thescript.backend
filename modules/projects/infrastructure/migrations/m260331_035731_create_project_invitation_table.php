@@ -14,18 +14,18 @@ class m260331_035731_create_project_invitation_table extends Migration
     /**
      * {@inheritdoc}
      */
-    public function safeUp()
+    public function safeUp(): void
     {
         $this->createTable('{{%project_invitation}}', [
-            'id' => $this->primaryKey(),
-            'project_id' => $this->integer()->notNull(),
-            'email' => $this->string(255)->notNull(),
-            'invited_by' => $this->integer()->notNull(),
-            'token' => $this->string(64)->notNull()->unique(),
-            'status' => "ENUM('pending','accepted','expired','cancelled') NOT NULL DEFAULT 'pending'",
-            'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'expires_at' => $this->timestamp()->notNull(),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'id'            => $this->primaryKey(),
+            'project_id'    => $this->integer()->notNull(),
+            'email'         => $this->string(255)->notNull(),
+            'invited_by'    => $this->integer()->notNull(),
+            'token'         => $this->string(64)->notNull()->unique(),
+            'status'        => "ENUM('pending','accepted','expired','cancelled') NOT NULL DEFAULT 'pending'",
+            'created_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
+            'expires_at'    => $this->timestamp()->notNull(),
+            'updated_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
         ]);
 
         $this->addForeignKey(
@@ -46,7 +46,7 @@ class m260331_035731_create_project_invitation_table extends Migration
     /**
      * {@inheritdoc}
      */
-    public function safeDown()
+    public function safeDown(): void
     {
         $this->dropTable('{{%project_invitation}}');
     }

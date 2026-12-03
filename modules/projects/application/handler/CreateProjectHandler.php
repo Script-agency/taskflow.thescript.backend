@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\application\handler;
 
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use modules\projects\application\assembler\ProjectDtoAssembler;
 use modules\projects\application\command\CreateProjectCommand;
@@ -21,23 +22,17 @@ use RuntimeException;
 
 class CreateProjectHandler
 {
-    private IProjectRepository $projectRepository;
-    private ProjectDtoAssembler $projectDtoAssembler;
-    private IProjectAccessService $projectAccess;
-    private IEventDispatcher $eventDispatcher;
-
     public function __construct(
-        IProjectRepository $projectRepository,
-        ProjectDtoAssembler $projectDtoAssembler,
-        IProjectAccessService $projectAccess,
-        IEventDispatcher $eventDispatcher,
+        private readonly IProjectRepository    $projectRepository,
+        private readonly ProjectDtoAssembler   $projectDtoAssembler,
+        private readonly IProjectAccessService $projectAccess,
+        private readonly IEventDispatcher      $eventDispatcher,
     ) {
-        $this->projectRepository    = $projectRepository;
-        $this->projectDtoAssembler  = $projectDtoAssembler;
-        $this->projectAccess        = $projectAccess;
-        $this->eventDispatcher      = $eventDispatcher;
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function handle(CreateProjectCommand $command): ProjectDto
     {
         if (!$this->projectAccess->canCreateProject($command->ownerId)) {

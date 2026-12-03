@@ -8,7 +8,7 @@ use InvalidArgumentException;
 
 final class UserRole
 {
-    public const ADMIN = 'admin';
+    public const ADMIN  = 'admin';
     public const MEMBER = 'member';
 
     private string $value;

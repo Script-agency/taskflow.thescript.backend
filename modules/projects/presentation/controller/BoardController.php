@@ -8,6 +8,7 @@ use core\application\dto\CollectionDto;
 use core\application\dto\ErrorDto;
 use core\application\dto\ItemDto;
 use core\application\dto\SuccessDto;
+use core\domain\exception\ValidationException;
 use core\presentation\controller\BaseController;
 use modules\projects\application\command\CreateBoardCommand;
 use modules\projects\application\command\DeleteBoardCommand;
@@ -21,10 +22,8 @@ use modules\projects\application\query\GetBoardQuery;
 use modules\projects\application\query\ListProjectBoardsQuery;
 use modules\projects\presentation\request\CreateBoardRequest;
 use modules\projects\presentation\request\UpdateBoardRequest;
-use RuntimeException;
 use Throwable;
 use Yii;
-use yii\web\NotFoundHttpException;
 use yii\web\ServerErrorHttpException;
 use OpenApi\Attributes as OA;
 use yii\web\UnauthorizedHttpException;
@@ -90,8 +89,8 @@ class BoardController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws UnauthorizedHttpException
+     * @throws ValidationException
      */
     public function actionIndex(int $projectId): CollectionDto|array
     {
@@ -100,11 +99,7 @@ class BoardController extends BaseController
             throw new UnauthorizedHttpException('User not authenticated');
         }
         $query = new ListProjectBoardsQuery($projectId, $userId);
-        try {
-            $boards = $this->listBoardsHandler->handle($query);
-        } catch (RuntimeException $e) {
-            throw new NotFoundHttpException($e->getMessage());
-        }
+        $boards = $this->listBoardsHandler->handle($query);
 
         return $this->collection($boards);
     }
@@ -145,8 +140,8 @@ class BoardController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws UnauthorizedHttpException
+     * @throws ValidationException
      */
     public function actionView(int $id): ItemDto|array
     {
@@ -155,11 +150,7 @@ class BoardController extends BaseController
             throw new UnauthorizedHttpException('User not authenticated');
         }
         $query = new GetBoardQuery($id, $userId);
-        try {
-            $board = $this->getBoardHandler->handle($query);
-        } catch (RuntimeException $e) {
-            throw new NotFoundHttpException($e->getMessage());
-        }
+        $board = $this->getBoardHandler->handle($query);
 
         return $this->item($board);
     }
@@ -206,7 +197,6 @@ class BoardController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws ServerErrorHttpException
      */
     public function actionCreate(int $projectId): ErrorDto|ItemDto|array
@@ -232,14 +222,6 @@ class BoardController extends BaseController
 
         try {
             $boardDto = $this->createBoardHandler->handle($command);
-        } catch (RuntimeException $e) {
-            if (str_contains($e->getMessage(), 'not found')) {
-                throw new NotFoundHttpException($e->getMessage());
-            }
-            if (str_contains($e->getMessage(), 'not allowed')) {
-                return $this->error($e->getMessage(), 403);
-            }
-            throw new ServerErrorHttpException('Failed to create board', 0, $e);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to create board', 0, $e);
@@ -290,7 +272,6 @@ class BoardController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws ServerErrorHttpException
      */
     public function actionUpdate(int $id): ErrorDto|ItemDto|array
@@ -316,14 +297,6 @@ class BoardController extends BaseController
 
         try {
             $boardDto = $this->updateBoardHandler->handle($command);
-        } catch (RuntimeException $e) {
-            if (str_contains($e->getMessage(), 'not found')) {
-                throw new NotFoundHttpException($e->getMessage());
-            }
-            if (str_contains($e->getMessage(), 'not allowed')) {
-                return $this->error($e->getMessage(), 403);
-            }
-            throw new ServerErrorHttpException('Failed to update board', 0, $e);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to update board', 0, $e);
@@ -367,7 +340,6 @@ class BoardController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws ServerErrorHttpException
      */
     public function actionDelete(int $id): ErrorDto|SuccessDto|array
@@ -381,14 +353,6 @@ class BoardController extends BaseController
 
         try {
             $this->deleteBoardHandler->handle($command);
-        } catch (RuntimeException $e) {
-            if (str_contains($e->getMessage(), 'not found')) {
-                throw new NotFoundHttpException($e->getMessage());
-            }
-            if (str_contains($e->getMessage(), 'not allowed')) {
-                return $this->error($e->getMessage(), 403);
-            }
-            throw new ServerErrorHttpException('Failed to delete board', 0, $e);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to delete board', 0, $e);

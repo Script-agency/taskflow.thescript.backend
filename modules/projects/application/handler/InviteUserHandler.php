@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace modules\projects\application\handler;
 
 use core\application\port\IUserRepository;
+use core\domain\exception\UserNotFoundException;
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\Email;
 use core\domain\valueObject\UserId;
+use Exception;
 use modules\projects\application\command\InviteUserCommand;
 use modules\projectRbac\application\port\IProjectAccessService;
 use modules\projects\domain\entity\Invitation;
@@ -21,28 +24,19 @@ use DateTimeImmutable;
 
 class InviteUserHandler
 {
-    private IInvitationRepository $invitationRepository;
-    private IProjectRepository $projectRepository;
-    private IProjectAccessService $projectAccess;
-    private IEventDispatcher $eventDispatcher;
-    private IUserRepository $userRepository;
-
     public function __construct(
-        IInvitationRepository $invitationRepository,
-        IProjectRepository $projectRepository,
-        IProjectAccessService $projectAccess,
-        IEventDispatcher $eventDispatcher,
-        IUserRepository $userRepository,
+        private readonly IInvitationRepository $invitationRepository,
+        private readonly IProjectRepository    $projectRepository,
+        private readonly IProjectAccessService $projectAccess,
+        private readonly IEventDispatcher      $eventDispatcher,
+        private readonly IUserRepository       $userRepository,
     ) {
-        $this->invitationRepository = $invitationRepository;
-        $this->projectRepository    = $projectRepository;
-        $this->projectAccess        = $projectAccess;
-        $this->eventDispatcher      = $eventDispatcher;
-        $this->userRepository       = $userRepository;
     }
 
     /**
-     * @throws \Exception
+     * @throws ValidationException
+     * @throws UserNotFoundException
+     * @throws Exception
      */
     public function handle(InviteUserCommand $command): void
     {

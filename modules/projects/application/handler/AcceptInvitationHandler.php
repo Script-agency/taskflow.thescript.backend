@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace modules\projects\application\handler;
 
 use core\application\port\IUserRepository;
+use core\domain\exception\UserNotFoundException;
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use modules\projectRbac\application\port\IProjectRoleRepository;
 use modules\projects\application\command\AcceptInvitationCommand;
@@ -19,26 +21,19 @@ use DateTimeImmutable;
 
 class AcceptInvitationHandler
 {
-    private IInvitationRepository $invitationRepository;
-    private IProjectUserRepository $projectUserRepository;
-    private IEventDispatcher $eventDispatcher;
-    private IUserRepository $userRepository;
-    private IProjectRoleRepository $roleRepository;
-
     public function __construct(
-        IInvitationRepository $invitationRepository,
-        IProjectUserRepository $projectUserRepository,
-        IEventDispatcher $eventDispatcher,
-        IUserRepository $userRepository,
-        IProjectRoleRepository $roleRepository,
+        private readonly IInvitationRepository  $invitationRepository,
+        private readonly IProjectUserRepository $projectUserRepository,
+        private readonly IEventDispatcher       $eventDispatcher,
+        private readonly IUserRepository        $userRepository,
+        private readonly IProjectRoleRepository $roleRepository,
     ) {
-        $this->invitationRepository     = $invitationRepository;
-        $this->projectUserRepository    = $projectUserRepository;
-        $this->eventDispatcher          = $eventDispatcher;
-        $this->userRepository          = $userRepository;
-        $this->roleRepository          = $roleRepository;
     }
 
+    /**
+     * @throws ValidationException
+     * @throws UserNotFoundException
+     */
     public function handle(AcceptInvitationCommand $command): void
     {
         $invitation = $this->invitationRepository->findByToken($command->token);

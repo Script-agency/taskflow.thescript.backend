@@ -16,10 +16,10 @@ class BoardCreatedEvent implements IProjectDomainEvent
 
     public function __construct(Board $board)
     {
-        $this->boardId = $board->getId()->value();
-        $this->projectId = $board->getProjectId()->value();
-        $this->createdBy = $board->getCreatedBy()->value();
-        $this->occurredAt = new DateTimeImmutable();
+        $this->boardId      = $board->getId()->value();
+        $this->projectId    = $board->getProjectId()->value();
+        $this->createdBy    = $board->getCreatedBy()->value();
+        $this->occurredAt   = new DateTimeImmutable();
     }
 
     public function getAggregateId(): int

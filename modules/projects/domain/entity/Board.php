@@ -27,10 +27,10 @@ class Board
         ProjectId $projectId,
         string $name,
         UserId $createdBy,
-        ?string $description = null,
-        ?Settings $settings = null,
-        ?DateTimeImmutable $createdAt = null,
-        ?DateTimeImmutable $updatedAt = null,
+        ?string $description            = null,
+        ?Settings $settings             = null,
+        ?DateTimeImmutable $createdAt   = null,
+        ?DateTimeImmutable $updatedAt   = null,
     ) {
         $this->setName($name);
         $this->id           = $id;
@@ -94,7 +94,7 @@ class Board
     }
 
     /**
-     * @internal For repository use only
+     * @internal Используется только репозиторием для установки ID после сохранения
      */
     public function setId(BoardId $id): void
     {

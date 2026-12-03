@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\application\handler;
 
+use core\domain\exception\ValidationException;
 use modules\projects\application\assembler\BoardDtoAssembler;
 use modules\projects\application\dto\BoardDto;
 use modules\projectRbac\application\port\IProjectAccessService;
@@ -14,22 +15,16 @@ use RuntimeException;
 
 class ListProjectBoardsHandler
 {
-    private IBoardRepository $boardRepository;
-    private BoardDtoAssembler $boardDtoAssembler;
-    private IProjectAccessService $projectAccess;
-
     public function __construct(
-        IBoardRepository $boardRepository,
-        BoardDtoAssembler $boardDtoAssembler,
-        IProjectAccessService $projectAccess,
+        private readonly IBoardRepository      $boardRepository,
+        private readonly BoardDtoAssembler     $boardDtoAssembler,
+        private readonly IProjectAccessService $projectAccess,
     ) {
-        $this->boardRepository      = $boardRepository;
-        $this->boardDtoAssembler    = $boardDtoAssembler;
-        $this->projectAccess        = $projectAccess;
     }
 
     /**
      * @return BoardDto[]
+     * @throws ValidationException
      */
     public function handle(ListProjectBoardsQuery $query): array
     {

@@ -135,7 +135,7 @@ class Invitation
     }
 
     /**
-     * @internal For repository use only
+     * @internal Используется только репозиторием для установки ID после сохранения
      */
     public function setId(int $id): void
     {

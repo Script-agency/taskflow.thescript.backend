@@ -16,18 +16,11 @@ use modules\projects\domain\valueObject\ProjectId;
 
 class SendInvitationEmailListener
 {
-    private NotificationHub $notificationHub;
-    private IProjectRepository $projectRepository;
-    private IUserRepository $userRepository;
-
     public function __construct(
-        NotificationHub $notificationHub,
-        IProjectRepository $projectRepository,
-        IUserRepository $userRepository,
+        private readonly NotificationHub    $notificationHub,
+        private readonly IProjectRepository $projectRepository,
+        private readonly IUserRepository    $userRepository,
     ) {
-        $this->notificationHub      = $notificationHub;
-        $this->projectRepository    = $projectRepository;
-        $this->userRepository      = $userRepository;
     }
 
     /**
@@ -47,12 +40,12 @@ class SendInvitationEmailListener
         $inviterAvatar = '';
 
         $params = [
-            't' => $event->getToken(),
-            'pid' => $event->getProjectId(),
+            't'     => $event->getToken(),
+            'pid'   => $event->getProjectId(),
             'pname' => $projectName,
-            'iby' => json_encode([
-                'name' => $inviterName,
-                'avatar' => $inviterAvatar,
+            'iby'   => json_encode([
+                'name'      => $inviterName,
+                'avatar'    => $inviterAvatar,
             ]),
             'email' => $event->getEmail(),
         ];

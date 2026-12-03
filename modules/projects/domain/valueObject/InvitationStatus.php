@@ -8,10 +8,10 @@ use InvalidArgumentException;
 
 final class InvitationStatus
 {
-    public const PENDING = 'pending';
-    public const ACCEPTED = 'accepted';
-    public const EXPIRED = 'expired';
-    public const CANCELLED = 'cancelled';
+    public const PENDING    = 'pending';
+    public const ACCEPTED   = 'accepted';
+    public const EXPIRED    = 'expired';
+    public const CANCELLED  = 'cancelled';
 
     private string $value;
 
