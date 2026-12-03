@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\application\handler;
 
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use modules\projects\application\assembler\ProjectUserDtoAssembler;
 use modules\projects\application\command\ChangeMemberRoleCommand;
@@ -18,26 +19,18 @@ use RuntimeException;
 
 class ChangeMemberRoleHandler
 {
-    private IProjectUserRepository $projectUserRepository;
-    private ProjectUserDtoAssembler $projectUserDtoAssembler;
-    private IProjectAccessService $projectAccess;
-    private IProjectRoleRepository $roleRepository;
-    private ProjectRoleService $roleService;
-
     public function __construct(
-        IProjectUserRepository $projectUserRepository,
-        ProjectUserDtoAssembler $projectUserDtoAssembler,
-        IProjectAccessService $projectAccess,
-        IProjectRoleRepository $roleRepository,
-        ProjectRoleService $roleService,
+        private readonly IProjectUserRepository  $projectUserRepository,
+        private readonly ProjectUserDtoAssembler $projectUserDtoAssembler,
+        private readonly IProjectAccessService   $projectAccess,
+        private readonly IProjectRoleRepository  $roleRepository,
+        private readonly ProjectRoleService      $roleService,
     ) {
-        $this->projectUserRepository    = $projectUserRepository;
-        $this->projectUserDtoAssembler  = $projectUserDtoAssembler;
-        $this->projectAccess            = $projectAccess;
-        $this->roleRepository           = $roleRepository;
-        $this->roleService              = $roleService;
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function handle(ChangeMemberRoleCommand $command): ProjectUserDto
     {
         $projectId = new ProjectId($command->projectId);

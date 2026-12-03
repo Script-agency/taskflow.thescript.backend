@@ -9,6 +9,7 @@ use core\application\dto\ErrorDto;
 use core\application\dto\ItemDto;
 use core\application\dto\SuccessDto;
 use core\domain\exception\ValidationException;
+use core\domain\valueObject\UserId;
 use core\presentation\controller\BaseController;
 use modules\projects\application\command\CreateProjectCommand;
 use modules\projects\application\command\DeleteProjectCommand;
@@ -21,12 +22,13 @@ use modules\projects\application\handler\ListUserProjectsHandler;
 use modules\projects\application\handler\UpdateProjectHandler;
 use modules\projects\application\query\GetProjectQuery;
 use modules\projects\application\query\ListUserProjectsQuery;
+use modules\projects\domain\repository\IProjectRepository;
 use modules\projects\presentation\request\CreateProjectRequest;
 use modules\projects\presentation\request\UpdateProjectRequest;
-use RuntimeException;
 use Throwable;
 use Yii;
-use yii\web\NotFoundHttpException;
+use yii\base\InvalidConfigException;
+use yii\di\NotInstantiableException;
 use yii\web\ServerErrorHttpException;
 use OpenApi\Attributes as OA;
 use yii\web\UnauthorizedHttpException;
@@ -50,9 +52,6 @@ class ProjectController extends BaseController
         parent::__construct($id, $module, $config);
     }
 
-    /**
-     * @throws ValidationException
-     */
     #[OA\Get(
         path: '/project',
         description: 'Возвращает список проектов текущего пользователя',
@@ -97,6 +96,11 @@ class ProjectController extends BaseController
             new OA\Response(response: 401, description: 'Требуется авторизация'),
         ],
     )]
+    /**
+     * @throws ValidationException
+     * @throws InvalidConfigException
+     * @throws NotInstantiableException
+     */
     public function actionIndex(): CollectionDto|ErrorDto|array
     {
         $userId = (int)$this->getUserId();
@@ -112,19 +116,21 @@ class ProjectController extends BaseController
             orderBy: $params['orderBy'] ?? null,
             name: $params['name'] ?? null,
             type: $params['type'] ?? null,
-            owner_id: isset($params['ownerId']) ? (int)$params['ownerId'] : null,
+            ownerId: isset($params['ownerId']) ? (int)$params['ownerId'] : null,
             createdFrom: $params['createdFrom'] ?? null,
             createdTo: $params['createdTo'] ?? null,
             updatedFrom: $params['updatedFrom'] ?? null,
             updatedTo: $params['updatedTo'] ?? null,
         );
 
-        $query = new ListUserProjectsQuery($userId, $filters);
-        $projects = $this->listUserProjectsHandler->handle($query);
+        $query      = new ListUserProjectsQuery($userId, $filters);
+        $projects   = $this->listUserProjectsHandler->handle($query);
+        $total      = Yii::$container->get(IProjectRepository::class)
+                        ->countByUserWithFilters(new UserId($userId), $filters);
 
         return $this->collection(
             $projects,
-            count($projects),
+            $total,
             $filters->offset ? (int)($filters->offset / ($filters->limit ?: 1)) + 1 : 1,
             $filters->limit,
         );
@@ -166,8 +172,8 @@ class ProjectController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws UnauthorizedHttpException
+     * @throws ValidationException
      */
     public function actionView(int $id): ItemDto|array
     {
@@ -176,11 +182,7 @@ class ProjectController extends BaseController
             throw new UnauthorizedHttpException('User not authenticated');
         }
         $query = new GetProjectQuery($id, $userId);
-        try {
-            $project = $this->getProjectHandler->handle($query);
-        } catch (RuntimeException $e) {
-            throw new NotFoundHttpException($e->getMessage());
-        }
+        $project = $this->getProjectHandler->handle($query);
 
         return $this->item($project);
     }
@@ -290,7 +292,6 @@ class ProjectController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws ServerErrorHttpException
      */
     public function actionUpdate(int $id): ErrorDto|ItemDto|array
@@ -315,14 +316,6 @@ class ProjectController extends BaseController
 
         try {
             $projectDto = $this->updateProjectHandler->handle($command);
-        } catch (RuntimeException $e) {
-            if (str_contains($e->getMessage(), 'not found')) {
-                throw new NotFoundHttpException($e->getMessage());
-            }
-            if (str_contains($e->getMessage(), 'not allowed')) {
-                return $this->error($e->getMessage(), 403);
-            }
-            throw new ServerErrorHttpException('Failed to update project', 0, $e);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to update project', 0, $e);
@@ -366,7 +359,6 @@ class ProjectController extends BaseController
         ],
     )]
     /**
-     * @throws NotFoundHttpException
      * @throws ServerErrorHttpException
      */
     public function actionDelete(int $id): SuccessDto|ErrorDto|array
@@ -380,14 +372,6 @@ class ProjectController extends BaseController
 
         try {
             $this->deleteProjectHandler->handle($command);
-        } catch (RuntimeException $e) {
-            if (str_contains($e->getMessage(), 'not found')) {
-                throw new NotFoundHttpException($e->getMessage());
-            }
-            if (str_contains($e->getMessage(), 'not allowed') || str_contains($e->getMessage(), 'cannot be deleted')) {
-                return $this->error($e->getMessage(), 403);
-            }
-            throw new ServerErrorHttpException('Failed to delete project', 0, $e);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to delete project', 0, $e);

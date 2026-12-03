@@ -14,16 +14,16 @@ class m260317_174252_create_project_table extends Migration
     /**
      * {@inheritdoc}
      */
-    public function safeUp()
+    public function safeUp(): void
     {
         $this->createTable('{{%project}}', [
-            'id' => $this->primaryKey(),
-            'name' => $this->string(255)->notNull(),
-            'type' => $this->string(50)->notNull(), // personal, collaborative, corporate
-            'owner_id' => $this->integer()->notNull(),
-            'settings' => $this->json()->null(),
-            'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'id'            => $this->primaryKey(),
+            'name'          => $this->string(255)->notNull(),
+            'type'          => $this->string(50)->notNull()->comment("personal, collaborative, corporate"),
+            'owner_id'      => $this->integer()->notNull(),
+            'settings'      => $this->json()->null(),
+            'created_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
+            'updated_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
         ]);
 
         $this->createIndex('idx-project-owner_id', '{{%project}}', 'owner_id');
@@ -33,7 +33,7 @@ class m260317_174252_create_project_table extends Migration
     /**
      * {@inheritdoc}
      */
-    public function safeDown()
+    public function safeDown(): void
     {
         $this->dropTable('{{%project}}');
     }

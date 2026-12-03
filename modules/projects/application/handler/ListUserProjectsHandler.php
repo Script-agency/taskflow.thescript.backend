@@ -13,15 +13,10 @@ use modules\projects\domain\repository\IProjectRepository;
 
 class ListUserProjectsHandler
 {
-    private IProjectRepository $projectRepository;
-    private ProjectDtoAssembler $projectDtoAssembler;
-
     public function __construct(
-        IProjectRepository $projectRepository,
-        ProjectDtoAssembler $projectDtoAssembler,
+        private readonly IProjectRepository  $projectRepository,
+        private readonly ProjectDtoAssembler $projectDtoAssembler,
     ) {
-        $this->projectRepository = $projectRepository;
-        $this->projectDtoAssembler = $projectDtoAssembler;
     }
 
     /**

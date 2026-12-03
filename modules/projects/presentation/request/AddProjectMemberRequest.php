@@ -8,8 +8,8 @@ use yii\base\Model;
 
 class AddProjectMemberRequest extends Model
 {
-    public ?int $userId = null;
-    public ?string $role = null;
+    public ?int $userId     = null;
+    public ?string $role    = null;
 
     public function rules(): array
     {

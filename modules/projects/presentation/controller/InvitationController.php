@@ -146,8 +146,6 @@ class InvitationController extends BaseController
 
         try {
             $this->acceptInvitationHandler->handle($command);
-        } catch (RuntimeException $e) {
-            return $this->error($e->getMessage(), 404);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to accept invitation', 0, $e);
@@ -198,8 +196,6 @@ class InvitationController extends BaseController
 
         try {
             $this->cancelInvitationHandler->handle($command);
-        } catch (RuntimeException $e) {
-            return $this->error($e->getMessage(), 404);
         } catch (Throwable $e) {
             Yii::error($e->getMessage(), 'projects');
             throw new ServerErrorHttpException('Failed to cancel invitation', 0, $e);

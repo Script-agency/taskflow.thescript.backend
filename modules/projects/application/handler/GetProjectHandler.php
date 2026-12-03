@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\application\handler;
 
+use core\domain\exception\ValidationException;
 use modules\projects\application\assembler\ProjectDtoAssembler;
 use modules\projects\application\dto\ProjectDto;
 use modules\projectRbac\application\port\IProjectAccessService;
@@ -14,20 +15,16 @@ use RuntimeException;
 
 class GetProjectHandler
 {
-    private IProjectRepository $projectRepository;
-    private ProjectDtoAssembler $projectDtoAssembler;
-    private IProjectAccessService $projectAccess;
-
     public function __construct(
-        IProjectRepository $projectRepository,
-        ProjectDtoAssembler $projectDtoAssembler,
-        IProjectAccessService $projectAccess,
+        private readonly IProjectRepository    $projectRepository,
+        private readonly ProjectDtoAssembler   $projectDtoAssembler,
+        private readonly IProjectAccessService $projectAccess,
     ) {
-        $this->projectRepository    = $projectRepository;
-        $this->projectDtoAssembler  = $projectDtoAssembler;
-        $this->projectAccess        = $projectAccess;
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function handle(GetProjectQuery $query): ProjectDto
     {
         $projectId = new ProjectId($query->id);

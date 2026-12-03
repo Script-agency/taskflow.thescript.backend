@@ -14,17 +14,17 @@ class m260317_174349_create_board_table extends Migration
     /**
      * {@inheritdoc}
      */
-    public function safeUp()
+    public function safeUp(): void
     {
         $this->createTable('{{%board}}', [
-            'id' => $this->primaryKey(),
-            'project_id' => $this->integer()->notNull(),
-            'name' => $this->string(255)->notNull(),
-            'description' => $this->text()->null(),
-            'created_by' => $this->integer()->notNull(),
-            'settings' => $this->json()->null(),
-            'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'id'            => $this->primaryKey(),
+            'project_id'    => $this->integer()->notNull(),
+            'name'          => $this->string(255)->notNull(),
+            'description'   => $this->text()->null(),
+            'created_by'    => $this->integer()->notNull(),
+            'settings'      => $this->json()->null(),
+            'created_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
+            'updated_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
         ]);
 
         $this->addForeignKey(
@@ -44,7 +44,7 @@ class m260317_174349_create_board_table extends Migration
     /**
      * {@inheritdoc}
      */
-    public function safeDown()
+    public function safeDown(): void
     {
         $this->dropForeignKey('fk-board-project_id', '{{%board}}');
         $this->dropTable('{{%board}}');

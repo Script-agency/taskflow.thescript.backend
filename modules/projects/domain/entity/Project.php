@@ -26,9 +26,9 @@ class Project
         string $name,
         ProjectType $type,
         UserId $ownerId,
-        ?Settings $settings = null,
-        ?DateTimeImmutable $createdAt = null,
-        ?DateTimeImmutable $updatedAt = null,
+        ?Settings $settings             = null,
+        ?DateTimeImmutable $createdAt   = null,
+        ?DateTimeImmutable $updatedAt   = null,
     ) {
         $this->setName($name);
         $this->id           = $id;
@@ -86,7 +86,7 @@ class Project
     }
 
     /**
-     * @internal For repository use only
+     * @internal Используется только репозиторием для установки ID после сохранения
      */
     public function setId(ProjectId $id): void
     {

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\application\handler;
 
+use core\domain\exception\ValidationException;
 use modules\projects\application\assembler\ProjectUserDtoAssembler;
 use modules\projects\application\dto\ProjectUserDto;
 use modules\projectRbac\application\port\IProjectAccessService;
@@ -14,22 +15,16 @@ use RuntimeException;
 
 class ListProjectMembersHandler
 {
-    private IProjectUserRepository $projectUserRepository;
-    private ProjectUserDtoAssembler $projectUserDtoAssembler;
-    private IProjectAccessService $projectAccess;
-
     public function __construct(
-        IProjectUserRepository $projectUserRepository,
-        ProjectUserDtoAssembler $projectUserDtoAssembler,
-        IProjectAccessService $projectAccess,
+        private readonly IProjectUserRepository  $projectUserRepository,
+        private readonly ProjectUserDtoAssembler $projectUserDtoAssembler,
+        private readonly IProjectAccessService   $projectAccess,
     ) {
-        $this->projectUserRepository    = $projectUserRepository;
-        $this->projectUserDtoAssembler  = $projectUserDtoAssembler;
-        $this->projectAccess            = $projectAccess;
     }
 
     /**
      * @return ProjectUserDto[]
+     * @throws ValidationException
      */
     public function handle(ListProjectMembersQuery $query): array
     {

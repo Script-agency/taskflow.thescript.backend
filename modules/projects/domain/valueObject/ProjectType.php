@@ -8,9 +8,9 @@ use InvalidArgumentException;
 
 final class ProjectType
 {
-    public const PERSONAL = 'personal';
-    public const COLLABORATIVE = 'collaborative';
-    public const CORPORATE = 'corporate';
+    public const PERSONAL       = 'personal';
+    public const COLLABORATIVE  = 'collaborative';
+    public const CORPORATE      = 'corporate';
 
     private string $value;
 

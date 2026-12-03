@@ -11,13 +11,15 @@ class ProjectCreatedEvent implements IProjectDomainEvent
 {
     private int $projectId;
     private int $ownerId;
+    private string $type;
     private DateTimeImmutable $occurredAt;
 
     public function __construct(Project $project)
     {
-        $this->projectId = $project->getId()->value();
-        $this->ownerId = $project->getOwnerId()->value();
-        $this->occurredAt = new DateTimeImmutable();
+        $this->projectId    = $project->getId()->value();
+        $this->ownerId      = $project->getOwnerId()->value();
+        $this->type         = $project->getType()->value();
+        $this->occurredAt   = new DateTimeImmutable();
     }
 
     public function getAggregateId(): int
@@ -28,6 +30,11 @@ class ProjectCreatedEvent implements IProjectDomainEvent
     public function getOwnerId(): int
     {
         return $this->ownerId;
+    }
+
+    public function getType(): string
+    {
+        return $this->type;
     }
 
     public function getOccurredAt(): DateTimeImmutable

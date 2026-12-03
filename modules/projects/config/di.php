@@ -23,6 +23,7 @@ use modules\projects\infrastructure\listener\AddOwnerAsMemberListener;
 use modules\projects\infrastructure\listener\CreatePersonalProjectOnUserFirstLogin;
 use modules\projects\infrastructure\listener\ProjectLoggerListener;
 use modules\projects\infrastructure\listener\SendInvitationEmailListener;
+use modules\projects\infrastructure\listener\SetupPersonalProjectBoardListener;
 use modules\projects\infrastructure\repository\DbInvitationRepository;
 use modules\projects\infrastructure\repository\DbProjectRepository;
 use modules\projects\infrastructure\repository\DbBoardRepository;
@@ -34,19 +35,19 @@ use modules\projects\application\assembler\ProjectUserDtoAssembler;
 use yii\di\Container;
 
 Yii::$container->set(IProjectRepository::class, function () {
-    return new DbProjectRepository(Yii::$app->db);
+    return new DbProjectRepository();
 });
 
 Yii::$container->set(IBoardRepository::class, function () {
-    return new DbBoardRepository(Yii::$app->db);
+    return new DbBoardRepository();
 });
 
 Yii::$container->set(IProjectUserRepository::class, function () {
-    return new DbProjectUserRepository(Yii::$app->db);
+    return new DbProjectUserRepository();
 });
 
 Yii::$container->set(IInvitationRepository::class, function () {
-    return new DbInvitationRepository(Yii::$app->db);
+    return new DbInvitationRepository();
 });
 
 Yii::$container->set(ProjectDtoAssembler::class);
@@ -59,43 +60,52 @@ Yii::$container->set(
 );
 
 Yii::$container->set(AddOwnerAsMemberListener::class);
+Yii::$container->set(ProjectLoggerListener::class);
 Yii::$container->set(SendInvitationEmailListener::class);
+Yii::$container->set(SetupPersonalProjectBoardListener::class);
 
 Yii::$container->set(ModuleEventDispatcher::class, function (Container $container) {
-    /** @var AddOwnerAsMemberListener $ownerListener */
-    $ownerListener = $container->get(AddOwnerAsMemberListener::class);
-    /** @var ProjectLoggerListener $logger */
-    $logger = $container->get(ProjectLoggerListener::class);
-    /** @var SendInvitationEmailListener $invitationListener */
-    $invitationListener = $container->get(SendInvitationEmailListener::class);
-
-    $listeners = [
-        ProjectCreatedEvent::class => [
-            [$ownerListener, 'handleProjectCreated'],
-            [$logger, 'handleProjectCreated'],
-        ],
-        ProjectMemberAddedEvent::class => [
-            [$logger, 'handleProjectMemberAdded'],
-        ],
-        ProjectMemberRemovedEvent::class => [
-            [$logger, 'handleProjectMemberRemoved'],
-        ],
-        BoardCreatedEvent::class => [
-            [$logger, 'handleBoardCreated'],
-        ],
-        InvitationCreatedEvent::class => [
-            [$logger, 'handleInvitationCreated'],
-            [$invitationListener, 'handle'],
-        ],
-        InvitationAcceptedEvent::class => [
-            [$logger, 'handleInvitationAccepted'],
-        ],
-        InvitationCancelledEvent::class => [
-            [$logger, 'handleInvitationCancelled'],
-        ],
-    ];
-
-    return new ModuleEventDispatcher($listeners);
+    return new ModuleEventDispatcher(function (string $eventClass) use ($container): array {
+        if ($eventClass === ProjectCreatedEvent::class) {
+            return [
+                [$container->get(AddOwnerAsMemberListener::class), 'handleProjectCreated'],
+                [$container->get(ProjectLoggerListener::class), 'handleProjectCreated'],
+                [$container->get(SetupPersonalProjectBoardListener::class), 'handle'],
+            ];
+        }
+        if ($eventClass === ProjectMemberAddedEvent::class) {
+            return [
+                [$container->get(ProjectLoggerListener::class), 'handleProjectMemberAdded'],
+            ];
+        }
+        if ($eventClass === ProjectMemberRemovedEvent::class) {
+            return [
+                [$container->get(ProjectLoggerListener::class), 'handleProjectMemberRemoved'],
+            ];
+        }
+        if ($eventClass === BoardCreatedEvent::class) {
+            return [
+                [$container->get(ProjectLoggerListener::class), 'handleBoardCreated'],
+            ];
+        }
+        if ($eventClass === InvitationCreatedEvent::class) {
+            return [
+                [$container->get(ProjectLoggerListener::class), 'handleInvitationCreated'],
+                [$container->get(SendInvitationEmailListener::class), 'handle'],
+            ];
+        }
+        if ($eventClass === InvitationAcceptedEvent::class) {
+            return [
+                [$container->get(ProjectLoggerListener::class), 'handleInvitationAccepted'],
+            ];
+        }
+        if ($eventClass === InvitationCancelledEvent::class) {
+            return [
+                [$container->get(ProjectLoggerListener::class), 'handleInvitationCancelled'],
+            ];
+        }
+        return [];
+    });
 });
 
 $forwardEvents = [

@@ -8,9 +8,9 @@ use yii\base\Model;
 
 class CreateBoardRequest extends Model
 {
-    public ?string $name = null;
+    public ?string $name        = null;
     public ?string $description = null;
-    public ?array $settings = null;
+    public ?array $settings     = null;
 
     public function rules(): array
     {

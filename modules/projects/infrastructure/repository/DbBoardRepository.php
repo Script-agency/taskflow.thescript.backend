@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\infrastructure\repository;
 
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use DateTimeImmutable;
 use modules\projects\domain\entity\Board;
@@ -13,30 +14,30 @@ use modules\projects\domain\valueObject\ProjectId;
 use modules\projects\domain\valueObject\Settings;
 use modules\projects\infrastructure\persistence\BoardAR;
 use RuntimeException;
-use Throwable;
-use yii\db\Connection;
-use yii\db\StaleObjectException;
+use yii\db\Query;
 use Exception;
+use yii\db\Exception as DbException;
 
 class DbBoardRepository implements IBoardRepository
 {
-    private Connection $db;
-
-    public function __construct(Connection $db)
-    {
-        $this->db = $db;
-    }
-
     /**
-     * @throws \yii\db\Exception
+     * @throws ValidationException
+     * @throws DbException
      */
     public function save(Board $board): Board
     {
-        $ar = $this->findARById($board->getId()) ?? new BoardAR();
-        $this->mapEntityToAR($board, $ar);
+        $ar = $this->findOrCreateAR($board->getId());
+
+        $ar->project_id     = $board->getProjectId()->value();
+        $ar->name           = $board->getName();
+        $ar->description    = $board->getDescription();
+        $ar->created_by     = $board->getCreatedBy()->value();
+        $ar->settings       = $board->getSettings()->toArray();
 
         if (!$ar->save()) {
-            throw new RuntimeException('Failed to save board: ' . implode(', ', $ar->getFirstErrors()));
+            throw new RuntimeException(
+                'Failed to save board: ' . json_encode($ar->getErrors(), JSON_UNESCAPED_UNICODE),
+            );
         }
 
         if ($board->getId()->value() !== (int)$ar->id) {
@@ -47,66 +48,67 @@ class DbBoardRepository implements IBoardRepository
     }
 
     /**
-     * @throws Exception
+     * @throws ValidationException
      */
     public function findById(BoardId $id): ?Board
     {
-        $ar = $this->findARById($id);
-        return $ar ? $this->mapARToEntity($ar) : null;
+        $row = (new Query())
+            ->from(BoardAR::tableName())
+            ->where(['id' => $id->value()])
+            ->one();
+
+        return $row ? $this->hydrate($row) : null;
     }
 
     public function findByProject(ProjectId $projectId): array
     {
-        $ars = BoardAR::find()
+        $rows = (new Query())
+            ->from(BoardAR::tableName())
             ->where(['project_id' => $projectId->value()])
             ->orderBy(['created_at' => SORT_ASC])
             ->all();
-        return array_map([$this, 'mapARToEntity'], $ars);
-    }
 
-    /**
-     * @throws Throwable
-     * @throws StaleObjectException
-     */
-    public function remove(Board $board): void
-    {
-        $ar = $this->findARById($board->getId());
-        $ar?->delete();
-    }
-
-    private function findARById(BoardId $id): ?BoardAR
-    {
-        return BoardAR::findOne($id->value());
+        return array_map([$this, 'hydrate'], $rows);
     }
 
     public function countByProject(ProjectId $projectId): int
     {
-        return BoardAR::find()->where(['project_id' => $projectId->value()])->count();
+        return (int) (new Query())
+            ->from(BoardAR::tableName())
+            ->where(['project_id' => $projectId->value()])
+            ->count();
     }
 
-    private function mapEntityToAR(Board $board, BoardAR $ar): void
+    public function remove(Board $board): void
     {
-        $ar->project_id     = $board->getProjectId()->value();
-        $ar->name           = $board->getName();
-        $ar->description    = $board->getDescription();
-        $ar->created_by     = $board->getCreatedBy()->value();
-        $ar->settings       = $board->getSettings()->toArray();
+        BoardAR::deleteAll(['id' => $board->getId()->value()]);
+    }
+
+    private function findOrCreateAR(BoardId $id): BoardAR
+    {
+        $ar = BoardAR::findOne(['id' => $id->value()]);
+        return $ar ?? new BoardAR();
     }
 
     /**
+     * @throws ValidationException
      * @throws Exception
      */
-    private function mapARToEntity(BoardAR $ar): Board
+    private function hydrate(array $row): Board
     {
+        $settings = is_string($row['settings'])
+            ? (json_decode($row['settings'], true) ?? [])
+            : ($row['settings'] ?? []);
+
         return new Board(
-            new BoardId((int)$ar->id),
-            new ProjectId((int)$ar->project_id),
-            $ar->name,
-            new UserId((int)$ar->created_by),
-            $ar->description,
-            new Settings($ar->settings ?? []),
-            new DateTimeImmutable($ar->created_at),
-            new DateTimeImmutable($ar->updated_at),
+            new BoardId((int)$row['id']),
+            new ProjectId((int)$row['project_id']),
+            $row['name'],
+            new UserId((int)$row['created_by']),
+            $row['description'],
+            new Settings($settings),
+            new DateTimeImmutable($row['created_at']),
+            new DateTimeImmutable($row['updated_at']),
         );
     }
 }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\application\handler;
 
+use core\domain\exception\ValidationException;
 use modules\projects\application\command\DeleteBoardCommand;
 use modules\projectRbac\application\port\IProjectAccessService;
 use modules\projects\domain\repository\IBoardRepository;
@@ -12,17 +13,15 @@ use RuntimeException;
 
 class DeleteBoardHandler
 {
-    private IBoardRepository $boardRepository;
-    private IProjectAccessService $projectAccess;
-
     public function __construct(
-        IBoardRepository $boardRepository,
-        IProjectAccessService $projectAccess,
+        private readonly IBoardRepository      $boardRepository,
+        private readonly IProjectAccessService $projectAccess,
     ) {
-        $this->boardRepository  = $boardRepository;
-        $this->projectAccess    = $projectAccess;
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function handle(DeleteBoardCommand $command): void
     {
         $boardId = new BoardId($command->id);

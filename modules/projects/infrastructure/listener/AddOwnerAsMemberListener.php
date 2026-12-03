@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace modules\projects\infrastructure\listener;
 
 use core\application\port\ITransactionManager;
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\UserId;
 use modules\projects\domain\entity\ProjectUser;
 use modules\projects\domain\event\ProjectCreatedEvent;
@@ -20,23 +21,18 @@ use Yii;
 
 class AddOwnerAsMemberListener
 {
-    private IProjectUserRepository $projectUserRepository;
-    private IProjectRepository $projectRepository;
-    private ILocalRbacService $localRbac;
-    private ITransactionManager $transactionManager;
-
     public function __construct(
-        IProjectUserRepository $projectUserRepository,
-        IProjectRepository $projectRepository,
-        ILocalRbacService $localRbac,
-        ITransactionManager $transactionManager,
+        private readonly IProjectUserRepository $projectUserRepository,
+        private readonly IProjectRepository     $projectRepository,
+        private readonly ILocalRbacService      $localRbac,
+        private readonly ITransactionManager    $transactionManager,
     ) {
-        $this->projectUserRepository = $projectUserRepository;
-        $this->projectRepository = $projectRepository;
-        $this->localRbac = $localRbac;
-        $this->transactionManager = $transactionManager;
     }
 
+    /**
+     * @throws ValidationException
+     * @throws Throwable
+     */
     public function handleProjectCreated(ProjectCreatedEvent $event): void
     {
         try {
