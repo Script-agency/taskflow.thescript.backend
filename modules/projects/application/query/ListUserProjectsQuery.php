@@ -8,12 +8,9 @@ use modules\projects\application\dto\ProjectFiltersDto;
 
 class ListUserProjectsQuery
 {
-    public int $userId;
-    public ?ProjectFiltersDto $filters;
-
-    public function __construct(int $userId, ProjectFiltersDto $filters)
-    {
-        $this->userId   = $userId;
-        $this->filters  = $filters;
+    public function __construct(
+        public readonly int $userId,
+        public readonly ProjectFiltersDto $filters,
+    ) {
     }
 }

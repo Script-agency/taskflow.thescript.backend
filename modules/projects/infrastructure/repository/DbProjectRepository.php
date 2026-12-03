@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace modules\projects\infrastructure\repository;
 
+use core\domain\exception\ValidationException;
 use core\domain\valueObject\IdRange;
 use core\domain\valueObject\UserId;
 use DateTimeImmutable;
@@ -14,36 +15,34 @@ use modules\projects\domain\valueObject\ProjectId;
 use modules\projects\domain\valueObject\ProjectType;
 use modules\projects\domain\valueObject\Settings;
 use modules\projects\infrastructure\persistence\ProjectAR;
+use modules\projects\infrastructure\persistence\ProjectUserAR;
 use RuntimeException;
-use Throwable;
-use yii\db\ActiveQuery;
-use yii\db\Connection;
 use Exception;
+use yii\db\Exception as DbException;
 use yii\db\Query;
-use yii\db\StaleObjectException;
 
 class DbProjectRepository implements IProjectRepository
 {
-    private Connection $db;
-
-    public function __construct(Connection $db)
-    {
-        $this->db = $db;
-    }
-
     /**
-     * @throws \yii\db\Exception
+     * @throws ValidationException
+     * @throws DbException
      */
     public function save(Project $project): Project
     {
-        $ar = $this->findARById($project->getId()) ?? new ProjectAR();
-        $this->mapEntityToAR($project, $ar);
+        $ar = $this->findOrCreateAR($project->getId());
+
+        $ar->name       = $project->getName();
+        $ar->type       = $project->getType()->value();
+        $ar->owner_id   = $project->getOwnerId()->value();
+        $ar->settings   = $project->getSettings()->toArray();
 
         if (!$ar->save()) {
-            throw new RuntimeException('Failed to save project: ' . implode(', ', $ar->getFirstErrors()));
+            throw new RuntimeException(
+                'Failed to save project: ' . json_encode($ar->getErrors(), JSON_UNESCAPED_UNICODE),
+            );
         }
 
-        if (!$project->getId()->value() <= 0 || $project->getId()->value() !== (int)$ar->id) {
+        if ($project->getId()->value() !== (int)$ar->id) {
             $project->setId(new ProjectId((int)$ar->id));
         }
 
@@ -51,134 +50,170 @@ class DbProjectRepository implements IProjectRepository
     }
 
     /**
-     * @throws Exception
+     * @throws ValidationException
      */
     public function findById(ProjectId $id): ?Project
     {
-        $ar = $this->findARById($id);
-        return $ar ? $this->mapARToEntity($ar) : null;
+        $row = (new Query())
+            ->from(ProjectAR::tableName())
+            ->where(['id' => $id->value()])
+            ->one();
+
+        return $row ? $this->hydrate($row) : null;
     }
 
     public function findByOwner(UserId $ownerId): array
     {
-        $ars = ProjectAR::find()
+        $rows = (new Query())
+            ->from(ProjectAR::tableName())
             ->where(['owner_id' => $ownerId->value()])
             ->all();
-        return array_map([$this, 'mapARToEntity'], $ars);
+
+        return array_map([$this, 'hydrate'], $rows);
     }
 
     public function findByUserWithFilters(UserId $userId, ProjectFiltersDto $filters): array
     {
-        // Проекты, где пользователь владелец ИЛИ участник
-        $query = ProjectAR::find()
-            ->distinct()
-            ->leftJoin(
-                '{{%project_user}} pu',
-                '{{%project}}.[[id]] = pu.[[project_id]] AND pu.[[is_left]] = 0',
-            )
-            ->where(['or',
-                ['{{%project}}.[[owner_id]]' => $userId->value()],
-                ['pu.[[user_id]]' => $userId->value()],
-            ]);
+        $query = $this->buildFilterQuery($userId, $filters);
+        $query->orderBy($filters->orderBy ?? ['p.id' => SORT_ASC]);
+        $query->limit($filters->limit)->offset($filters->offset);
 
-        $this->applyFilters($query, $filters);
-        return array_map([$this, 'mapARToEntity'], $query->all());
+        return array_map([$this, 'hydrate'], $query->all());
     }
 
-    private function findARById(ProjectId $id): ?ProjectAR
+    public function countByUserWithFilters(UserId $userId, ProjectFiltersDto $filters): int
     {
-        return ProjectAR::findOne($id->value());
+        $query = $this->buildFilterQuery($userId, $filters);
+        return (int) $query->count();
     }
 
     public function countByOwner(UserId $ownerId): int
     {
-        return ProjectAR::find()->where(['owner_id' => $ownerId->value()])->count();
+        return (int) (new Query())
+            ->from(ProjectAR::tableName())
+            ->where(['owner_id' => $ownerId->value()])
+            ->count();
     }
 
-    /**
-     * @throws Throwable
-     * @throws StaleObjectException
-     */
     public function remove(Project $project): void
     {
-        $ar = $this->findARById($project->getId());
-        $ar?->delete();
+        ProjectAR::deleteAll(['id' => $project->getId()->value()]);
+    }
+
+    public function findIdsByUser(UserId $userId): array
+    {
+        $ids = (new Query())
+            ->select('p.id')
+            ->distinct()
+            ->from(['p' => ProjectAR::tableName()])
+            ->leftJoin(
+                ['pu' => ProjectUserAR::tableName()],
+                'p.id = pu.project_id AND pu.is_left = 0',
+            )
+            ->where([
+                'or',
+                ['p.owner_id' => $userId->value()],
+                ['pu.user_id' => $userId->value()],
+            ])
+            ->column();
+
+        return array_map('intval', $ids);
     }
 
     /**
-     * {@inheritdoc}
+     * @throws DbException
      */
     public function updateOwner(ProjectId $projectId, UserId $newOwnerId): void
     {
-        $ar = $this->findARById($projectId);
+        $ar = ProjectAR::findOne(['id' => $projectId->value()]);
         if (!$ar) {
-            throw new RuntimeException('Project not found');
+            throw new RuntimeException('Project not found.');
         }
+
         $ar->owner_id = $newOwnerId->value();
+
         if (!$ar->save()) {
             throw new RuntimeException(
-                'Failed to update project owner: ' . implode(', ', $ar->getFirstErrors()),
+                'Failed to update project owner: ' . json_encode($ar->getErrors(), JSON_UNESCAPED_UNICODE),
             );
         }
     }
 
-    private function mapEntityToAR(Project $project, ProjectAR $ar): void
+    private function buildFilterQuery(UserId $userId, ProjectFiltersDto $filters): Query
     {
-        $ar->name       = $project->getName();
-        $ar->type       = $project->getType()->value();
-        $ar->owner_id   = $project->getOwnerId()->value();
-        $ar->settings   = $project->getSettings()->toArray();
-    }
+        $query = (new Query())
+            ->select('p.*')
+            ->distinct()
+            ->from(['p' => ProjectAR::tableName()])
+            ->leftJoin(
+                ['pu' => ProjectUserAR::tableName()],
+                'p.id = pu.project_id AND pu.is_left = 0',
+            )
+            ->where([
+                'or',
+                ['p.owner_id' => $userId->value()],
+                ['pu.user_id' => $userId->value()],
+            ]);
 
-    /**
-     * @throws Exception
-     */
-    private function mapARToEntity(ProjectAR $ar): Project
-    {
-        return new Project(
-            new ProjectId((int)$ar->id),
-            $ar->name,
-            new ProjectType($ar->type),
-            new UserId((int)$ar->owner_id),
-            new Settings($ar->settings ?? []),
-            new DateTimeImmutable($ar->created_at),
-            new DateTimeImmutable($ar->updated_at),
-        );
-    }
-
-    private function applyFilters(ActiveQuery $query, ProjectFiltersDto $filters): void
-    {
         if ($filters->ids !== null) {
             $ids = (new IdRange($filters->ids))->toArray();
             if (!empty($ids)) {
-                $query->andWhere(['id' => $ids]);
+                $query->andWhere(['p.id' => $ids]);
             }
         }
-        if ($filters->owner_id !== null) {
-            $query->andWhere(['passport_id' => $filters->owner_id]);
+        if ($filters->ownerId !== null) {
+            $query->andWhere(['p.owner_id' => $filters->ownerId]);
         }
         if ($filters->type !== null) {
-            $query->andWhere(['type' => $filters->type]);
+            $query->andWhere(['p.type' => $filters->type]);
         }
 
         // LIKE searches
         if ($filters->name !== null) {
-            $query->andWhere(['like', 'name', $filters->name]);
+            $query->andWhere(['like', 'p.name', $filters->name]);
         }
 
         // Date ranges
         if ($filters->createdFrom !== null) {
-            $query->andWhere(['>=', 'created_at', $filters->createdFrom]);
+            $query->andWhere(['>=', 'p.created_at', $filters->createdFrom]);
         }
         if ($filters->createdTo !== null) {
-            $query->andWhere(['<=', 'created_at', $filters->createdTo]);
+            $query->andWhere(['<=', 'p.created_at', $filters->createdTo]);
         }
         if ($filters->updatedFrom !== null) {
-            $query->andWhere(['>=', 'updated_at', $filters->updatedFrom]);
+            $query->andWhere(['>=', 'p.updated_at', $filters->updatedFrom]);
         }
         if ($filters->updatedTo !== null) {
-            $query->andWhere(['<=', 'updated_at', $filters->updatedTo]);
+            $query->andWhere(['<=', 'p.updated_at', $filters->updatedTo]);
         }
 
+        return $query;
+    }
+
+    private function findOrCreateAR(ProjectId $id): ProjectAR
+    {
+        $ar = ProjectAR::findOne(['id' => $id->value()]);
+        return $ar ?? new ProjectAR();
+    }
+
+    /**
+     * @throws ValidationException
+     * @throws Exception
+     */
+    private function hydrate(array $row): Project
+    {
+        $settings = is_string($row['settings'])
+            ? (json_decode($row['settings'], true) ?? [])
+            : ($row['settings'] ?? []);
+
+        return new Project(
+            new ProjectId((int)$row['id']),
+            $row['name'],
+            new ProjectType($row['type']),
+            new UserId((int)$row['owner_id']),
+            new Settings($settings),
+            new DateTimeImmutable($row['created_at']),
+            new DateTimeImmutable($row['updated_at']),
+        );
     }
 }

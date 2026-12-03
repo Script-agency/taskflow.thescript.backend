@@ -9,6 +9,7 @@ use core\application\dto\ErrorDto;
 use core\application\dto\ItemDto;
 use core\application\dto\SuccessDto;
 use core\domain\exception\ValidationException;
+use core\domain\valueObject\UserId;
 use core\presentation\controller\BaseController;
 use modules\projects\application\command\CreateProjectCommand;
 use modules\projects\application\command\DeleteProjectCommand;
@@ -21,10 +22,13 @@ use modules\projects\application\handler\ListUserProjectsHandler;
 use modules\projects\application\handler\UpdateProjectHandler;
 use modules\projects\application\query\GetProjectQuery;
 use modules\projects\application\query\ListUserProjectsQuery;
+use modules\projects\domain\repository\IProjectRepository;
 use modules\projects\presentation\request\CreateProjectRequest;
 use modules\projects\presentation\request\UpdateProjectRequest;
 use Throwable;
 use Yii;
+use yii\base\InvalidConfigException;
+use yii\di\NotInstantiableException;
 use yii\web\ServerErrorHttpException;
 use OpenApi\Attributes as OA;
 use yii\web\UnauthorizedHttpException;
@@ -48,9 +52,6 @@ class ProjectController extends BaseController
         parent::__construct($id, $module, $config);
     }
 
-    /**
-     * @throws ValidationException
-     */
     #[OA\Get(
         path: '/project',
         description: 'Возвращает список проектов текущего пользователя',
@@ -95,6 +96,11 @@ class ProjectController extends BaseController
             new OA\Response(response: 401, description: 'Требуется авторизация'),
         ],
     )]
+    /**
+     * @throws ValidationException
+     * @throws InvalidConfigException
+     * @throws NotInstantiableException
+     */
     public function actionIndex(): CollectionDto|ErrorDto|array
     {
         $userId = (int)$this->getUserId();
@@ -110,19 +116,21 @@ class ProjectController extends BaseController
             orderBy: $params['orderBy'] ?? null,
             name: $params['name'] ?? null,
             type: $params['type'] ?? null,
-            owner_id: isset($params['ownerId']) ? (int)$params['ownerId'] : null,
+            ownerId: isset($params['ownerId']) ? (int)$params['ownerId'] : null,
             createdFrom: $params['createdFrom'] ?? null,
             createdTo: $params['createdTo'] ?? null,
             updatedFrom: $params['updatedFrom'] ?? null,
             updatedTo: $params['updatedTo'] ?? null,
         );
 
-        $query = new ListUserProjectsQuery($userId, $filters);
-        $projects = $this->listUserProjectsHandler->handle($query);
+        $query      = new ListUserProjectsQuery($userId, $filters);
+        $projects   = $this->listUserProjectsHandler->handle($query);
+        $total      = Yii::$container->get(IProjectRepository::class)
+                        ->countByUserWithFilters(new UserId($userId), $filters);
 
         return $this->collection(
             $projects,
-            count($projects),
+            $total,
             $filters->offset ? (int)($filters->offset / ($filters->limit ?: 1)) + 1 : 1,
             $filters->limit,
         );

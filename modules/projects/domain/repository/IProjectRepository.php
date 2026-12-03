@@ -24,8 +24,14 @@ interface IProjectRepository
      * @return Project[]
      */
     public function findByUserWithFilters(UserId $userId, ProjectFiltersDto $filters): array; // проекты, где пользователь участник (включая владельца)
+    public function countByUserWithFilters(UserId $userId, ProjectFiltersDto $filters): int;
     public function countByOwner(UserId $ownerId): int;
     public function remove(Project $project): void;
+
+    /**
+     * @return int[]
+     */
+    public function findIdsByUser(UserId $userId): array;
 
     /**
      * Transfer project ownership to another user.

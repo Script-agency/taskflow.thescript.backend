@@ -13,7 +13,7 @@ class ProjectFiltersDto
         public ?string $orderBy         = null,
         public ?string $name            = null,
         public ?string $type            = null,
-        public ?int $owner_id           = null,
+        public ?int $ownerId            = null,
         public ?string $createdFrom     = null,
         public ?string $createdTo       = null,
         public ?string $updatedFrom     = null,

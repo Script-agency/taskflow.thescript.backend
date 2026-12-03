@@ -11,6 +11,7 @@ use modules\projectRbac\application\port\IProjectRoleRepository;
 use modules\projectRbac\application\service\ProjectRoleService;
 use modules\projectRbac\application\port\IBillingLimitsService;
 use modules\projectRbac\application\port\IProjectAccessService;
+use modules\projects\application\dto\ProjectFiltersDto;
 use modules\projects\domain\repository\IProjectRepository;
 use modules\projects\domain\repository\IBoardRepository;
 use modules\projects\domain\repository\IProjectUserRepository;
@@ -45,8 +46,7 @@ class ProjectAccess implements IProjectAccessService
      */
     public function getUserProjectIds(int $userId): array
     {
-        $projects = $this->projectRepository->findByUser(new UserId($userId));
-        return array_map(fn (Project $p) => $p->getId()->value(), $projects);
+        return $this->projectRepository->findIdsByUser(new UserId($userId));
     }
 
     /**
