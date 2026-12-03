@@ -4,29 +4,41 @@ declare(strict_types=1);
 
 namespace modules\projects\infrastructure\listener;
 
-use core\domain\exception\ValidationException;
-use modules\projects\application\command\CreateBoardCommand;
-use modules\projects\application\handler\CreateBoardHandler;
+use core\domain\valueObject\UserId;
+use modules\projects\domain\entity\Board;
+use modules\projects\domain\event\BoardCreatedEvent;
+use modules\projects\domain\event\IEventDispatcher;
 use modules\projects\domain\event\ProjectCreatedEvent;
+use modules\projects\domain\repository\IBoardRepository;
+use modules\projects\domain\valueObject\BoardId;
+use modules\projects\domain\valueObject\ProjectId;
+use modules\projects\domain\valueObject\ProjectType;
 use modules\tasks\domain\entity\BoardColumn;
 use modules\tasks\domain\repository\IBoardColumnRepository;
-use modules\tasks\domain\valueObject\BoardId;
+use modules\tasks\domain\valueObject\BoardId as TaskBoardId;
 use modules\tasks\domain\valueObject\ColumnId;
-use modules\projects\domain\valueObject\ProjectType;
 use DateTimeImmutable;
 use Yii;
 use Throwable;
 
+/**
+ * Listens for ProjectCreatedEvent (personal type only) and automatically
+ * sets up the default board + columns for the new project.
+ *
+ * Uses infrastructure-level dependencies directly (IBoardRepository,
+ * IBoardColumnRepository) rather than going through CreateBoardHandler,
+ * to avoid circular DI resolution with IEventDispatcher.
+ */
 class SetupPersonalProjectBoardListener
 {
     public function __construct(
-        private readonly CreateBoardHandler     $createBoardHandler,
+        private readonly IBoardRepository       $boardRepository,
         private readonly IBoardColumnRepository $boardColumnRepository,
+        private readonly IEventDispatcher       $eventDispatcher,
     ) {
     }
 
     /**
-     * @throws ValidationException
      * @throws Throwable
      */
     public function handle(ProjectCreatedEvent $event): void
@@ -34,19 +46,27 @@ class SetupPersonalProjectBoardListener
         if ($event->getType() !== ProjectType::PERSONAL) {
             return;
         }
+
         try {
-            $boardDto = $this->createBoardHandler->handle(new CreateBoardCommand(
-                projectId: $event->getAggregateId(),
-                name: 'default',
-                createdBy: $event->getOwnerId(),
-                description: null,
-                settings: [],
-            ));
-            $boardId = new BoardId($boardDto->id);
+            $board = new Board(
+                new BoardId(0),
+                new ProjectId($event->getAggregateId()),
+                'default',
+                new UserId($event->getOwnerId()),
+                null,
+                null,
+            );
+
+            $savedBoard = $this->boardRepository->save($board);
+
+            $this->eventDispatcher->dispatch(new BoardCreatedEvent($savedBoard));
+
+            // Create default columns for the new board
+            $boardId = new TaskBoardId($savedBoard->getId()->value());
             $columns = [
-                ['name' => 'backlog', 'label' => 'Backlog', 'sortOrder' => 0, 'isFinal' => false],
+                ['name' => 'backlog',     'label' => 'Backlog',     'sortOrder' => 0, 'isFinal' => false],
                 ['name' => 'in_progress', 'label' => 'In Progress', 'sortOrder' => 1, 'isFinal' => false],
-                ['name' => 'done', 'label' => 'Done', 'sortOrder' => 2, 'isFinal' => true],
+                ['name' => 'done',        'label' => 'Done',        'sortOrder' => 2, 'isFinal' => true],
             ];
 
             foreach ($columns as $colData) {
