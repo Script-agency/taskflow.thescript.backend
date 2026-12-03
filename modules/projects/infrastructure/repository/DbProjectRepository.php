@@ -95,6 +95,22 @@ class DbProjectRepository implements IProjectRepository
             ->count();
     }
 
+    /**
+     * @throws ValidationException
+     */
+    public function findPersonalByOwner(UserId $ownerId): ?Project
+    {
+        $row = (new Query())
+            ->from(ProjectAR::tableName())
+            ->where([
+                'owner_id' => $ownerId->value(),
+                'type' => ProjectType::PERSONAL,
+            ])
+            ->one();
+
+        return $row ? $this->hydrate($row) : null;
+    }
+
     public function remove(Project $project): void
     {
         ProjectAR::deleteAll(['id' => $project->getId()->value()]);

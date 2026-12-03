@@ -23,6 +23,7 @@ use modules\projects\infrastructure\listener\AddOwnerAsMemberListener;
 use modules\projects\infrastructure\listener\CreatePersonalProjectOnUserFirstLogin;
 use modules\projects\infrastructure\listener\ProjectLoggerListener;
 use modules\projects\infrastructure\listener\SendInvitationEmailListener;
+use modules\projects\infrastructure\listener\SetupPersonalProjectBoardListener;
 use modules\projects\infrastructure\repository\DbInvitationRepository;
 use modules\projects\infrastructure\repository\DbProjectRepository;
 use modules\projects\infrastructure\repository\DbBoardRepository;
@@ -60,6 +61,7 @@ Yii::$container->set(
 
 Yii::$container->set(AddOwnerAsMemberListener::class);
 Yii::$container->set(SendInvitationEmailListener::class);
+Yii::$container->set(SetupPersonalProjectBoardListener::class);
 
 Yii::$container->set(ModuleEventDispatcher::class, function (Container $container) {
     /** @var AddOwnerAsMemberListener $ownerListener */
@@ -68,11 +70,14 @@ Yii::$container->set(ModuleEventDispatcher::class, function (Container $containe
     $logger = $container->get(ProjectLoggerListener::class);
     /** @var SendInvitationEmailListener $invitationListener */
     $invitationListener = $container->get(SendInvitationEmailListener::class);
+    /** @var SetupPersonalProjectBoardListener $boardSetupListener */
+    $boardSetupListener = $container->get(SetupPersonalProjectBoardListener::class);
 
     $listeners = [
         ProjectCreatedEvent::class => [
             [$ownerListener, 'handleProjectCreated'],
             [$logger, 'handleProjectCreated'],
+            [$boardSetupListener, 'handle'],
         ],
         ProjectMemberAddedEvent::class => [
             [$logger, 'handleProjectMemberAdded'],

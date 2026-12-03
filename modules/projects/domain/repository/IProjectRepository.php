@@ -26,6 +26,8 @@ interface IProjectRepository
     public function findByUserWithFilters(UserId $userId, ProjectFiltersDto $filters): array; // проекты, где пользователь участник (включая владельца)
     public function countByUserWithFilters(UserId $userId, ProjectFiltersDto $filters): int;
     public function countByOwner(UserId $ownerId): int;
+
+    public function findPersonalByOwner(UserId $ownerId): ?Project;
     public function remove(Project $project): void;
 
     /**
