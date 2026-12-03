@@ -72,6 +72,9 @@ class DbProjectRepository implements IProjectRepository
         return array_map([$this, 'hydrate'], $rows);
     }
 
+    /**
+     * @throws ValidationException
+     */
     public function findByUserWithFilters(UserId $userId, ProjectFiltersDto $filters): array
     {
         $query = $this->buildFilterQuery($userId, $filters);
