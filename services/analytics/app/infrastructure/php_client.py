@@ -58,6 +58,26 @@ class PHPClient:
             )
         return self._client
 
+    @staticmethod
+    def _unwrap_item(data: Any) -> dict[str, Any]:
+        if isinstance(data, dict):
+            if isinstance(data.get("item"), dict):
+                return data["item"]
+            if isinstance(data.get("data"), dict):
+                return data["data"]
+            return data
+        return {}
+
+    @staticmethod
+    def _unwrap_list(data: Any) -> list[dict[str, Any]]:
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for key in ("items", "data"):
+                if isinstance(data.get(key), list):
+                    return data[key]
+        return []
+
     async def _request(
         self,
         method: str,
@@ -114,56 +134,105 @@ class PHPClient:
 
         raise PHPClientError(f"Unexpected failure calling {path}: {last_exc}")
 
-    # --- Методы получения справочных данных из ядра ---
+    # --- Методы получения справочных данных из Yii2 ---
 
     async def get_project(
         self,
         project_id: int,
         token: str | None = None,
     ) -> dict[str, Any]:
-        """Возвращает метаданные проекта (название и основные поля)."""
-        return await self._request("GET", f"/api/v1/projects/{project_id}", token=token)
+        """GET /project/{id} — метаданные проекта."""
+        data = await self._request("GET", f"/project/{project_id}", token=token)
+        return self._unwrap_item(data)
+
+    async def get_project_boards(
+        self,
+        project_id: int,
+        token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """GET /project/{projectId}/board — список досок проекта."""
+        data = await self._request("GET", f"/project/{project_id}/board", token=token)
+        return self._unwrap_list(data)
+
+    async def get_board(
+        self,
+        board_id: int,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        """GET /board/{id} — метаданные доски."""
+        data = await self._request("GET", f"/board/{board_id}", token=token)
+        return self._unwrap_item(data)
+
+    async def get_board_columns(
+        self,
+        board_id: int,
+        token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """GET /board/{boardId}/column — колонки доски (включая name и isFinal)."""
+        data = await self._request("GET", f"/board/{board_id}/column", token=token)
+        return self._unwrap_list(data)
 
     async def get_project_columns(
         self,
         project_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Возвращает колонки проекта, включая флаг финальной колонки (is_final)."""
-        data = await self._request(
-            "GET", f"/api/v1/projects/{project_id}/columns", token=token
-        )
-        return data if isinstance(data, list) else data.get("items", [])
-
-    async def get_project_tasks_metadata(
-        self,
-        project_id: int,
-        token: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Возвращает справочные поля задач (SP-стикеры, complexity/difficulty)."""
-        data = await self._request(
-            "GET", f"/api/v1/projects/{project_id}/tasks", token=token
-        )
-        return data if isinstance(data, list) else data.get("items", [])
+        """Возвращает все колонки проекта через его доски."""
+        boards = await self.get_project_boards(project_id, token=token)
+        columns: list[dict[str, Any]] = []
+        for board in boards:
+            board_id = board.get("id")
+            if board_id is not None:
+                board_cols = await self.get_board_columns(int(board_id), token=token)
+                columns.extend(board_cols)
+        return columns
 
     async def get_project_members(
         self,
         project_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Возвращает список участников проекта."""
-        data = await self._request(
-            "GET", f"/api/v1/projects/{project_id}/members", token=token
-        )
-        return data if isinstance(data, list) else data.get("items", [])
+        """GET /project/{projectId}/member — участники проекта."""
+        data = await self._request("GET", f"/project/{project_id}/member", token=token)
+        return self._unwrap_list(data)
+
+    async def get_company(
+        self,
+        company_id: int,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        """GET /company/{id} — метаданные компании."""
+        data = await self._request("GET", f"/company/{company_id}", token=token)
+        return self._unwrap_item(data)
 
     async def get_company_members(
         self,
         company_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Возвращает список участников компании."""
+        """GET /company/{companyId}/member — участники компании."""
+        data = await self._request("GET", f"/company/{company_id}/member", token=token)
+        return self._unwrap_list(data)
+
+    async def get_task(
+        self,
+        task_id: int,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        """GET /task/{id} — данные задачи."""
+        data = await self._request("GET", f"/task/{task_id}", token=token)
+        return self._unwrap_item(data)
+
+    async def get_project_tasks_metadata(
+        self,
+        project_id: int,
+        token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """GET /task?projectId={projectId} — задачи проекта (SP/сложность)."""
         data = await self._request(
-            "GET", f"/api/v1/companies/{company_id}/members", token=token
+            "GET",
+            "/task",
+            token=token,
+            params={"projectId": project_id},
         )
-        return data if isinstance(data, list) else data.get("items", [])
+        return self._unwrap_list(data)
