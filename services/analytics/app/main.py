@@ -1,70 +1,81 @@
-import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from __future__ import annotations
 
+import os
+
+import redis.asyncio as aioredis
 from fastapi import FastAPI
-from redis.asyncio import Redis
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import settings
 
-logging.basicConfig(level=settings.log_level.upper())
-logger = logging.getLogger(__name__)
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    engine: AsyncEngine = create_async_engine(
-        settings.mysql_dsn,
-        pool_pre_ping=True,
-        pool_size=5,
-        max_overflow=10,
-    )
-    redis_client: Redis = Redis.from_url(settings.redis_url, decode_responses=True)
-
-    app.state.db_engine = engine
-    app.state.redis = redis_client
-    logger.info("Analytics API started: DB and Redis pools initialized")
-
-    try:
-        yield
-    finally:
-        await redis_client.aclose()
-        await engine.dispose()
-        logger.info("Analytics API stopped: DB and Redis pools closed")
-
-
 app = FastAPI(
-    title="TASKFLOW Analytics API",
-    version="1.0.0",
+    title="TaskFlow Analytics API",
     docs_url="/api/analytics/docs",
     openapi_url="/api/analytics/openapi.json",
-    lifespan=lifespan,
 )
 
 
-@app.get("/api/analytics/health")
-async def health_check() -> dict[str, str]:
-    mysql_status = "ok"
-    redis_status = "ok"
+def _get_database_url() -> str:
+    return (
+        getattr(settings, "database_url", None)
+        or getattr(settings, "mysql_url", None)
+        or getattr(settings, "mysql_dsn", None)
+        or os.getenv("DATABASE_URL", "")
+    )
 
+
+def _get_redis_url() -> str:
+    return (
+        getattr(settings, "redis_url", None)
+        or os.getenv("REDIS_URL", "redis://cache:6379/0")
+    )
+
+
+async def check_mysql() -> bool:
+    database_url = _get_database_url()
+    if not database_url:
+        return False
+    engine = create_async_engine(database_url, pool_pre_ping=True)
     try:
-        async with app.state.db_engine.connect() as conn:
+        async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
-    except Exception as exc:
-        logger.warning("MySQL healthcheck failed: %s", exc)
-        mysql_status = "error"
+        return True
+    except Exception:
+        return False
+    finally:
+        await engine.dispose()
 
+
+async def check_redis() -> bool:
+    client = aioredis.from_url(
+        _get_redis_url(),
+        socket_connect_timeout=2,
+        socket_timeout=2,
+    )
     try:
-        await app.state.redis.ping()
-    except Exception as exc:
-        logger.warning("Redis healthcheck failed: %s", exc)
-        redis_status = "error"
+        await client.ping()
+        return True
+    except Exception:
+        return False
+    finally:
+        await client.aclose()
 
-    overall = "ok" if mysql_status == "ok" and redis_status == "ok" else "degraded"
-    return {
-        "status": overall,
-        "mysql": mysql_status,
-        "redis": redis_status,
-    }
+
+@app.get("/api/analytics/health")
+async def health() -> JSONResponse:
+    mysql_ok = await check_mysql()
+    redis_ok = await check_redis()
+
+    status_code = 200 if mysql_ok else 503
+    overall_status = "ok" if (mysql_ok and redis_ok) else "degraded"
+
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "status": overall_status,
+            "mysql": "ok" if mysql_ok else "error",
+            "redis": "ok" if redis_ok else "error",
+        },
+    )
