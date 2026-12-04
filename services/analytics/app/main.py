@@ -3,10 +3,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from app.api.routers import boards, projects
 from app.config import settings
 
 logging.basicConfig(level=settings.log_level.upper())
@@ -43,9 +45,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.include_router(projects.router)
+app.include_router(boards.router)
+
 
 @app.get("/api/analytics/health")
-async def health_check() -> dict[str, str]:
+async def health_check() -> JSONResponse:
     mysql_status = "ok"
     redis_status = "ok"
 
@@ -62,9 +67,13 @@ async def health_check() -> dict[str, str]:
         logger.warning("Redis healthcheck failed: %s", exc)
         redis_status = "error"
 
+    status_code = 200 if mysql_status == "ok" else 503
     overall = "ok" if mysql_status == "ok" and redis_status == "ok" else "degraded"
-    return {
-        "status": overall,
-        "mysql": mysql_status,
-        "redis": redis_status,
-    }
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "status": overall,
+            "mysql": mysql_status,
+            "redis": redis_status,
+        },
+    )
