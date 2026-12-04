@@ -1,0 +1,194 @@
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+from app.api.dependencies import (
+    CurrentUser,
+    get_current_user,
+    get_php_client,
+    require_admin,
+    verify_project_access,
+)
+from app.infrastructure.php_client import PHPClient, PHPNotFoundError
+
+
+def _generate_rsa_pair() -> tuple[str, str]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    pub_pem = (
+        private_key.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+    return priv_pem, pub_pem
+
+
+@pytest.mark.asyncio
+async def test_php_client_yii_routes():
+    visited_paths: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        visited_paths.append(request.url.path)
+        if request.url.path == "/project/10":
+            return httpx.Response(200, json={"id": 10, "name": "Alpha"})
+        if request.url.path == "/project/10/member":
+            return httpx.Response(200, json=[{"userId": 1, "role": "owner"}])
+        if request.url.path == "/project/10/board":
+            return httpx.Response(200, json=[{"id": 5, "projectId": 10}])
+        if request.url.path == "/board/5/column":
+            return httpx.Response(
+                200,
+                json=[{"id": 12, "name": "Done", "isFinal": True}],
+            )
+        if request.url.path == "/company/3/member":
+            return httpx.Response(200, json=[{"userId": 1, "role": "admin"}])
+        return httpx.Response(404, json={"error": "Not found"})
+
+    client = PHPClient(
+        base_url="http://webserver",
+        retry_backoff=0.01,
+        transport=httpx.MockTransport(handler),
+    )
+
+    project = await client.get_project(10)
+    assert project["name"] == "Alpha"
+
+    members = await client.get_project_members(10)
+    assert len(members) == 1
+
+    cols = await client.get_project_columns(10)
+    assert cols == [{"id": 12, "name": "Done", "isFinal": True}]
+
+    comp_members = await client.get_company_members(3)
+    assert comp_members[0]["role"] == "admin"
+
+    assert visited_paths == [
+        "/project/10",
+        "/project/10/member",
+        "/project/10/board",
+        "/board/5/column",
+        "/company/3/member",
+    ]
+
+    with pytest.raises(PHPNotFoundError):
+        await client.get_project(999)
+
+    await client.close()
+
+
+def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
+    priv_pem, pub_pem = _generate_rsa_pair()
+    monkeypatch.setenv("JWT_ALGORITHM", "RS256")
+    monkeypatch.setenv("JWT_PUBLIC_KEY", pub_pem)
+    monkeypatch.setenv("OAUTH2_CLIENT_ID", "taskflow")
+
+    test_app = FastAPI()
+
+    @test_app.get("/me")
+    async def me(user: CurrentUser = Depends(get_current_user)):
+        return {"user_id": user.user_id, "is_admin": user.is_admin}
+
+    @test_app.get("/admin")
+    async def admin_only(user: CurrentUser = Depends(require_admin)):
+        return {"ok": True}
+
+    @test_app.get("/projects/{projectId}/check")
+    async def project_check(
+        projectId: int,
+        user: CurrentUser = Depends(verify_project_access),
+    ):
+        return {"project_id": projectId, "user_id": user.user_id}
+
+    async def fake_php_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/project/10":
+            return httpx.Response(200, json={"id": 10})
+        if request.url.path == "/project/10/member":
+            return httpx.Response(200, json=[{"userId": 42}])
+        return httpx.Response(404)
+
+    async def override_php_client():
+        c = PHPClient(base_url="http://webserver", transport=httpx.MockTransport(fake_php_handler))
+        await c.connect()
+        try:
+            yield c
+        finally:
+            await c.close()
+
+    test_app.dependency_overrides[get_php_client] = override_php_client
+    client = TestClient(test_app)
+
+    now = datetime.now(UTC)
+
+    # 1. Токен без aud -> 401
+    token_no_aud = jwt.encode(
+        {"sub": "42", "exp": now + timedelta(minutes=10)},
+        priv_pem,
+        algorithm="RS256",
+    )
+    assert client.get("/me", headers={"Authorization": f"Bearer {token_no_aud}"}).status_code == 401
+
+    # 2. Токен с неверным client_id -> 401
+    token_wrong_client = jwt.encode(
+        {
+            "sub": "42",
+            "aud": "taskflow",
+            "client_id": "other",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
+    assert (
+        client.get("/me", headers={"Authorization": f"Bearer {token_wrong_client}"}).status_code
+        == 401
+    )
+
+    # 3. Валидный RS256 токен участника проекта 10 -> 200, чужого -> 403
+    token_member = jwt.encode(
+        {
+            "sub": "42",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
+    assert (
+        client.get(
+            "/projects/10/check",
+            headers={"Authorization": f"Bearer {token_member}"},
+        ).status_code
+        == 200
+    )
+
+    token_stranger = jwt.encode(
+        {
+            "sub": "99",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
+    assert (
+        client.get(
+            "/projects/10/check",
+            headers={"Authorization": f"Bearer {token_stranger}"},
+        ).status_code
+        == 403
+    )
