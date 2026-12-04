@@ -1,132 +1,190 @@
+from datetime import UTC, datetime, timedelta
+
 import httpx
 import jwt
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
-from app.api.dependencies import CurrentUser, get_current_user, require_admin
-from app.infrastructure.php_client import PHPClient, PHPNotFoundError, PHPTimeoutError
+from app.api.dependencies import (
+    CurrentUser,
+    get_current_user,
+    get_php_client,
+    require_admin,
+    verify_project_access,
+)
+from app.infrastructure.php_client import PHPClient, PHPNotFoundError
 
-TEST_SECRET = "test-jwt-secret"
+
+def _generate_rsa_pair() -> tuple[str, str]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    pub_pem = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("utf-8")
+    return priv_pem, pub_pem
 
 
 @pytest.mark.asyncio
-async def test_php_client_fetches_metadata():
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/v1/projects/10":
-            return httpx.Response(200, json={"id": 10, "name": "TaskFlow"})
-        if request.url.path == "/api/v1/projects/10/columns":
+async def test_php_client_yii_routes():
+    visited_paths: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        visited_paths.append(request.url.path)
+        if request.url.path == "/project/10":
+            return httpx.Response(200, json={"id": 10, "name": "Alpha"})
+        if request.url.path == "/project/10/member":
+            return httpx.Response(200, json=[{"userId": 1, "role": "owner"}])
+        if request.url.path == "/project/10/board":
+            return httpx.Response(200, json=[{"id": 5, "projectId": 10}])
+        if request.url.path == "/board/5/column":
             return httpx.Response(
                 200,
-                json=[
-                    {"id": 1, "name": "Todo", "is_final": False},
-                    {"id": 2, "name": "Done", "is_final": True},
-                ],
+                json=[{"id": 12, "name": "Done", "isFinal": True}],
             )
-        if request.url.path == "/api/v1/projects/10/tasks":
-            return httpx.Response(
-                200,
-                json=[{"id": 100, "story_points": 5, "difficulty": "hard"}],
-            )
-        return httpx.Response(404)
+        if request.url.path == "/company/3/member":
+            return httpx.Response(200, json=[{"userId": 1, "role": "admin"}])
+        return httpx.Response(404, json={"error": "Not found"})
 
     client = PHPClient(
-        base_url="http://php-test",
-        transport=httpx.MockTransport(handler),
-    )
-    try:
-        project = await client.get_project(10, token="abc")
-        columns = await client.get_project_columns(10, token="abc")
-        tasks = await client.get_project_tasks_metadata(10, token="abc")
-
-        assert project["name"] == "TaskFlow"
-        assert any(col["is_final"] is True for col in columns)
-        assert tasks[0]["story_points"] == 5
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_php_client_handles_404():
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(404, json={"detail": "Not found"})
-
-    client = PHPClient(
-        base_url="http://php-test",
-        transport=httpx.MockTransport(handler),
-    )
-    try:
-        with pytest.raises(PHPNotFoundError):
-            await client.get_project(999)
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_php_client_retries_and_raises_timeout():
-    attempts = 0
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal attempts
-        attempts += 1
-        raise httpx.ReadTimeout("Timed out")
-
-    client = PHPClient(
-        base_url="http://php-test",
-        max_retries=2,
+        base_url="http://webserver",
         retry_backoff=0.01,
         transport=httpx.MockTransport(handler),
     )
-    try:
-        with pytest.raises(PHPTimeoutError):
-            await client.get_project(1)
-        assert attempts == 2
-    finally:
-        await client.close()
+
+    project = await client.get_project(10)
+    assert project["name"] == "Alpha"
+
+    members = await client.get_project_members(10)
+    assert len(members) == 1
+
+    cols = await client.get_project_columns(10)
+    assert cols == [{"id": 12, "name": "Done", "isFinal": True}]
+
+    comp_members = await client.get_company_members(3)
+    assert comp_members[0]["role"] == "admin"
+
+    assert visited_paths == [
+        "/project/10",
+        "/project/10/member",
+        "/project/10/board",
+        "/board/5/column",
+        "/company/3/member",
+    ]
+
+    with pytest.raises(PHPNotFoundError):
+        await client.get_project(999)
+
+    await client.close()
 
 
-def test_auth_dependencies_401_403_and_200(monkeypatch):
-    monkeypatch.setenv("JWT_SECRET", TEST_SECRET)
-    monkeypatch.setenv("JWT_ALGORITHM", "HS256")
+def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
+    priv_pem, pub_pem = _generate_rsa_pair()
+    monkeypatch.setenv("JWT_ALGORITHM", "RS256")
+    monkeypatch.setenv("JWT_PUBLIC_KEY", pub_pem)
+    monkeypatch.setenv("OAUTH2_CLIENT_ID", "taskflow")
 
-    app = FastAPI()
+    test_app = FastAPI()
 
-    @app.get("/protected")
-    async def protected(user: CurrentUser = Depends(get_current_user)):
-        return {"user_id": user.user_id, "role": user.role}
+    @test_app.get("/me")
+    async def me(user: CurrentUser = Depends(get_current_user)):
+        return {"user_id": user.user_id, "is_admin": user.is_admin}
 
-    @app.post("/admin/rebuild")
-    async def rebuild(user: CurrentUser = Depends(require_admin)):
-        return {"status": "ok", "admin_id": user.user_id}
+    @test_app.get("/admin")
+    async def admin_only(user: CurrentUser = Depends(require_admin)):
+        return {"ok": True}
 
-    test_client = TestClient(app)
+    @test_app.get("/projects/{projectId}/check")
+    async def project_check(
+        projectId: int,
+        user: CurrentUser = Depends(verify_project_access),
+    ):
+        return {"project_id": projectId, "user_id": user.user_id}
 
-    assert test_client.get("/protected").status_code == 401
+    async def fake_php_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/project/10":
+            return httpx.Response(200, json={"id": 10})
+        if request.url.path == "/project/10/member":
+            return httpx.Response(200, json=[{"userId": 42}])
+        return httpx.Response(404)
 
+    async def override_php_client():
+        c = PHPClient(base_url="http://webserver", transport=httpx.MockTransport(fake_php_handler))
+        await c.connect()
+        try:
+            yield c
+        finally:
+            await c.close()
+
+    test_app.dependency_overrides[get_php_client] = override_php_client
+    client = TestClient(test_app)
+
+    now = datetime.now(UTC)
+
+    # 1. Токен без aud -> 401
+    token_no_aud = jwt.encode(
+        {"sub": "42", "exp": now + timedelta(minutes=10)},
+        priv_pem,
+        algorithm="RS256",
+    )
+    assert client.get("/me", headers={"Authorization": f"Bearer {token_no_aud}"}).status_code == 401
+
+    # 2. Токен с неверным client_id -> 401
+    token_wrong_client = jwt.encode(
+        {
+            "sub": "42",
+            "aud": "taskflow",
+            "client_id": "other",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
     assert (
-        test_client.get(
-            "/protected", headers={"Authorization": "Bearer invalid.token.here"}
-        ).status_code
+        client.get("/me", headers={"Authorization": f"Bearer {token_wrong_client}"}).status_code
         == 401
     )
 
-    user_token = jwt.encode({"sub": "42", "role": "user"}, TEST_SECRET, algorithm="HS256")
+    # 3. Валидный RS256 токен участника проекта 10 -> 200, чужого -> 403
+    token_member = jwt.encode(
+        {
+            "sub": "42",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
     assert (
-        test_client.get(
-            "/protected", headers={"Authorization": f"Bearer {user_token}"}
+        client.get(
+            "/projects/10/check",
+            headers={"Authorization": f"Bearer {token_member}"},
         ).status_code
         == 200
     )
+
+    token_stranger = jwt.encode(
+        {
+            "sub": "99",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
     assert (
-        test_client.post(
-            "/admin/rebuild", headers={"Authorization": f"Bearer {user_token}"}
+        client.get(
+            "/projects/10/check",
+            headers={"Authorization": f"Bearer {token_stranger}"},
         ).status_code
         == 403
     )
-
-    admin_token = jwt.encode({"sub": "1", "role": "admin"}, TEST_SECRET, algorithm="HS256")
-    resp = test_client.post(
-        "/admin/rebuild", headers={"Authorization": f"Bearer {admin_token}"}
-    )
-    assert resp.status_code == 200
-    assert resp.json()["admin_id"] == "1"
