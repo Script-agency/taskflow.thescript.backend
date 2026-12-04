@@ -7,9 +7,11 @@ import signal
 import socket
 
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.infrastructure.redis_client import RedisClient, RedisUnavailableError
-from app.orchestration.event_processor import EventProcessor
+from app.config import settings
+from app.infrastructure.redis_client import RedisClient, RedisUnavailableError, StreamEvent
+from app.orchestration.event_processor import EventProcessor, build_default_event_processor
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -26,6 +28,7 @@ class AnalyticsWorker:
         consumer_name: str | None = None,
         batch_size: int = 10,
         block_ms: int = 1000,
+        reclaim_idle_ms: int = 60_000,
         base_backoff: float = 1.0,
         max_backoff: float = 30.0,
     ) -> None:
@@ -34,6 +37,7 @@ class AnalyticsWorker:
         self._consumer_name = consumer_name or f"worker-{socket.gethostname()}-{os.getpid()}"
         self._batch_size = batch_size
         self._block_ms = block_ms
+        self._reclaim_idle_ms = reclaim_idle_ms
         self._base_backoff = base_backoff
         self._max_backoff = max_backoff
         self._stop_event = asyncio.Event()
@@ -59,15 +63,32 @@ class AnalyticsWorker:
                 await self._redis.ensure_consumer_group()
                 return
             except RedisUnavailableError as exc:
-                logger.warning("Redis unavailable during startup (%s). Retrying in %.1fs", exc, backoff)
+                logger.warning(
+                    "Redis unavailable during startup (%s). Retrying in %.1fs",
+                    exc,
+                    backoff,
+                )
                 await self._sleep_or_stop(backoff)
                 backoff = min(backoff * 2, self._max_backoff)
 
     async def _sleep_or_stop(self, seconds: float) -> None:
         try:
             await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
+
+    async def _process_and_ack(self, event: StreamEvent) -> None:
+        if event.payload.get("__invalid_json__"):
+            logger.warning(
+                "Invalid JSON in stream message %s; acknowledging poison event: %s",
+                event.message_id,
+                event.payload.get("raw"),
+            )
+            await self._redis.ack_event(event.message_id)
+            return
+
+        await self._processor.process_event(event.payload)
+        await self._redis.ack_event(event.message_id)
 
     async def run(self) -> None:
         self._install_signal_handlers()
@@ -79,6 +100,19 @@ class AnalyticsWorker:
         try:
             while not self._stop_event.is_set():
                 try:
+                    reclaimed = await self._redis.reclaim_stale_events(
+                        consumer_name=self._consumer_name,
+                        min_idle_time_ms=self._reclaim_idle_ms,
+                        count=self._batch_size,
+                    )
+                    for event in reclaimed:
+                        await self._process_and_ack(event)
+                        if self._stop_event.is_set():
+                            break
+
+                    if self._stop_event.is_set():
+                        break
+
                     events = await self._redis.read_events(
                         consumer_name=self._consumer_name,
                         count=self._batch_size,
@@ -87,8 +121,7 @@ class AnalyticsWorker:
                     backoff = self._base_backoff
 
                     for event in events:
-                        await self._processor.process_event(event.payload)
-                        await self._redis.ack_event(event.message_id)
+                        await self._process_and_ack(event)
                         if self._stop_event.is_set():
                             break
 
@@ -96,8 +129,8 @@ class AnalyticsWorker:
                     logger.error("Backend error (%s). Retrying in %.1fs", exc, backoff)
                     await self._sleep_or_stop(backoff)
                     backoff = min(backoff * 2, self._max_backoff)
-                except Exception as exc:
-                    logger.exception("Unexpected error in worker loop: %s", exc)
+                except RuntimeError as exc:
+                    logger.error("Event processing error (%s). Retrying in %.1fs", exc, backoff)
                     await self._sleep_or_stop(backoff)
                     backoff = min(backoff * 2, self._max_backoff)
         finally:
@@ -106,11 +139,16 @@ class AnalyticsWorker:
 
 
 async def main() -> None:
-    redis_url = os.getenv("REDIS_URL", "redis://cache:6379/0")
+    redis_url = os.getenv("REDIS_URL", settings.redis_url)
+    mysql_dsn = os.getenv("MYSQL_DSN", settings.mysql_dsn)
+    engine = create_async_engine(mysql_dsn, pool_pre_ping=True)
     redis_client = RedisClient(redis_url=redis_url)
-    processor = EventProcessor()
+    processor = build_default_event_processor(engine)
     worker = AnalyticsWorker(redis_client=redis_client, event_processor=processor)
-    await worker.run()
+    try:
+        await worker.run()
+    finally:
+        await engine.dispose()
 
 
 if __name__ == "__main__":

@@ -1,18 +1,15 @@
 from __future__ import annotations
 
 import json
-import logging
 from dataclasses import dataclass
 from typing import Any
 
 import redis.asyncio as aioredis
 from redis.exceptions import RedisError, ResponseError
 
-logger = logging.getLogger(__name__)
-
 
 class RedisUnavailableError(Exception):
-    pass
+    """Выбрасывается при недоступности Redis (для возврата HTTP 503 в API)."""
 
 
 @dataclass(slots=True)
@@ -22,6 +19,8 @@ class StreamEvent:
 
 
 class RedisClient:
+    """Асинхронный клиент Redis: очередь событий (at-least-once) и кэш срезов."""
+
     def __init__(
         self,
         redis_url: str,
@@ -56,6 +55,16 @@ class RedisClient:
         if self._client is None:
             raise RedisUnavailableError("Redis client is not connected")
         return self._client
+
+    @staticmethod
+    def _decode_event_payload(raw: str) -> dict[str, Any]:
+        try:
+            decoded = json.loads(raw)
+            if isinstance(decoded, dict):
+                return decoded
+            return {"__invalid_json__": True, "raw": raw}
+        except json.JSONDecodeError:
+            return {"__invalid_json__": True, "raw": raw}
 
     async def ensure_consumer_group(self, stream: str | None = None) -> None:
         client = self._get_client()
@@ -128,6 +137,7 @@ class RedisClient:
         count: int = 10,
         stream: str | None = None,
     ) -> list[StreamEvent]:
+        """Забирает неподтверждённые сообщения упавших воркеров для повторной обработки."""
         client = self._get_client()
         target_stream = stream or self._stream_name
         try:
@@ -139,29 +149,18 @@ class RedisClient:
                 start_id="0-0",
                 count=count,
             )
-            return self._parse_messages(messages)
-        except RedisError as exc:
-            raise RedisUnavailableError(f"Failed to reclaim stale events: {exc}") from exc
-
-    @staticmethod
-    def _parse_messages(messages: list[Any]) -> list[StreamEvent]:
-        events: list[StreamEvent] = []
-        for msg_id, fields in messages:
-            raw = fields.get("data", "{}")
-            try:
-                payload = json.loads(raw)
-                if not isinstance(payload, dict):
-                    raise ValueError("Event payload must be a JSON object")
-                events.append(StreamEvent(message_id=msg_id, payload=payload))
-            except (json.JSONDecodeError, ValueError) as exc:
-                logger.error("Invalid JSON in stream message %s: %s", msg_id, exc)
+            events: list[StreamEvent] = []
+            for msg_id, fields in messages:
+                raw = fields.get("data", "{}")
                 events.append(
                     StreamEvent(
                         message_id=msg_id,
-                        payload={"__invalid_json__": True, "raw": raw},
+                        payload=self._decode_event_payload(raw),
                     )
                 )
-        return events
+            return events
+        except RedisError as exc:
+            raise RedisUnavailableError(f"Failed to reclaim stale events: {exc}") from exc
 
     @classmethod
     def _parse_stream_messages(cls, response: list[Any]) -> list[StreamEvent]:
@@ -169,7 +168,14 @@ class RedisClient:
         if not response:
             return events
         for _stream_key, messages in response:
-            events.extend(cls._parse_messages(messages))
+            for msg_id, fields in messages:
+                raw = fields.get("data", "{}")
+                events.append(
+                    StreamEvent(
+                        message_id=msg_id,
+                        payload=cls._decode_event_payload(raw),
+                    )
+                )
         return events
 
     async def get_cache(self, key: str) -> Any | None:

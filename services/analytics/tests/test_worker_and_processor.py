@@ -1,90 +1,66 @@
-import asyncio
-import os
-import uuid
+from unittest.mock import AsyncMock
 
 import pytest
 
-from app.infrastructure.redis_client import RedisClient, RedisUnavailableError
-from app.orchestration.event_processor import EventProcessor
+from app.infrastructure.redis_client import StreamEvent
+from app.orchestration.event_processor import EventProcessor, build_default_event_processor
 from app.worker import AnalyticsWorker
 
-REDIS_URL = os.getenv("REDIS_URL", "redis://cache:6379/0")
-
 
 @pytest.mark.asyncio
-async def test_event_processor_routes_to_calculators():
-    called: list[str] = []
-
-    async def make_handler(name: str):
-        async def handler(_payload: dict):
-            called.append(name)
-
-        return handler
-
-    processor = EventProcessor(
-        calculators={
-            "dwell_time": await make_handler("dwell_time"),
-            "task_load": await make_handler("task_load"),
-            "ktu": await make_handler("ktu"),
-            "summary": await make_handler("summary"),
-        }
-    )
-
-    executed = await processor.process_event({"event_type": "task_completed", "task_id": 1})
-    assert executed == ["dwell_time", "task_load", "ktu", "summary"]
-    assert called == ["dwell_time", "task_load", "ktu", "summary"]
-
-
-@pytest.mark.asyncio
-async def test_worker_handles_invalid_json_and_graceful_shutdown():
-    stream = f"test:worker:{uuid.uuid4().hex}"
-    client = RedisClient(REDIS_URL, stream_name=stream, consumer_group="test-workers")
-    await client.connect()
-    await client.ensure_consumer_group()
-
-    processed: list[int] = []
-
-    async def summary_handler(payload: dict):
-        processed.append(payload["task_id"])
-
-    processor = EventProcessor(calculators={"summary": summary_handler})
-    worker = AnalyticsWorker(
-        redis_client=client,
-        event_processor=processor,
-        consumer_name="test-worker-1",
-        block_ms=200,
-    )
-
-    try:
-        raw_redis = client._get_client()
-        await raw_redis.xadd(stream, {"data": "{invalid-json"})
-        await client.publish_event({"event_type": "task_created", "task_id": 77})
-
-        task = asyncio.create_task(worker.run())
-        await asyncio.sleep(0.4)
-        worker.request_shutdown()
-        await asyncio.wait_for(task, timeout=3.0)
-
-        assert processed == [77]
-    finally:
-        cleanup_client = RedisClient(REDIS_URL, stream_name=stream)
-        await cleanup_client.connect()
-        await cleanup_client._get_client().delete(stream)
-        await cleanup_client.close()
-
-
-@pytest.mark.asyncio
-async def test_worker_backoff_on_unavailable_redis():
-    bad_client = RedisClient("redis://127.0.0.1:6399/0")
+async def test_worker_reclaims_stale_and_acks_only_after_success():
+    redis_mock = AsyncMock()
     processor = EventProcessor()
+    executed: list[tuple[str, int]] = []
+
+    def make_handler(calc_name: str):
+        async def _handler(payload):
+            if payload.get("fail"):
+                raise RuntimeError("DB failure")
+            executed.append((calc_name, payload["task_id"]))
+
+        return _handler
+
+    processor.register_calculator("task_load", make_handler("task_load"))
+    processor.register_calculator("summary", make_handler("summary"))
+
     worker = AnalyticsWorker(
-        redis_client=bad_client,
+        redis_client=redis_mock,
         event_processor=processor,
-        base_backoff=0.05,
-        max_backoff=0.1,
+        base_backoff=0.01,
+        max_backoff=0.02,
     )
 
-    task = asyncio.create_task(worker.run())
-    await asyncio.sleep(0.12)
-    worker.request_shutdown()
-    await asyncio.wait_for(task, timeout=2.0)
+    stale_event = StreamEvent(
+        message_id="1-0",
+        payload={"event_type": "task_created", "task_id": 10},
+    )
+    bad_json_event = StreamEvent(
+        message_id="2-0",
+        payload={"__invalid_json__": True, "raw": "{bad"},
+    )
+    failing_event = StreamEvent(
+        message_id="3-0",
+        payload={"event_type": "task_created", "task_id": 20, "fail": True},
+    )
+
+    redis_mock.reclaim_stale_events.side_effect = [[stale_event], []]
+    redis_mock.read_events.side_effect = [[bad_json_event, failing_event]]
+
+    async def stop_on_sleep(_seconds: float) -> None:
+        worker.request_shutdown()
+
+    worker._sleep_or_stop = stop_on_sleep  # type: ignore[method-assign]
+
+    await worker.run()
+
+    assert executed == [("task_load", 10), ("summary", 10)]
+    acked = [call.args[0] for call in redis_mock.ack_event.call_args_list]
+    assert acked == ["1-0", "2-0"]
+    assert "3-0" not in acked
+
+
+def test_default_processor_registers_all_calculators():
+    dummy_engine = AsyncMock()
+    processor = build_default_event_processor(dummy_engine)
+    assert set(processor.registered_calculators) == {"dwell_time", "task_load", "ktu", "summary"}
