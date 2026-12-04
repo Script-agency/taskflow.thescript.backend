@@ -5,7 +5,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.config import settings
@@ -53,13 +55,13 @@ async def health_check() -> JSONResponse:
     try:
         async with app.state.db_engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
-    except Exception as exc:
+    except (SQLAlchemyError, OSError) as exc:
         logger.warning("MySQL healthcheck failed: %s", exc)
         mysql_status = "error"
 
     try:
         await app.state.redis.ping()
-    except Exception as exc:
+    except (RedisError, OSError) as exc:
         logger.warning("Redis healthcheck failed: %s", exc)
         redis_status = "error"
 
