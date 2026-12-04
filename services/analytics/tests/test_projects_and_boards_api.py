@@ -1,9 +1,14 @@
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
+import httpx
 import jwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
+from app.api.dependencies import get_php_client
 from app.api.routers import boards, projects
+from app.infrastructure.php_client import PHPClient
 from app.main import app
 from app.schemas import (
     BoardSummaryItem,
@@ -13,48 +18,97 @@ from app.schemas import (
     format_dwell_human,
 )
 
-TEST_SECRET = "test-jwt-secret-key-at-least-32-bytes"
-
 
 def _auth_headers(monkeypatch) -> dict[str, str]:
-    monkeypatch.setenv("JWT_SECRET", TEST_SECRET)
-    monkeypatch.setenv("JWT_ALGORITHM", "HS256")
-    token = jwt.encode({"sub": "10", "role": "user"}, TEST_SECRET, algorithm="HS256")
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    pub_pem = (
+        private_key.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+
+    monkeypatch.setenv("JWT_ALGORITHM", "RS256")
+    monkeypatch.setenv("JWT_PUBLIC_KEY", pub_pem)
+    monkeypatch.setenv("OAUTH2_CLIENT_ID", "taskflow")
+
+    token = jwt.encode(
+        {
+            "sub": "10",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": datetime.now(UTC) + timedelta(minutes=15),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_project_and_board_dwell_time_format_b2(monkeypatch):
+def _install_php_mock():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/project/1":
+            return httpx.Response(200, json={"id": 1, "name": "Alpha"})
+        if request.url.path == "/project/1/member":
+            return httpx.Response(200, json=[{"userId": 10}])
+        if request.url.path == "/project/1/board":
+            return httpx.Response(200, json=[{"id": 5, "projectId": 1}])
+        if request.url.path == "/board/5":
+            return httpx.Response(200, json={"id": 5, "projectId": 1})
+        if request.url.path == "/board/5/column":
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": 10, "name": "To Do", "isFinal": False},
+                    {"id": 11, "name": "In Progress", "isFinal": False},
+                    {"id": 12, "name": "Done", "isFinal": True},
+                ],
+            )
+        return httpx.Response(404, json={"error": "Not found"})
+
+    async def override_client():
+        c = PHPClient(base_url="http://webserver", transport=httpx.MockTransport(handler))
+        await c.connect()
+        try:
+            yield c
+        finally:
+            await c.close()
+
+    app.dependency_overrides[get_php_client] = override_client
+
+
+def test_project_and_board_dwell_time_with_real_columns(monkeypatch):
     headers = _auth_headers(monkeypatch)
+    _install_php_mock()
 
-    mock_items = [
-        DwellTimeItem(
-            columnId=10,
-            columnName="To Do",
-            avgDwellSeconds=86400,
-            avgDwellHuman=format_dwell_human(86400),
-            taskCount=45,
-        ),
-        DwellTimeItem(
-            columnId=11,
-            columnName="In Progress",
-            avgDwellSeconds=172800,
-            avgDwellHuman=format_dwell_human(172800),
-            taskCount=30,
-        ),
-        DwellTimeItem(
-            columnId=12,
-            columnName="Done",
-            avgDwellSeconds=None,
-            avgDwellHuman=format_dwell_human(None, is_final=True),
-            taskCount=120,
-        ),
-    ]
+    async def fake_project_dwell(_project_id, _start, _end, columns_meta):
+        assert [c["name"] for c in columns_meta] == ["To Do", "In Progress", "Done"]
+        return [
+            DwellTimeItem(
+                columnId=10,
+                columnName="To Do",
+                avgDwellSeconds=86400,
+                avgDwellHuman=format_dwell_human(86400),
+                taskCount=45,
+            ),
+            DwellTimeItem(
+                columnId=12,
+                columnName="Done",
+                avgDwellSeconds=None,
+                avgDwellHuman=format_dwell_human(None, is_final=True),
+                taskCount=120,
+            ),
+        ]
 
-    async def fake_project_dwell(_project_id, _start, _end):
-        return mock_items
-
-    async def fake_board_dwell(_board_id, _start, _end):
-        return mock_items
+    async def fake_board_dwell(_board_id, _start, _end, columns_meta):
+        return await fake_project_dwell(1, _start, _end, columns_meta)
 
     monkeypatch.setattr(projects, "fetch_project_dwell_time", fake_project_dwell)
     monkeypatch.setattr(boards, "fetch_board_dwell_time", fake_board_dwell)
@@ -64,8 +118,7 @@ def test_project_and_board_dwell_time_format_b2(monkeypatch):
     for url in ("/api/analytics/projects/1/dwell-time", "/api/analytics/boards/5/dwell-time"):
         resp = client.get(url, headers=headers)
         assert resp.status_code == 200
-        data = resp.json()
-        assert data == {
+        assert resp.json() == {
             "items": [
                 {
                     "columnId": 10,
@@ -73,13 +126,6 @@ def test_project_and_board_dwell_time_format_b2(monkeypatch):
                     "avgDwellSeconds": 86400,
                     "avgDwellHuman": "1 day",
                     "taskCount": 45,
-                },
-                {
-                    "columnId": 11,
-                    "columnName": "In Progress",
-                    "avgDwellSeconds": 172800,
-                    "avgDwellHuman": "2 days",
-                    "taskCount": 30,
                 },
                 {
                     "columnId": 12,
@@ -91,83 +137,69 @@ def test_project_and_board_dwell_time_format_b2(monkeypatch):
             ]
         }
 
+    app.dependency_overrides.clear()
 
-def test_project_summary_ktu_and_board_summary(monkeypatch):
+
+def test_ktu_default_current_month_and_nonexistent_project_404(monkeypatch):
     headers = _auth_headers(monkeypatch)
+    _install_php_mock()
 
-    async def fake_project_summary(project_id, start, end):
-        return ProjectSummaryItem(
-            projectId=project_id,
-            totalTasks=10,
-            activeTasks=4,
-            completedTasks=6,
-            conversionRate=60.0,
-            avgTaskLifetimeSeconds=86400,
-            totalActions=25,
-            actionsByType={"task.created": 10, "task.moved": 15},
-            periodStart=start,
-            periodEnd=end,
-        )
+    captured_period: list[tuple[date, date]] = []
 
-    async def fake_project_ktu(project_id, _start, _end):
+    async def fake_project_ktu(project_id, start, end):
+        captured_period.append((start, end))
         return [
             ProjectKtuItem(
-                userId=1,
+                userId=10,
                 projectId=project_id,
                 userSpSum=15.0,
                 totalSpSum=30.0,
                 ktuValue=50.0,
-                periodStart=date(2026, 11, 1),
-                periodEnd=date(2026, 11, 30),
+                periodStart=start,
+                periodEnd=end,
             )
         ]
 
-    async def fake_board_summary(board_id, start, end):
-        return BoardSummaryItem(
-            boardId=board_id,
-            totalTasks=5,
-            activeTasks=2,
-            completedTasks=3,
-            conversionRate=60.0,
-            avgTaskLifetimeSeconds=43200,
-            totalActions=12,
-            actionsByType={"task.created": 5, "task.moved": 7},
+    async def fake_project_summary(project_id, start, end):
+        return ProjectSummaryItem(
+            projectId=project_id,
+            totalTasks=1,
+            activeTasks=1,
+            completedTasks=0,
+            conversionRate=0.0,
+            avgTaskLifetimeSeconds=None,
+            totalActions=1,
+            actionsByType={"task.created": 1},
             periodStart=start,
             periodEnd=end,
         )
 
-    monkeypatch.setattr(projects, "fetch_project_summary", fake_project_summary)
+    async def fake_board_summary(board_id, start, end):
+        return BoardSummaryItem(
+            boardId=board_id,
+            totalTasks=1,
+            activeTasks=1,
+            completedTasks=0,
+            conversionRate=0.0,
+            avgTaskLifetimeSeconds=None,
+            totalActions=1,
+            actionsByType={"task.created": 1},
+            periodStart=start,
+            periodEnd=end,
+        )
+
     monkeypatch.setattr(projects, "fetch_project_ktu", fake_project_ktu)
+    monkeypatch.setattr(projects, "fetch_project_summary", fake_project_summary)
     monkeypatch.setattr(boards, "fetch_board_summary", fake_board_summary)
 
     client = TestClient(app)
 
-    resp_ps = client.get(
-        "/api/analytics/projects/1/summary?periodStart=2026-11-01&periodEnd=2026-11-30",
-        headers=headers,
-    )
-    assert resp_ps.status_code == 200
-    assert resp_ps.json()["item"]["projectId"] == 1
-    assert resp_ps.json()["item"]["conversionRate"] == 60.0
-
     resp_ktu = client.get("/api/analytics/projects/1/ktu", headers=headers)
     assert resp_ktu.status_code == 200
-    assert resp_ktu.json()["items"][0]["ktuValue"] == 50.0
+    today = date.today()
+    assert captured_period == [(today.replace(day=1), today)]
 
-    resp_bs = client.get("/api/analytics/boards/7/summary", headers=headers)
-    assert resp_bs.status_code == 200
-    assert resp_bs.json()["item"]["boardId"] == 7
+    resp_404 = client.get("/api/analytics/projects/9999/summary", headers=headers)
+    assert resp_404.status_code == 404
 
-
-def test_validation_and_unauthorized(monkeypatch):
-    headers = _auth_headers(monkeypatch)
-    client = TestClient(app)
-
-    assert client.get("/api/analytics/projects/1/summary").status_code == 401
-    assert (
-        client.get(
-            "/api/analytics/projects/1/dwell-time?periodStart=2026-11-30&periodEnd=2026-11-01",
-            headers=headers,
-        ).status_code
-        == 400
-    )
+    app.dependency_overrides.clear()

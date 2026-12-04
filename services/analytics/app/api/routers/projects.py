@@ -9,8 +9,9 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.api.dependencies import CurrentUser, get_current_user
+from app.api.dependencies import CurrentUser, get_php_client, verify_project_access
 from app.config import settings
+from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
 from app.schemas import (
     DwellTimeItem,
     DwellTimeResponse,
@@ -26,12 +27,26 @@ router = APIRouter(prefix="/api/analytics/projects", tags=["Projects Analytics"]
 
 
 def _get_database_url() -> str:
-    return (
-        getattr(settings, "database_url", None)
-        or getattr(settings, "mysql_url", None)
-        or getattr(settings, "mysql_dsn", None)
-        or os.getenv("DATABASE_URL", "")
+    return str(
+        getattr(settings, "mysql_dsn", None)
+        or getattr(settings, "database_url", None)
+        or os.getenv("MYSQL_DSN", "")
     )
+
+
+def _resolve_ktu_period(
+    period_start: date | None,
+    period_end: date | None,
+) -> tuple[date, date]:
+    today = date.today()
+    if period_start is None and period_end is None:
+        return today.replace(day=1), today
+    if period_start is None and period_end is not None:
+        return period_end.replace(day=1), period_end
+    if period_start is not None and period_end is None:
+        return period_start, today
+    assert period_start is not None and period_end is not None
+    return period_start, period_end
 
 
 async def fetch_project_summary(
@@ -41,35 +56,45 @@ async def fetch_project_summary(
 ) -> ProjectSummaryItem:
     db_url = _get_database_url()
     if not db_url:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MySQL unavailable")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MySQL unavailable"
+        )
 
     engine = create_async_engine(db_url, pool_pre_ping=True)
     try:
         async with engine.connect() as conn:
             summary_rows = (
-                await conn.execute(
-                    text(
-                        "SELECT metric_key, metric_value FROM analytics_summary "
-                        "WHERE scope_type = 'project' AND scope_id = :project_id "
-                        "AND (:start IS NULL OR period_start >= :start) "
-                        "AND (:end IS NULL OR period_end <= :end)"
-                    ),
-                    {"project_id": project_id, "start": period_start, "end": period_end},
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT metric_key, metric_value FROM analytics_summary "
+                            "WHERE scope_type = 'project' AND scope_id = :project_id "
+                            "AND (:start IS NULL OR period_start >= :start) "
+                            "AND (:end IS NULL OR period_end <= :end)"
+                        ),
+                        {"project_id": project_id, "start": period_start, "end": period_end},
+                    )
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
 
             action_rows = (
-                await conn.execute(
-                    text(
-                        "SELECT action_type, COUNT(*) AS cnt FROM analytics_action_log "
-                        "WHERE project_id = :project_id "
-                        "AND (:start IS NULL OR DATE(created_at) >= :start) "
-                        "AND (:end IS NULL OR DATE(created_at) <= :end) "
-                        "GROUP BY action_type"
-                    ),
-                    {"project_id": project_id, "start": period_start, "end": period_end},
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT action_type, COUNT(*) AS cnt FROM analytics_action_log "
+                            "WHERE project_id = :project_id "
+                            "AND (:start IS NULL OR DATE(created_at) >= :start) "
+                            "AND (:end IS NULL OR DATE(created_at) <= :end) "
+                            "GROUP BY action_type"
+                        ),
+                        {"project_id": project_id, "start": period_start, "end": period_end},
+                    )
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -100,32 +125,37 @@ async def fetch_project_dwell_time(
     project_id: int,
     period_start: date | None,
     period_end: date | None,
+    columns_meta: list[dict[str, Any]],
 ) -> list[DwellTimeItem]:
     db_url = _get_database_url()
     if not db_url:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MySQL unavailable")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MySQL unavailable"
+        )
 
     engine = create_async_engine(db_url, pool_pre_ping=True)
     try:
         async with engine.connect() as conn:
             rows = (
-                await conn.execute(
-                    text(
-                        "SELECT column_id, "
-                        "AVG(dwell_seconds) AS avg_dwell_seconds, "
-                        "COUNT(DISTINCT task_id) AS task_count, "
-                        "SUM(CASE WHEN left_at IS NULL AND dwell_seconds IS NULL THEN 1 ELSE 0 END) AS open_count, "
-                        "COUNT(*) AS total_rows "
-                        "FROM analytics_task_dwell_time "
-                        "WHERE project_id = :project_id "
-                        "AND (:start IS NULL OR DATE(entered_at) >= :start) "
-                        "AND (:end IS NULL OR DATE(entered_at) <= :end) "
-                        "GROUP BY column_id "
-                        "ORDER BY column_id ASC"
-                    ),
-                    {"project_id": project_id, "start": period_start, "end": period_end},
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT column_id, "
+                            "AVG(dwell_seconds) AS avg_dwell_seconds, "
+                            "COUNT(DISTINCT task_id) AS task_count "
+                            "FROM analytics_task_dwell_time "
+                            "WHERE project_id = :project_id "
+                            "AND (:start IS NULL OR DATE(entered_at) >= :start) "
+                            "AND (:end IS NULL OR DATE(entered_at) <= :end) "
+                            "GROUP BY column_id "
+                            "ORDER BY column_id ASC"
+                        ),
+                        {"project_id": project_id, "start": period_start, "end": period_end},
+                    )
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -134,17 +164,44 @@ async def fetch_project_dwell_time(
     finally:
         await engine.dispose()
 
+    stats_by_col = {int(row["column_id"]): row for row in rows}
+    meta_by_col: dict[int, dict[str, Any]] = {}
+    for col in columns_meta:
+        if col.get("id") is None:
+            continue
+        col_id = int(col["id"])
+        raw_final = col["isFinal"] if "isFinal" in col else col.get("is_final", False)
+        meta_by_col[col_id] = {
+            "name": str(col.get("name") or col.get("label") or f"Column {col_id}"),
+            "is_final": bool(raw_final),
+        }
+
+    ordered_col_ids: list[int] = [int(c["id"]) for c in columns_meta if c.get("id") is not None]
+    for col_id in stats_by_col:
+        if col_id not in meta_by_col:
+            ordered_col_ids.append(col_id)
+
     items: list[DwellTimeItem] = []
-    for row in rows:
-        is_final = row["avg_dwell_seconds"] is None and int(row["open_count"]) == int(row["total_rows"])
-        avg_seconds = None if is_final or row["avg_dwell_seconds"] is None else int(round(float(row["avg_dwell_seconds"])))
+    for col_id in ordered_col_ids:
+        meta = meta_by_col.get(col_id, {"name": f"Column {col_id}", "is_final": False})
+        row = stats_by_col.get(col_id)
+        is_final = bool(meta["is_final"])
+
+        if is_final:
+            avg_seconds = None
+            human = format_dwell_human(None, is_final=True)
+        else:
+            raw_avg = row["avg_dwell_seconds"] if row is not None else None
+            avg_seconds = int(round(float(raw_avg))) if raw_avg is not None else 0
+            human = format_dwell_human(avg_seconds, is_final=False)
+
         items.append(
             DwellTimeItem(
-                columnId=int(row["column_id"]),
-                columnName=f"Column {row['column_id']}",
+                columnId=col_id,
+                columnName=str(meta["name"]),
                 avgDwellSeconds=avg_seconds,
-                avgDwellHuman=format_dwell_human(avg_seconds, is_final=is_final),
-                taskCount=int(row["task_count"]),
+                avgDwellHuman=human,
+                taskCount=int(row["task_count"]) if row is not None else 0,
             )
         )
     return items
@@ -152,30 +209,36 @@ async def fetch_project_dwell_time(
 
 async def fetch_project_ktu(
     project_id: int,
-    period_start: date | None,
-    period_end: date | None,
+    period_start: date,
+    period_end: date,
 ) -> list[ProjectKtuItem]:
     db_url = _get_database_url()
     if not db_url:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MySQL unavailable")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MySQL unavailable"
+        )
 
     engine = create_async_engine(db_url, pool_pre_ping=True)
     try:
         async with engine.connect() as conn:
             rows = (
-                await conn.execute(
-                    text(
-                        "SELECT user_id, project_id, user_sp_sum, total_sp_sum, ktu_value, "
-                        "period_start, period_end "
-                        "FROM analytics_ktu_records "
-                        "WHERE project_id = :project_id "
-                        "AND (:start IS NULL OR period_start >= :start) "
-                        "AND (:end IS NULL OR period_end <= :end) "
-                        "ORDER BY ktu_value DESC"
-                    ),
-                    {"project_id": project_id, "start": period_start, "end": period_end},
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT user_id, project_id, user_sp_sum, "
+                            "total_sp_sum, ktu_value, period_start, period_end "
+                            "FROM analytics_ktu_records "
+                            "WHERE project_id = :project_id "
+                            "AND period_start >= :start "
+                            "AND period_end <= :end "
+                            "ORDER BY ktu_value DESC"
+                        ),
+                        {"project_id": project_id, "start": period_start, "end": period_end},
+                    )
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -203,7 +266,7 @@ async def get_project_summary(
     projectId: int,
     periodStart: date | None = Query(default=None),
     periodEnd: date | None = Query(default=None),
-    _user: CurrentUser = Depends(get_current_user),
+    _user: CurrentUser = Depends(verify_project_access),
 ) -> ProjectSummaryResponse:
     validate_period(periodStart, periodEnd)
     item = await fetch_project_summary(projectId, periodStart, periodEnd)
@@ -215,10 +278,24 @@ async def get_project_dwell_time(
     projectId: int,
     periodStart: date | None = Query(default=None),
     periodEnd: date | None = Query(default=None),
-    _user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(verify_project_access),
+    php_client: PHPClient = Depends(get_php_client),
 ) -> DwellTimeResponse:
     validate_period(periodStart, periodEnd)
-    items = await fetch_project_dwell_time(projectId, periodStart, periodEnd)
+    try:
+        columns_meta = await php_client.get_project_columns(projectId, token=user.raw_token)
+    except PHPNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project {projectId} not found",
+        ) from exc
+    except PHPClientError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to load project columns from PHP backend",
+        ) from exc
+
+    items = await fetch_project_dwell_time(projectId, periodStart, periodEnd, columns_meta)
     return DwellTimeResponse(items=items)
 
 
@@ -227,8 +304,9 @@ async def get_project_ktu(
     projectId: int,
     periodStart: date | None = Query(default=None),
     periodEnd: date | None = Query(default=None),
-    _user: CurrentUser = Depends(get_current_user),
+    _user: CurrentUser = Depends(verify_project_access),
 ) -> ProjectKtuResponse:
     validate_period(periodStart, periodEnd)
-    items = await fetch_project_ktu(projectId, periodStart, periodEnd)
+    effective_start, effective_end = _resolve_ktu_period(periodStart, periodEnd)
+    items = await fetch_project_ktu(projectId, effective_start, effective_end)
     return ProjectKtuResponse(items=items)
