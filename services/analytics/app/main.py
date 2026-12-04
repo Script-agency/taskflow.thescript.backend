@@ -1,0 +1,70 @@
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from redis.asyncio import Redis
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from app.config import settings
+
+logging.basicConfig(level=settings.log_level.upper())
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    engine: AsyncEngine = create_async_engine(
+        settings.mysql_dsn,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=10,
+    )
+    redis_client: Redis = Redis.from_url(settings.redis_url, decode_responses=True)
+
+    app.state.db_engine = engine
+    app.state.redis = redis_client
+    logger.info("Analytics API started: DB and Redis pools initialized")
+
+    try:
+        yield
+    finally:
+        await redis_client.aclose()
+        await engine.dispose()
+        logger.info("Analytics API stopped: DB and Redis pools closed")
+
+
+app = FastAPI(
+    title="TASKFLOW Analytics API",
+    version="1.0.0",
+    docs_url="/api/analytics/docs",
+    openapi_url="/api/analytics/openapi.json",
+    lifespan=lifespan,
+)
+
+
+@app.get("/api/analytics/health")
+async def health_check() -> dict[str, str]:
+    mysql_status = "ok"
+    redis_status = "ok"
+
+    try:
+        async with app.state.db_engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+    except Exception as exc:
+        logger.warning("MySQL healthcheck failed: %s", exc)
+        mysql_status = "error"
+
+    try:
+        await app.state.redis.ping()
+    except Exception as exc:
+        logger.warning("Redis healthcheck failed: %s", exc)
+        redis_status = "error"
+
+    overall = "ok" if mysql_status == "ok" and redis_status == "ok" else "degraded"
+    return {
+        "status": overall,
+        "mysql": mysql_status,
+        "redis": redis_status,
+    }
