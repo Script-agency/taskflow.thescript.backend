@@ -17,8 +17,8 @@ class m260717_000003_create_user_task_load_table extends Migration
     public function safeUp(): bool
     {
         $this->createTable('{{%analytics_user_task_load}}', [
-            'id'              => $this->primaryKey(),
-            'user_id'         => $this->integer()->notNull()->unsigned(),
+            'id'              => $this->bigPrimaryKey(),
+            'user_id'         => $this->bigInteger()->notNull()->unsigned(),
             'project_id'      => $this->integer()->null()->unsigned(),
             'date'            => $this->date()->notNull(),
             'total_tasks'     => $this->integer()->notNull()->unsigned(),

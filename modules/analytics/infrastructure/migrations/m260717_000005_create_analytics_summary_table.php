@@ -17,7 +17,7 @@ class m260717_000005_create_analytics_summary_table extends Migration
     public function safeUp(): bool
     {
         $this->createTable('{{%analytics_summary}}', [
-            'id'            => $this->primaryKey(),
+            'id'            => $this->bigPrimaryKey(),
             'scope_type'    => $this->string(32)->notNull(),
             'scope_id'      => $this->integer()->notNull()->unsigned(),
             'metric_key'    => $this->string(64)->notNull(),

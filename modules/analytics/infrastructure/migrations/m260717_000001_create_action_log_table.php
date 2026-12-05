@@ -17,8 +17,8 @@ class m260717_000001_create_action_log_table extends Migration
     public function safeUp(): bool
     {
         $this->createTable('{{%analytics_action_log}}', [
-            'id'          => $this->primaryKey(),
-            'user_id'     => $this->integer()->notNull()->unsigned(),
+            'id'          => $this->bigPrimaryKey(),
+            'user_id'     => $this->bigInteger()->notNull()->unsigned(),
             'action_type' => $this->string(64)->notNull(),
             'entity_type' => $this->string(64)->notNull(),
             'entity_id'   => $this->integer()->notNull()->unsigned(),
