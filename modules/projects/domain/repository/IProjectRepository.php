@@ -30,7 +30,7 @@ interface IProjectRepository
      * Transfer project ownership to another user.
      *
      * @param ProjectId $projectId
-     * @param UserId    $newOwnerId
+     * @param UserId $newOwnerId
      * @return void
      */
     public function updateOwner(ProjectId $projectId, UserId $newOwnerId): void;

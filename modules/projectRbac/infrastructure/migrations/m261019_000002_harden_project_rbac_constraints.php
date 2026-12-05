@@ -15,7 +15,7 @@ class m261019_000002_harden_project_rbac_constraints extends Migration
             INSERT IGNORE INTO {{%project_permission_codes}} (code, `group`, description)
             VALUES ('project.view', 'project', 'Просмотр проекта')
         
-        " );
+        ");
 
         $duplicates = $this->db->createCommand("
             SELECT project_id, slug, GROUP_CONCAT(id ORDER BY id ASC) AS ids
@@ -23,7 +23,7 @@ class m261019_000002_harden_project_rbac_constraints extends Migration
             GROUP BY project_id, slug
             HAVING COUNT(*) > 1
         
-        " )->queryAll();
+        ")->queryAll();
         foreach ($duplicates as $duplicate) {
             $ids = array_map('intval', explode(',', (string)$duplicate['ids']));
             array_shift($ids); // preserve the earliest role's slug

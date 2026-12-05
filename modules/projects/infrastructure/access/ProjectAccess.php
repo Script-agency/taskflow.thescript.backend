@@ -333,7 +333,9 @@ class ProjectAccess implements IProjectAccessService
         $members = $this->projectUserRepository->findByProject(new ProjectId($projectId));
         return count(array_filter($members, function ($member) use ($projectId): bool {
             $roleId = $member->getRoleId();
-            if ($roleId === null) { return false; }
+            if ($roleId === null) {
+                return false;
+            }
             $role = $this->roleRepository->findRoleById($roleId);
             return $role !== null && $role->getProjectId() === $projectId && $role->getSlug() === 'admin' && $role->isSystem();
         }));

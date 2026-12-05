@@ -11,8 +11,12 @@ declare(strict_types=1);
  */
 return [
     'auth' => [
-        'class' => 'modules\passport\auth\Module',
-        'controllerNamespace' => 'modules\passport\auth\presentation\controller',
+        'class' => 'modules\\passport\\auth\\Module',
+        'controllerNamespace' => 'modules\\passport\\auth\\presentation\\controller',
+    ],
+    'analytics' => [
+        'class' => 'modules\\analytics\\Module',
+        'controllerNamespace' => 'modules\\analytics\\presentation\\controller',
     ],
     'rbac' => [
         'class' => 'modules\\rbac\\Module',
