@@ -17,8 +17,8 @@ class m260717_000004_create_ktu_records_table extends Migration
     public function safeUp(): bool
     {
         $this->createTable('{{%analytics_ktu_records}}', [
-            'id'            => $this->bigPrimaryKey(),
-            'user_id'       => $this->bigInteger()->notNull()->unsigned(),
+            'id'            => $this->bigPrimaryKey()->unsigned(),
+            'user_id'       => $this->bigInteger()->notNull(),
             'project_id'    => $this->integer()->notNull()->unsigned(),
             'period_start'  => $this->date()->notNull(),
             'period_end'    => $this->date()->notNull(),

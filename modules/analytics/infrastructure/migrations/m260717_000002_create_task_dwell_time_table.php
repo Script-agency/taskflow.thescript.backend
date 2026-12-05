@@ -17,7 +17,7 @@ class m260717_000002_create_task_dwell_time_table extends Migration
     public function safeUp(): bool
     {
         $this->createTable('{{%analytics_task_dwell_time}}', [
-            'id'            => $this->bigPrimaryKey(),
+            'id'            => $this->bigPrimaryKey()->unsigned(),
             'task_id'       => $this->integer()->notNull()->unsigned(),
             'column_id'     => $this->integer()->notNull()->unsigned(),
             'project_id'    => $this->integer()->notNull()->unsigned(),
@@ -25,7 +25,7 @@ class m260717_000002_create_task_dwell_time_table extends Migration
             'entered_at'    => $this->dateTime()->notNull(),
             'left_at'       => $this->dateTime()->null(),
             'dwell_seconds' => $this->integer()->null()->unsigned(),
-            'user_id'       => $this->bigInteger()->null()->unsigned(),
+            'user_id'       => $this->bigInteger()->null(),
         ]);
 
         $this->createIndex('idx_dwell_task', '{{%analytics_task_dwell_time}}', ['task_id']);
