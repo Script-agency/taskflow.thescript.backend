@@ -25,10 +25,14 @@ def _generate_rsa_pair() -> tuple[str, str]:
         format=serialization.PrivateFormat.PKCS8,
         encryption_algorithm=serialization.NoEncryption(),
     ).decode("utf-8")
-    pub_pem = private_key.public_key().public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    ).decode("utf-8")
+    pub_pem = (
+        private_key.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
     return priv_pem, pub_pem
 
 
@@ -54,8 +58,9 @@ async def test_php_client_yii_routes():
         return httpx.Response(404, json={"error": "Not found"})
 
     client = PHPClient(
-        base_url="http://webserver",
+        base_url="https://webserver",
         retry_backoff=0.01,
+        verify_ssl=False,
         transport=httpx.MockTransport(handler),
     )
 
@@ -83,6 +88,54 @@ async def test_php_client_yii_routes():
         await client.get_project(999)
 
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_get_project_tasks_metadata_fetches_via_boards_and_priorities():
+    requests_log: list[tuple[str, dict[str, str]]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests_log.append((request.url.path, dict(request.url.params)))
+        if request.url.path == "/project/10/board":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 5, "projectId": 10}, {"id": 6, "projectId": 10}]},
+            )
+        if request.url.path == "/task-priority":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 2, "value": 3, "label": "High", "color": "#ff0000"}]},
+            )
+        if request.url.path == "/task" and request.url.params.get("boardId") == "5":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 101, "boardId": 5, "priorityId": 2, "title": "Task A"}]},
+            )
+        if request.url.path == "/task" and request.url.params.get("boardId") == "6":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 102, "boardId": 6, "priorityId": 2, "title": "Task B"}]},
+            )
+        return httpx.Response(404, json={"error": "Not found"})
+
+    client = PHPClient(
+        base_url="https://webserver",
+        retry_backoff=0.01,
+        verify_ssl=False,
+        transport=httpx.MockTransport(handler),
+    )
+
+    tasks = await client.get_project_tasks_metadata(10)
+    await client.close()
+
+    assert [t["id"] for t in tasks] == [101, 102]
+    assert tasks[0]["projectId"] == 10
+    assert tasks[0]["priorityValue"] == 3
+    assert tasks[0]["priorityLabel"] == "High"
+    assert tasks[0]["storyPoints"] is None
+    assert ("/task", {"boardId": "5"}) in requests_log
+    assert ("/task", {"boardId": "6"}) in requests_log
+    assert all("projectId" not in params for path, params in requests_log if path == "/task")
 
 
 def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
@@ -116,7 +169,11 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
         return httpx.Response(404)
 
     async def override_php_client():
-        c = PHPClient(base_url="http://webserver", transport=httpx.MockTransport(fake_php_handler))
+        c = PHPClient(
+            base_url="https://webserver",
+            verify_ssl=False,
+            transport=httpx.MockTransport(fake_php_handler),
+        )
         await c.connect()
         try:
             yield c
@@ -128,7 +185,7 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
 
     now = datetime.now(UTC)
 
-    # 1. Токен без aud -> 401
+    # 1. Token without aud -> 401
     token_no_aud = jwt.encode(
         {"sub": "42", "exp": now + timedelta(minutes=10)},
         priv_pem,
@@ -136,7 +193,7 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
     )
     assert client.get("/me", headers={"Authorization": f"Bearer {token_no_aud}"}).status_code == 401
 
-    # 2. Токен с неверным client_id -> 401
+    # 2. Token with wrong client_id -> 401
     token_wrong_client = jwt.encode(
         {
             "sub": "42",
@@ -152,7 +209,7 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
         == 401
     )
 
-    # 3. Валидный RS256 токен участника проекта 10 -> 200, чужого -> 403
+    # 3. Valid RS256 token of project member -> 200, non-member -> 403
     token_member = jwt.encode(
         {
             "sub": "42",

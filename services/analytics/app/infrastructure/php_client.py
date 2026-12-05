@@ -5,21 +5,23 @@ from typing import Any
 
 import httpx
 
+from app.config import settings
+
 
 class PHPClientError(Exception):
-    """Базовая ошибка клиента PHP-бэкенда."""
+    """Base error for PHP backend client."""
 
 
 class PHPNotFoundError(PHPClientError):
-    """Ресурс не найден в PHP-бэкенде (HTTP 404)."""
+    """Resource not found in PHP backend (HTTP 404)."""
 
 
 class PHPTimeoutError(PHPClientError):
-    """Превышен таймаут ожидания ответа от PHP-бэкенда."""
+    """Request to PHP backend timed out."""
 
 
 class PHPClient:
-    """Асинхронный HTTP-клиент к PHP-бэкенду с таймаутами и ретраями."""
+    """Async HTTP client for Yii2 PHP backend with timeouts and retries."""
 
     def __init__(
         self,
@@ -27,12 +29,14 @@ class PHPClient:
         timeout: float = 5.0,
         max_retries: int = 3,
         retry_backoff: float = 0.2,
+        verify_ssl: bool | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._max_retries = max_retries
         self._retry_backoff = retry_backoff
+        self._verify_ssl = settings.php_api_verify_ssl if verify_ssl is None else verify_ssl
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
 
@@ -41,6 +45,7 @@ class PHPClient:
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
                 timeout=httpx.Timeout(self._timeout),
+                verify=self._verify_ssl,
                 transport=self._transport,
             )
 
@@ -54,6 +59,7 @@ class PHPClient:
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
                 timeout=httpx.Timeout(self._timeout),
+                verify=self._verify_ssl,
                 transport=self._transport,
             )
         return self._client
@@ -134,14 +140,14 @@ class PHPClient:
 
         raise PHPClientError(f"Unexpected failure calling {path}: {last_exc}")
 
-    # --- Методы получения справочных данных из Yii2 ---
+    # --- Yii2 reference data methods ---
 
     async def get_project(
         self,
         project_id: int,
         token: str | None = None,
     ) -> dict[str, Any]:
-        """GET /project/{id} — метаданные проекта."""
+        """GET /project/{id} — project metadata."""
         data = await self._request("GET", f"/project/{project_id}", token=token)
         return self._unwrap_item(data)
 
@@ -150,7 +156,7 @@ class PHPClient:
         project_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /project/{projectId}/board — список досок проекта."""
+        """GET /project/{projectId}/board — list of project boards."""
         data = await self._request("GET", f"/project/{project_id}/board", token=token)
         return self._unwrap_list(data)
 
@@ -159,7 +165,7 @@ class PHPClient:
         board_id: int,
         token: str | None = None,
     ) -> dict[str, Any]:
-        """GET /board/{id} — метаданные доски."""
+        """GET /board/{id} — board metadata."""
         data = await self._request("GET", f"/board/{board_id}", token=token)
         return self._unwrap_item(data)
 
@@ -168,7 +174,7 @@ class PHPClient:
         board_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /board/{boardId}/column — колонки доски (включая name и isFinal)."""
+        """GET /board/{boardId}/column — board columns (including name and isFinal)."""
         data = await self._request("GET", f"/board/{board_id}/column", token=token)
         return self._unwrap_list(data)
 
@@ -177,7 +183,7 @@ class PHPClient:
         project_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Возвращает все колонки проекта через его доски."""
+        """Fetch all columns across all boards of a project."""
         boards = await self.get_project_boards(project_id, token=token)
         columns: list[dict[str, Any]] = []
         for board in boards:
@@ -192,7 +198,7 @@ class PHPClient:
         project_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /project/{projectId}/member — участники проекта."""
+        """GET /project/{projectId}/member — project members."""
         data = await self._request("GET", f"/project/{project_id}/member", token=token)
         return self._unwrap_list(data)
 
@@ -201,7 +207,7 @@ class PHPClient:
         company_id: int,
         token: str | None = None,
     ) -> dict[str, Any]:
-        """GET /company/{id} — метаданные компании."""
+        """GET /company/{id} — company metadata."""
         data = await self._request("GET", f"/company/{company_id}", token=token)
         return self._unwrap_item(data)
 
@@ -210,7 +216,7 @@ class PHPClient:
         company_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /company/{companyId}/member — участники компании."""
+        """GET /company/{companyId}/member — company members."""
         data = await self._request("GET", f"/company/{company_id}/member", token=token)
         return self._unwrap_list(data)
 
@@ -219,20 +225,67 @@ class PHPClient:
         task_id: int,
         token: str | None = None,
     ) -> dict[str, Any]:
-        """GET /task/{id} — данные задачи."""
+        """GET /task/{id} — task details."""
         data = await self._request("GET", f"/task/{task_id}", token=token)
         return self._unwrap_item(data)
+
+    async def get_board_tasks(
+        self,
+        board_id: int,
+        token: str | None = None,
+        *,
+        include_deleted: bool = False,
+    ) -> list[dict[str, Any]]:
+        """GET /task?boardId={boardId} — list tasks for a specific board."""
+        params: dict[str, Any] = {"boardId": board_id}
+        if include_deleted:
+            params["includeDeleted"] = "true"
+        data = await self._request("GET", "/task", token=token, params=params)
+        return self._unwrap_list(data)
+
+    async def get_task_priorities(
+        self,
+        token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """GET /task-priority — priority catalog (id, value, label, color)."""
+        data = await self._request("GET", "/task-priority", token=token)
+        return self._unwrap_list(data)
 
     async def get_project_tasks_metadata(
         self,
         project_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /task?projectId={projectId} — задачи проекта (SP/сложность)."""
-        data = await self._request(
-            "GET",
-            "/task",
-            token=token,
-            params={"projectId": project_id},
-        )
-        return self._unwrap_list(data)
+        """Fetch project tasks via boards (GET /project/{id}/board -> GET /task?boardId=).
+
+        Note: Yii TaskDto currently exposes priorityId (mapped via /task-priority) and does not
+        define storyPoints/complexity fields yet; storyPoints is preserved when present or None.
+        """
+        boards = await self.get_project_boards(project_id, token=token)
+
+        priorities_by_id: dict[int, dict[str, Any]] = {}
+        try:
+            for priority in await self.get_task_priorities(token=token):
+                if priority.get("id") is not None:
+                    priorities_by_id[int(priority["id"])] = priority
+        except PHPClientError:
+            priorities_by_id = {}
+
+        tasks_metadata: list[dict[str, Any]] = []
+        for board in boards:
+            board_id = board.get("id")
+            if board_id is None:
+                continue
+            board_tasks = await self.get_board_tasks(int(board_id), token=token)
+            for task in board_tasks:
+                item = dict(task)
+                item.setdefault("projectId", project_id)
+                item.setdefault("storyPoints", None)
+                priority_id = item.get("priorityId")
+                if priority_id is not None and int(priority_id) in priorities_by_id:
+                    prio = priorities_by_id[int(priority_id)]
+                    item["priorityValue"] = prio.get("value")
+                    item["priorityLabel"] = prio.get("label")
+                tasks_metadata.append(item)
+
+        return tasks_metadata
