@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -26,6 +25,18 @@ EVENT_CALCULATOR_ROUTES: dict[str, tuple[str, ...]] = {
 }
 
 
+class EventProcessingError(RuntimeError):
+    """Base error raised when an event cannot be processed."""
+
+
+class UnroutableEventError(EventProcessingError):
+    """Raised when an event has no valid event_type or configured route."""
+
+
+class HandlerNotRegisteredError(EventProcessingError):
+    """Raised when one or more target calculators are not registered."""
+
+
 class EventProcessor:
     def __init__(
         self,
@@ -49,17 +60,15 @@ class EventProcessor:
 
         event_type = payload.get("event_type") or payload.get("event")
         if not isinstance(event_type, str) or not event_type:
-            logger.warning("Event missing event_type: %s", payload)
-            return []
+            raise UnroutableEventError(f"Event missing event_type: {payload}")
 
         target_calculators = self._routes.get(event_type)
         if not target_calculators:
-            logger.info("No route configured for event_type=%s", event_type)
-            return []
+            raise UnroutableEventError(f"No route configured for event_type={event_type}")
 
         missing = [name for name in target_calculators if name not in self._calculators]
         if missing:
-            raise RuntimeError(
+            raise HandlerNotRegisteredError(
                 f"Calculators {missing} are not registered for event_type={event_type}"
             )
 
@@ -72,41 +81,23 @@ class EventProcessor:
         return executed
 
 
-def _load_external_calculator(module_path: str, class_name: str, db_engine: AsyncEngine) -> Any:
-    try:
-        module = importlib.import_module(module_path)
-        cls = getattr(module, class_name)
-        return cls(db_engine)
-    except (ImportError, AttributeError, TypeError):
-        return None
-
-
 def build_default_event_processor(db_engine: AsyncEngine) -> EventProcessor:
-    """Создаёт EventProcessor с калькуляторами PY-06 или встроенными БД-обработчиками."""
+    """Create EventProcessor with built-in DB handlers only (without PY-06 calculators).
+
+    Missing calculators stay unregistered so the worker never acknowledges events
+    whose handlers have not actually executed.
+    """
     processor = EventProcessor()
 
-    dwell_calc = _load_external_calculator(
-        "app.calculators.dwell_time", "DwellTimeCalculator", db_engine
-    )
-    load_calc = _load_external_calculator(
-        "app.calculators.task_load", "TaskLoadCalculator", db_engine
-    )
-    ktu_calc = _load_external_calculator("app.calculators.ktu", "KtuCalculator", db_engine)
-    summary_calc = _load_external_calculator(
-        "app.calculators.summary", "SummaryCalculator", db_engine
-    )
-
     async def handle_dwell_time(payload: dict[str, Any]) -> None:
-        if dwell_calc is not None and hasattr(dwell_calc, "handle_event"):
-            await dwell_calc.handle_event(payload)
-            return
-
         task_id = payload.get("task_id")
         column_id = payload.get("new_column_id") or payload.get("column_id")
         project_id = payload.get("project_id")
         board_id = payload.get("board_id")
         if task_id is None or column_id is None or project_id is None or board_id is None:
-            return
+            raise EventProcessingError(
+                "dwell_time handler requires task_id, column_id, project_id and board_id"
+            )
 
         now = datetime.now(UTC).replace(tzinfo=None)
         async with db_engine.begin() as conn:
@@ -135,13 +126,10 @@ def build_default_event_processor(db_engine: AsyncEngine) -> EventProcessor:
             )
 
     async def handle_task_load(payload: dict[str, Any]) -> None:
-        if load_calc is not None and hasattr(load_calc, "handle_event"):
-            await load_calc.handle_event(payload)
-            return
-
         user_id = payload.get("assignee_id") or payload.get("user_id")
         if user_id is None:
-            return
+            raise EventProcessingError("task_load handler requires assignee_id or user_id")
+
         project_id = payload.get("project_id")
         today = datetime.now(UTC).date()
         async with db_engine.begin() as conn:
@@ -155,20 +143,6 @@ def build_default_event_processor(db_engine: AsyncEngine) -> EventProcessor:
                 {"user_id": int(user_id), "project_id": project_id, "date": today},
             )
 
-    async def handle_ktu(payload: dict[str, Any]) -> None:
-        if ktu_calc is not None and hasattr(ktu_calc, "handle_event"):
-            await ktu_calc.handle_event(payload)
-            return
-        logger.debug("KTU calculation triggered for payload=%s", payload)
-
-    async def handle_summary(payload: dict[str, Any]) -> None:
-        if summary_calc is not None and hasattr(summary_calc, "handle_event"):
-            await summary_calc.handle_event(payload)
-            return
-        logger.debug("Summary calculation triggered for payload=%s", payload)
-
     processor.register_calculator("dwell_time", handle_dwell_time)
     processor.register_calculator("task_load", handle_task_load)
-    processor.register_calculator("ktu", handle_ktu)
-    processor.register_calculator("summary", handle_summary)
     return processor

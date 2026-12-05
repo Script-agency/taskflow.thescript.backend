@@ -11,7 +11,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import settings
 from app.infrastructure.redis_client import RedisClient, RedisUnavailableError, StreamEvent
-from app.orchestration.event_processor import EventProcessor, build_default_event_processor
+from app.orchestration.event_processor import (
+    EventProcessingError,
+    EventProcessor,
+    build_default_event_processor,
+)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -41,6 +45,7 @@ class AnalyticsWorker:
         self._base_backoff = base_backoff
         self._max_backoff = max_backoff
         self._stop_event = asyncio.Event()
+        self._installed_loop_signals: list[signal.Signals] = []
 
     def request_shutdown(self) -> None:
         if not self._stop_event.is_set():
@@ -49,11 +54,21 @@ class AnalyticsWorker:
 
     def _install_signal_handlers(self) -> None:
         loop = asyncio.get_running_loop()
+        self._installed_loop_signals = []
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
                 loop.add_signal_handler(sig, self.request_shutdown)
+                self._installed_loop_signals.append(sig)
             except NotImplementedError:
                 signal.signal(sig, lambda _s, _f: self.request_shutdown())
+
+    def _remove_signal_handlers(self) -> None:
+        if not self._installed_loop_signals:
+            return
+        loop = asyncio.get_running_loop()
+        for sig in self._installed_loop_signals:
+            loop.remove_signal_handler(sig)
+        self._installed_loop_signals = []
 
     async def _connect_with_backoff(self) -> None:
         backoff = self._base_backoff
@@ -77,18 +92,24 @@ class AnalyticsWorker:
         except TimeoutError:
             pass
 
-    async def _process_and_ack(self, event: StreamEvent) -> None:
+    async def _process_and_ack(self, event: StreamEvent) -> bool:
         if event.payload.get("__invalid_json__"):
-            logger.warning(
+            logger.error(
                 "Invalid JSON in stream message %s; acknowledging poison event: %s",
                 event.message_id,
                 event.payload.get("raw"),
             )
             await self._redis.ack_event(event.message_id)
-            return
+            return False
 
-        await self._processor.process_event(event.payload)
+        executed = await self._processor.process_event(event.payload)
+        if not executed:
+            raise EventProcessingError(
+                f"No handlers executed for stream message {event.message_id}"
+            )
+
         await self._redis.ack_event(event.message_id)
+        return True
 
     async def run(self) -> None:
         self._install_signal_handlers()
@@ -129,11 +150,12 @@ class AnalyticsWorker:
                     logger.error("Backend error (%s). Retrying in %.1fs", exc, backoff)
                     await self._sleep_or_stop(backoff)
                     backoff = min(backoff * 2, self._max_backoff)
-                except RuntimeError as exc:
+                except Exception as exc:  # noqa: BLE001
                     logger.error("Event processing error (%s). Retrying in %.1fs", exc, backoff)
                     await self._sleep_or_stop(backoff)
                     backoff = min(backoff * 2, self._max_backoff)
         finally:
+            self._remove_signal_handlers()
             await self._redis.close()
             logger.info("Analytics worker stopped gracefully")
 
