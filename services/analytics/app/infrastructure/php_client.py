@@ -144,6 +144,14 @@ class PHPClientError(Exception):
     """Base error for PHP backend client."""
 
 
+class PHPUnauthorizedError(PHPClientError):
+    """Authentication failed in PHP backend (HTTP 401)."""
+
+
+class PHPForbiddenError(PHPClientError):
+    """Access forbidden in PHP backend (HTTP 403)."""
+
+
 class PHPNotFoundError(PHPClientError):
     """Resource not found in PHP backend (HTTP 404)."""
 
@@ -240,6 +248,12 @@ class PHPClient:
                     params=params,
                 )
 
+                if response.status_code == 401:
+                    raise PHPUnauthorizedError(f"Unauthorized calling PHP API: {path}")
+
+                if response.status_code == 403:
+                    raise PHPForbiddenError(f"Forbidden calling PHP API: {path}")
+
                 if response.status_code == 404:
                     raise PHPNotFoundError(f"Resource not found: {path}")
 
@@ -253,7 +267,7 @@ class PHPClient:
                 response.raise_for_status()
                 return response.json()
 
-            except PHPNotFoundError:
+            except (PHPNotFoundError, PHPUnauthorizedError, PHPForbiddenError):
                 raise
             except httpx.TimeoutException as exc:
                 last_exc = exc
@@ -273,6 +287,28 @@ class PHPClient:
         raise PHPClientError(f"Unexpected failure calling {path}: {last_exc}")
 
     # --- Yii2 reference data methods ---
+
+    async def get_user_by_passport_id(
+        self,
+        passport_id: int | str,
+        token: str | None = None,
+    ) -> dict[str, Any] | None:
+        """GET /users?passportId={passportId} — resolve local user by Passport sub."""
+        data = await self._request(
+            "GET",
+            "/users",
+            token=token,
+            params={"passportId": passport_id},
+        )
+        users = self._unwrap_list(data)
+        target = str(passport_id)
+        for user in users:
+            pid = user.get("passport_id")
+            if pid is None:
+                pid = user.get("passportId")
+            if pid is not None and str(pid) == target:
+                return user
+        return users[0] if users else None
 
     async def get_project(
         self,
