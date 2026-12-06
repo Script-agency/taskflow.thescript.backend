@@ -20,6 +20,7 @@ from app.infrastructure.php_client import (
 )
 
 bearer_scheme = HTTPBearer(auto_error=False)
+_ADMIN_ROLE_NAMES = frozenset({"admin", "superadmin"})
 
 
 @dataclass(slots=True)
@@ -78,12 +79,16 @@ def _extract_is_admin(payload: dict[str, Any]) -> bool:
     return False
 
 
+def _is_admin_role_name(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() in _ADMIN_ROLE_NAMES
+
+
 def _extract_php_user_is_admin(user: dict[str, Any]) -> bool:
     roles = user.get("roles")
     if not isinstance(roles, list):
         return False
     for role in roles:
-        if isinstance(role, str) and role.lower() in {"admin", "superadmin"}:
+        if _is_admin_role_name(role):
             return True
         if isinstance(role, dict):
             candidates: list[Any] = [
@@ -95,9 +100,52 @@ def _extract_php_user_is_admin(user: dict[str, Any]) -> bool:
             ]
             nested = role.get("role")
             if isinstance(nested, dict):
-                candidates.extend([nested.get("name"), nested.get("slug")])
-            if any(isinstance(c, str) and c.lower() in {"admin", "superadmin"} for c in candidates):
+                candidates.extend([nested.get("name"), nested.get("slug"), nested.get("code")])
+            if any(_is_admin_role_name(c) for c in candidates):
                 return True
+    return False
+
+
+def _extract_php_user_role_ids(user: dict[str, Any]) -> list[int]:
+    roles = user.get("roles")
+    if not isinstance(roles, list):
+        return []
+    role_ids: list[int] = []
+    seen: set[int] = set()
+    for role in roles:
+        if not isinstance(role, dict):
+            continue
+        raw_role_id = role.get("role_id")
+        if raw_role_id is None:
+            raw_role_id = role.get("roleId")
+        if raw_role_id is None or isinstance(raw_role_id, bool):
+            continue
+        try:
+            role_id = int(raw_role_id)
+        except (TypeError, ValueError):
+            continue
+        if role_id not in seen:
+            seen.add(role_id)
+            role_ids.append(role_id)
+    return role_ids
+
+
+async def _resolve_php_user_is_admin(
+    user: dict[str, Any],
+    php_client: PHPClient,
+    token: str,
+) -> bool:
+    if _extract_php_user_is_admin(user):
+        return True
+
+    for role_id in _extract_php_user_role_ids(user):
+        try:
+            role_data = await php_client.get_role(role_id, token=token)
+        except (PHPNotFoundError, PHPForbiddenError):
+            continue
+        if any(_is_admin_role_name(role_data.get(key)) for key in ("name", "slug", "code")):
+            return True
+
     return False
 
 
@@ -117,7 +165,7 @@ async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     php_client: PHPClient = Depends(get_php_client),
 ) -> CurrentUser:
-    """Validate RS256 Bearer JWT and resolve Passport sub to local PHP users.id."""
+    """Validate RS256 Bearer JWT and resolve Passport sub to local PHP users.id and roles."""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -186,12 +234,27 @@ async def get_current_user(
         )
 
     local_user_id: int | str = local_user["id"]
-    is_admin = _extract_is_admin(payload) or _extract_php_user_is_admin(local_user)
+    is_admin = _extract_is_admin(payload)
+    if not is_admin:
+        try:
+            is_admin = await _resolve_php_user_is_admin(local_user, php_client, token)
+        except PHPUnauthorizedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication token",
+            ) from exc
+        except PHPClientError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to resolve user roles from PHP backend",
+            ) from exc
+
+    role = str(payload.get("role") or ("admin" if is_admin else "user"))
 
     return CurrentUser(
         user_id=local_user_id,
         passport_id=passport_sub,
-        role=str(payload.get("role", "user")),
+        role=role,
         company_id=payload.get("company_id"),
         is_admin=is_admin,
         raw_token=token,

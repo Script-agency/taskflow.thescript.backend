@@ -61,6 +61,11 @@ async def test_php_client_yii_routes():
                 200,
                 json={"items": [{"id": 10, "passport_id": 501, "email": "u@example.com"}]},
             )
+        if request.url.path == "/roles/77":
+            return httpx.Response(
+                200,
+                json={"item": {"id": 77, "name": "admin", "description": "Admin role"}},
+            )
         return httpx.Response(404, json={"error": "Not found"})
 
     client = PHPClient(
@@ -86,6 +91,9 @@ async def test_php_client_yii_routes():
     assert local_user is not None
     assert local_user["id"] == 10
 
+    role = await client.get_role(77)
+    assert role["name"] == "admin"
+
     assert visited_paths == [
         "/project/10",
         "/project/10/member",
@@ -93,6 +101,7 @@ async def test_php_client_yii_routes():
         "/board/5/column",
         "/company/3/member",
         "/users",
+        "/roles/77",
     ]
 
     with pytest.raises(PHPNotFoundError):
@@ -361,4 +370,145 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
     assert (
         client.get("/me", headers={"Authorization": f"Bearer {token_unknown_user}"}).status_code
         == 401
+    )
+
+
+def test_require_admin_resolves_system_role_via_php_api(monkeypatch):
+    priv_pem, pub_pem = _generate_rsa_pair()
+    monkeypatch.setenv("JWT_ALGORITHM", "RS256")
+    monkeypatch.setenv("JWT_PUBLIC_KEY", pub_pem)
+    monkeypatch.setenv("OAUTH2_CLIENT_ID", "taskflow")
+
+    test_app = FastAPI()
+
+    @test_app.get("/me")
+    async def me(user: CurrentUser = Depends(get_current_user)):
+        return {"user_id": user.user_id, "role": user.role, "is_admin": user.is_admin}
+
+    @test_app.get("/admin")
+    async def admin_only(user: CurrentUser = Depends(require_admin)):
+        return {"ok": True, "user_id": user.user_id}
+
+    async def fake_php_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users":
+            pid = request.url.params.get("passportId")
+            if pid == "601":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": 10,
+                                "passport_id": 601,
+                                "roles": [
+                                    {
+                                        "id": 1,
+                                        "user_id": 10,
+                                        "role_id": 77,
+                                        "assigned_at": "2026-01-01 00:00:00",
+                                        "assigned_by": None,
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                )
+            if pid == "602":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": 11,
+                                "passport_id": 602,
+                                "roles": [
+                                    {
+                                        "id": 2,
+                                        "user_id": 11,
+                                        "role_id": 1,
+                                        "assigned_at": "2026-01-01 00:00:00",
+                                        "assigned_by": None,
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"items": []})
+        if request.url.path == "/roles/77":
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "id": 77,
+                        "name": "admin",
+                        "description": "System administrator",
+                        "created_at": "2026-01-01 00:00:00",
+                    }
+                },
+            )
+        if request.url.path == "/roles/1":
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "id": 1,
+                        "name": "user",
+                        "description": "Regular user",
+                        "created_at": "2026-01-01 00:00:00",
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    async def override_php_client():
+        c = PHPClient(
+            base_url="https://webserver",
+            verify_ssl=False,
+            transport=httpx.MockTransport(fake_php_handler),
+        )
+        await c.connect()
+        try:
+            yield c
+        finally:
+            await c.close()
+
+    test_app.dependency_overrides[get_php_client] = override_php_client
+    client = TestClient(test_app)
+    now = datetime.now(UTC)
+
+    # 1. System admin resolved via GET /roles/{role_id} without admin claims in JWT -> 200
+    admin_token = jwt.encode(
+        {
+            "sub": "601",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
+    me_admin = client.get("/me", headers={"Authorization": f"Bearer {admin_token}"})
+    assert me_admin.status_code == 200
+    assert me_admin.json() == {"user_id": 10, "role": "admin", "is_admin": True}
+    assert (
+        client.get("/admin", headers={"Authorization": f"Bearer {admin_token}"}).status_code == 200
+    )
+
+    # 2. Regular user resolved via GET /roles/{role_id} -> 403 on require_admin
+    user_token = jwt.encode(
+        {
+            "sub": "602",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
+    me_user = client.get("/me", headers={"Authorization": f"Bearer {user_token}"})
+    assert me_user.status_code == 200
+    assert me_user.json() == {"user_id": 11, "role": "user", "is_admin": False}
+    assert (
+        client.get("/admin", headers={"Authorization": f"Bearer {user_token}"}).status_code == 403
     )

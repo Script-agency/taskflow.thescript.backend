@@ -310,6 +310,15 @@ class PHPClient:
                 return user
         return users[0] if users else None
 
+    async def get_role(
+        self,
+        role_id: int,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        """GET /roles/{id} — system role details (id, name, description)."""
+        data = await self._request("GET", f"/roles/{role_id}", token=token)
+        return self._unwrap_item(data)
+
     async def get_project(
         self,
         project_id: int,
