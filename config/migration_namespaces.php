@@ -8,6 +8,7 @@ declare(strict_types=1);
  */
 return [
     'core\\infrastructure\\migrations',
+    'modules\\analytics\\infrastructure\\migrations',
     'modules\\rbac\\infrastructure\\migrations',
     'modules\\tasks\\infrastructure\\migrations',
     'modules\\projects\\infrastructure\\migrations',

@@ -8,6 +8,7 @@ $params                 = require __DIR__ . '/params.php';
 $db                     = require __DIR__ . '/db.php';
 $migrationNamespaces    = require __DIR__ . '/migration_namespaces.php';
 $diConfigs          = [
+    __DIR__ . '/../modules/analytics/config/di.php',
     __DIR__ . '/../modules/projects/config/di.php',
     __DIR__ . '/../modules/tasks/config/di.php',
     __DIR__ . '/../modules/projectRbac/config/di.php',

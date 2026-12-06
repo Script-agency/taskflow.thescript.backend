@@ -1,14 +1,32 @@
 import asyncio
+import datetime as dt
 import logging
 import os
 import signal
 import uuid
+from decimal import Decimal
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.config import settings
+from app.infrastructure.db import (
+    AnalyticsSummaryModel,
+    KtuRecordModel,
+    TaskDwellTimeModel,
+    UserTaskLoadModel,
+)
 from app.infrastructure.redis_client import RedisClient, StreamEvent
+from app.infrastructure.repositories import (
+    AnalyticsSummaryRepository,
+    KtuRepository,
+    TaskDwellTimeRepository,
+    UserTaskLoadRepository,
+)
 from app.orchestration.event_processor import (
+    EVENT_CALCULATOR_ROUTES,
     EventProcessor,
     HandlerNotRegisteredError,
     UnroutableEventError,
@@ -17,6 +35,7 @@ from app.orchestration.event_processor import (
 from app.worker import AnalyticsWorker
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://cache:6379/0")
+MYSQL_DSN = os.getenv("MYSQL_DSN", settings.mysql_dsn)
 
 
 @pytest.mark.asyncio
@@ -93,8 +112,6 @@ async def test_worker_reclaim_retry_and_ack_only_after_success(caplog):
         payload={"event_type": "comment_added", "task_id": 30},
     )
 
-    # Iteration 1: reclaim stale (1-0 -> ack), read bad JSON (2-0 -> log+ack) & flaky (3-0 -> fail)
-    # Iteration 2: reclaim flaky (3-0 -> retry succeeds -> ack), read unhandled (4-0 -> fail)
     redis_mock.reclaim_stale_events.side_effect = [[stale_event], [flaky_event], []]
     redis_mock.read_events.side_effect = [[bad_json_event, flaky_event], [unhandled_event]]
 
@@ -217,15 +234,11 @@ async def test_worker_end_to_end_with_real_redis_stubs_and_sigterm(caplog):
     try:
         await seed_client.ensure_consumer_group()
 
-        # 1. Stale message left unacked by a crashed worker
         await seed_client.publish_event({"event_type": "task_created", "task_id": 101})
         stale = await seed_client.read_events(consumer_name="crashed-worker", count=1, block_ms=200)
         assert len(stale) == 1
 
-        # 2. Invalid JSON raw message
         await seed_client._get_client().xadd(stream, {"data": "{not-valid-json"})
-
-        # 3. Event that fails once and succeeds on retry
         await seed_client.publish_event({"event_type": "task_created", "task_id": 202})
 
         await asyncio.sleep(0.05)
@@ -256,7 +269,180 @@ async def test_worker_end_to_end_with_real_redis_stubs_and_sigterm(caplog):
         await seed_client.close()
 
 
-def test_default_processor_registers_only_available_handlers():
+def test_default_processor_registers_all_routed_handlers():
     dummy_engine = AsyncMock()
     processor = build_default_event_processor(dummy_engine)
-    assert set(processor.registered_calculators) == {"dwell_time", "task_load"}
+    expected = {"dwell_time", "task_load", "ktu", "summary"}
+    assert set(processor.registered_calculators) == expected
+    for route_calculators in EVENT_CALCULATOR_ROUTES.values():
+        assert set(route_calculators).issubset(expected)
+
+
+@pytest.mark.asyncio
+async def test_real_worker_processes_events_with_repositories_and_acks_in_redis():
+    stream = f"test:worker:real:{uuid.uuid4().hex}"
+    group = "test-real-worker-group"
+
+    test_project_id = 980_001
+    test_board_id = 980_002
+    test_task_id = 980_003
+    test_user_id = 980_004
+    test_col_from = 980_010
+    test_col_to = 980_011
+    event_day = dt.date(2031, 6, 15)
+    t_created = dt.datetime(2031, 6, 15, 10, 0, 0)
+    t_moved = dt.datetime(2031, 6, 15, 10, 5, 0)
+    t_completed = dt.datetime(2031, 6, 15, 10, 15, 0)
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    seed_client = RedisClient(REDIS_URL, stream_name=stream, consumer_group=group)
+    worker_client = RedisClient(REDIS_URL, stream_name=stream, consumer_group=group)
+    processor = build_default_event_processor(engine)
+
+    worker: AnalyticsWorker | None = None
+    worker_task: asyncio.Task[None] | None = None
+
+    await seed_client.connect()
+    try:
+        await seed_client.ensure_consumer_group()
+
+        await seed_client.publish_event(
+            {
+                "event_type": "task_created",
+                "task_id": test_task_id,
+                "project_id": test_project_id,
+                "board_id": test_board_id,
+                "user_id": test_user_id,
+                "occurred_at": t_created.isoformat(),
+            }
+        )
+        await seed_client.publish_event(
+            {
+                "event_type": "task_moved",
+                "task_id": test_task_id,
+                "project_id": test_project_id,
+                "board_id": test_board_id,
+                "column_id": test_col_from,
+                "user_id": test_user_id,
+                "occurred_at": t_moved.isoformat(),
+            }
+        )
+        await seed_client.publish_event(
+            {
+                "event_type": "task_completed",
+                "task_id": test_task_id,
+                "project_id": test_project_id,
+                "board_id": test_board_id,
+                "old_column_id": test_col_from,
+                "new_column_id": test_col_to,
+                "user_id": test_user_id,
+                "story_points": 5,
+                "occurred_at": t_completed.isoformat(),
+            }
+        )
+
+        worker = AnalyticsWorker(
+            redis_client=worker_client,
+            event_processor=processor,
+            consumer_name="real-e2e-worker",
+            batch_size=10,
+            block_ms=50,
+            reclaim_idle_ms=60_000,
+            base_backoff=0.05,
+            max_backoff=0.1,
+        )
+        worker_task = asyncio.create_task(worker.run())
+
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while asyncio.get_running_loop().time() < deadline:
+            groups = await seed_client._get_client().xinfo_groups(stream)
+            group_info = next((g for g in groups if g["name"] == group), None)
+            entries_read = group_info.get("entries-read") if group_info is not None else None
+            if (
+                group_info is not None
+                and isinstance(entries_read, int)
+                and entries_read >= 3
+                and group_info["pending"] == 0
+            ):
+                break
+            await asyncio.sleep(0.05)
+
+        worker.request_shutdown()
+        await asyncio.wait_for(worker_task, timeout=5.0)
+        worker_task = None
+
+        pending_info = await seed_client._get_client().xpending(stream, group)
+        assert pending_info["pending"] == 0
+
+        async with session_factory() as session:
+            load_repo = UserTaskLoadRepository(session)
+            summary_repo = AnalyticsSummaryRepository(session)
+            ktu_repo = KtuRepository(session)
+            dwell_repo = TaskDwellTimeRepository(session)
+
+            loads = await load_repo.get_dynamics(
+                user_id=test_user_id,
+                project_id=test_project_id,
+                period_start=event_day,
+                period_end=event_day,
+            )
+            assert len(loads) == 1
+            assert loads[0].total_tasks == 1
+            assert loads[0].active_tasks == 0
+            assert loads[0].completed_tasks == 1
+
+            summaries = await summary_repo.get_summary(
+                scope_type="project",
+                scope_id=test_project_id,
+                period_start=event_day,
+                period_end=event_day,
+            )
+            summary_map = {row.metric_key: row.metric_value for row in summaries}
+            assert summary_map["total_actions"] == Decimal("3.0000")
+            assert summary_map["actions.task_created"] == Decimal("1.0000")
+            assert summary_map["total_tasks"] == Decimal("1.0000")
+            assert summary_map["completed_tasks"] == Decimal("1.0000")
+
+            ktu_rows = await ktu_repo.get_by_project(
+                project_id=test_project_id,
+                period_start=dt.date(2031, 6, 1),
+                period_end=dt.date(2031, 6, 30),
+            )
+            assert len(ktu_rows) == 1
+            assert ktu_rows[0].user_id == test_user_id
+            assert ktu_rows[0].user_sp_sum == Decimal("5.00")
+            assert ktu_rows[0].ktu_value == Decimal("100.00")
+
+            dwell_stats = await dwell_repo.get_average_by_column(project_id=test_project_id)
+            dwell_by_col = {item.column_id: item.avg_dwell_seconds for item in dwell_stats}
+            assert dwell_by_col[test_col_from] == pytest.approx(600.0)
+    finally:
+        if worker_task is not None and not worker_task.done():
+            if worker is not None:
+                worker.request_shutdown()
+            await asyncio.wait_for(worker_task, timeout=5.0)
+        async with session_factory() as cleanup_session:
+            await cleanup_session.execute(
+                delete(TaskDwellTimeModel).where(TaskDwellTimeModel.project_id == test_project_id)
+            )
+            await cleanup_session.execute(
+                delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id == test_user_id)
+            )
+            await cleanup_session.execute(
+                delete(KtuRecordModel).where(KtuRecordModel.project_id == test_project_id)
+            )
+            await cleanup_session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.period_start == event_day,
+                    AnalyticsSummaryModel.period_end == event_day,
+                )
+            )
+            await cleanup_session.commit()
+        await seed_client._get_client().delete(stream)
+        await seed_client.close()
+        await engine.dispose()

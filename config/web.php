@@ -13,6 +13,7 @@ $modules        = require __DIR__ . '/modules.php';
 $container      = __DIR__ . '/container.php';
 $diConfigs          = [
     __DIR__ . '/../modules/passport/auth/config/di.php',
+    __DIR__ . '/../modules/analytics/config/di.php',
     __DIR__ . '/../modules/rbac/config/di.php',
     __DIR__ . '/../modules/company/config/di.php',
     __DIR__ . '/../modules/projects/config/di.php',

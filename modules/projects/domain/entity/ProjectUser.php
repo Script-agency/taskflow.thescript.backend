@@ -55,7 +55,7 @@ class ProjectUser
     }
 
     /**
-     * @return ?int  project role id (FK → project_roles.id), null if not migrated yet
+     * @return ?int project role id (FK → project_roles.id), null if not migrated yet
      */
     public function getRoleId(): ?int
     {
