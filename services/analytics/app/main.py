@@ -10,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from app.api.routers import boards, projects
 from app.config import settings
 
 logging.basicConfig(level=settings.log_level.upper())
@@ -45,6 +46,9 @@ app = FastAPI(
     openapi_url="/api/analytics/openapi.json",
     lifespan=lifespan,
 )
+
+app.include_router(projects.router)
+app.include_router(boards.router)
 
 
 @app.get("/api/analytics/health")
