@@ -1,25 +1,159 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from typing import Any
 
 import httpx
 
+from app.config import settings
+
+_SP_NAME_RE = re.compile(r"^(?:sp|story[\s_-]*points?)$", re.IGNORECASE)
+_SP_VALUE_RE = re.compile(
+    r"(?:(?:^|[\s:=-])(?:sp|story[\s_-]*points?)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)"
+    r"|(\d+(?:[.,]\d+)?)\s*(?:sp|story[\s_-]*points?)(?:\b|$))",
+    re.IGNORECASE,
+)
+_COMPLEXITY_NAME_RE = re.compile(
+    r"^(?:complexity|сложность)(?:\s*[:=\-]\s*(.+)|\s+(\S+))?$",
+    re.IGNORECASE,
+)
+_DIFFICULTY_NAME_RE = re.compile(
+    r"^difficulty(?:\s*[:=\-]\s*(.+)|\s+(\S+))?$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_number(num: int | float) -> int | float:
+    if isinstance(num, float) and num.is_integer():
+        return int(num)
+    return num
+
+
+def _to_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return _normalize_number(value)
+    if isinstance(value, str):
+        cleaned = value.strip().replace(",", ".")
+        if not cleaned:
+            return None
+        try:
+            num = float(cleaned)
+        except ValueError:
+            return None
+        return _normalize_number(num)
+    return None
+
+
+def _coerce_metric_value(value: Any) -> int | float | str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    num = _to_number(value)
+    if num is not None:
+        return num
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return None
+
+
+def _parse_sticker_data(raw_data: Any) -> Any:
+    if isinstance(raw_data, str):
+        try:
+            return json.loads(raw_data)
+        except json.JSONDecodeError:
+            return raw_data
+    return raw_data
+
+
+def _extract_sticker_sp(sticker: dict[str, Any]) -> int | float | None:
+    name = str(sticker.get("name") or "").strip()
+    data = _parse_sticker_data(sticker.get("data"))
+    lower_data = {str(k).lower(): v for k, v in data.items()} if isinstance(data, dict) else {}
+
+    for key in ("sp", "storypoints", "story_points"):
+        if key in lower_data:
+            num = _to_number(lower_data[key])
+            if num is not None:
+                return num
+
+    name_match = _SP_VALUE_RE.search(name)
+    is_sp_sticker = bool(_SP_NAME_RE.match(name) or name_match)
+    if not is_sp_sticker:
+        return None
+
+    for key in ("value", "points", "amount", "score", "weight", "count"):
+        if key in lower_data:
+            num = _to_number(lower_data[key])
+            if num is not None:
+                return num
+
+    if not isinstance(data, dict):
+        num = _to_number(data)
+        if num is not None:
+            return num
+
+    if name_match:
+        return _to_number(name_match.group(1) or name_match.group(2))
+
+    return None
+
+
+def _extract_value_from_sticker_data(data: Any, lower_data: dict[str, Any]) -> Any:
+    for key in ("value", "level", "score", "weight", "rating"):
+        if key in lower_data and lower_data[key] is not None:
+            return lower_data[key]
+    if not isinstance(data, dict) and data is not None:
+        return data
+    return None
+
+
+def _extract_sticker_complexity_difficulty(
+    sticker: dict[str, Any],
+) -> tuple[int | float | str | None, int | float | str | None]:
+    name = str(sticker.get("name") or "").strip()
+    data = _parse_sticker_data(sticker.get("data"))
+    lower_data = {str(k).lower(): v for k, v in data.items()} if isinstance(data, dict) else {}
+
+    complexity = _coerce_metric_value(lower_data.get("complexity"))
+    difficulty = _coerce_metric_value(lower_data.get("difficulty"))
+
+    comp_match = _COMPLEXITY_NAME_RE.match(name)
+    if comp_match and complexity is None:
+        raw_val = _extract_value_from_sticker_data(data, lower_data)
+        if raw_val is None:
+            raw_val = comp_match.group(1) or comp_match.group(2)
+        complexity = _coerce_metric_value(raw_val)
+        if name.lower().startswith("сложность") and difficulty is None:
+            difficulty = complexity
+
+    diff_match = _DIFFICULTY_NAME_RE.match(name)
+    if diff_match and difficulty is None:
+        raw_val = _extract_value_from_sticker_data(data, lower_data)
+        if raw_val is None:
+            raw_val = diff_match.group(1) or diff_match.group(2)
+        difficulty = _coerce_metric_value(raw_val)
+
+    return complexity, difficulty
+
 
 class PHPClientError(Exception):
-    """Базовая ошибка клиента PHP-бэкенда."""
+    """Base error for PHP backend client."""
 
 
 class PHPNotFoundError(PHPClientError):
-    """Ресурс не найден в PHP-бэкенде (HTTP 404)."""
+    """Resource not found in PHP backend (HTTP 404)."""
 
 
 class PHPTimeoutError(PHPClientError):
-    """Превышен таймаут ожидания ответа от PHP-бэкенда."""
+    """Request to PHP backend timed out."""
 
 
 class PHPClient:
-    """Асинхронный HTTP-клиент к PHP-бэкенду с таймаутами и ретраями."""
+    """Async HTTP client for Yii2 PHP backend with timeouts and retries."""
 
     def __init__(
         self,
@@ -27,12 +161,14 @@ class PHPClient:
         timeout: float = 5.0,
         max_retries: int = 3,
         retry_backoff: float = 0.2,
+        verify_ssl: bool | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._max_retries = max_retries
         self._retry_backoff = retry_backoff
+        self._verify_ssl = settings.php_api_verify_ssl if verify_ssl is None else verify_ssl
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
 
@@ -41,6 +177,7 @@ class PHPClient:
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
                 timeout=httpx.Timeout(self._timeout),
+                verify=self._verify_ssl,
                 transport=self._transport,
             )
 
@@ -54,6 +191,7 @@ class PHPClient:
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
                 timeout=httpx.Timeout(self._timeout),
+                verify=self._verify_ssl,
                 transport=self._transport,
             )
         return self._client
@@ -134,14 +272,14 @@ class PHPClient:
 
         raise PHPClientError(f"Unexpected failure calling {path}: {last_exc}")
 
-    # --- Методы получения справочных данных из Yii2 ---
+    # --- Yii2 reference data methods ---
 
     async def get_project(
         self,
         project_id: int,
         token: str | None = None,
     ) -> dict[str, Any]:
-        """GET /project/{id} — метаданные проекта."""
+        """GET /project/{id} — project metadata."""
         data = await self._request("GET", f"/project/{project_id}", token=token)
         return self._unwrap_item(data)
 
@@ -150,7 +288,7 @@ class PHPClient:
         project_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /project/{projectId}/board — список досок проекта."""
+        """GET /project/{projectId}/board — list of project boards."""
         data = await self._request("GET", f"/project/{project_id}/board", token=token)
         return self._unwrap_list(data)
 
@@ -159,7 +297,7 @@ class PHPClient:
         board_id: int,
         token: str | None = None,
     ) -> dict[str, Any]:
-        """GET /board/{id} — метаданные доски."""
+        """GET /board/{id} — board metadata."""
         data = await self._request("GET", f"/board/{board_id}", token=token)
         return self._unwrap_item(data)
 
@@ -168,7 +306,7 @@ class PHPClient:
         board_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /board/{boardId}/column — колонки доски (включая name и isFinal)."""
+        """GET /board/{boardId}/column — board columns (including name and isFinal)."""
         data = await self._request("GET", f"/board/{board_id}/column", token=token)
         return self._unwrap_list(data)
 
@@ -177,7 +315,7 @@ class PHPClient:
         project_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Возвращает все колонки проекта через его доски."""
+        """Fetch all columns across all boards of a project."""
         boards = await self.get_project_boards(project_id, token=token)
         columns: list[dict[str, Any]] = []
         for board in boards:
@@ -192,7 +330,7 @@ class PHPClient:
         project_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /project/{projectId}/member — участники проекта."""
+        """GET /project/{projectId}/member — project members."""
         data = await self._request("GET", f"/project/{project_id}/member", token=token)
         return self._unwrap_list(data)
 
@@ -201,7 +339,7 @@ class PHPClient:
         company_id: int,
         token: str | None = None,
     ) -> dict[str, Any]:
-        """GET /company/{id} — метаданные компании."""
+        """GET /company/{id} — company metadata."""
         data = await self._request("GET", f"/company/{company_id}", token=token)
         return self._unwrap_item(data)
 
@@ -210,7 +348,7 @@ class PHPClient:
         company_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /company/{companyId}/member — участники компании."""
+        """GET /company/{companyId}/member — company members."""
         data = await self._request("GET", f"/company/{company_id}/member", token=token)
         return self._unwrap_list(data)
 
@@ -219,20 +357,112 @@ class PHPClient:
         task_id: int,
         token: str | None = None,
     ) -> dict[str, Any]:
-        """GET /task/{id} — данные задачи."""
+        """GET /task/{id} — task details."""
         data = await self._request("GET", f"/task/{task_id}", token=token)
         return self._unwrap_item(data)
+
+    async def get_task_stickers(
+        self,
+        task_id: int,
+        token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """GET /task/{taskId}/sticker — stickers attached to a task."""
+        data = await self._request("GET", f"/task/{task_id}/sticker", token=token)
+        return self._unwrap_list(data)
+
+    async def get_board_tasks(
+        self,
+        board_id: int,
+        token: str | None = None,
+        *,
+        include_deleted: bool = False,
+    ) -> list[dict[str, Any]]:
+        """GET /task?boardId={boardId} — list tasks for a specific board."""
+        params: dict[str, Any] = {"boardId": board_id}
+        if include_deleted:
+            params["includeDeleted"] = "true"
+        data = await self._request("GET", "/task", token=token, params=params)
+        return self._unwrap_list(data)
+
+    async def get_task_priorities(
+        self,
+        token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """GET /task-priority — priority catalog (id, value, label, color)."""
+        data = await self._request("GET", "/task-priority", token=token)
+        return self._unwrap_list(data)
 
     async def get_project_tasks_metadata(
         self,
         project_id: int,
         token: str | None = None,
     ) -> list[dict[str, Any]]:
-        """GET /task?projectId={projectId} — задачи проекта (SP/сложность)."""
-        data = await self._request(
-            "GET",
-            "/task",
-            token=token,
-            params={"projectId": project_id},
-        )
-        return self._unwrap_list(data)
+        """Fetch project tasks via boards with priorities and sticker-based SP/complexity."""
+        boards = await self.get_project_boards(project_id, token=token)
+
+        priorities_by_id: dict[int, dict[str, Any]] = {}
+        try:
+            for priority in await self.get_task_priorities(token=token):
+                if priority.get("id") is not None:
+                    priorities_by_id[int(priority["id"])] = priority
+        except PHPClientError:
+            priorities_by_id = {}
+
+        tasks_metadata: list[dict[str, Any]] = []
+        for board in boards:
+            board_id = board.get("id")
+            if board_id is None:
+                continue
+            board_tasks = await self.get_board_tasks(int(board_id), token=token)
+            for task in board_tasks:
+                item = dict(task)
+                item.setdefault("projectId", project_id)
+
+                task_id = item.get("id")
+                stickers: list[dict[str, Any]] = []
+                if task_id is not None:
+                    try:
+                        stickers = await self.get_task_stickers(int(task_id), token=token)
+                    except PHPNotFoundError:
+                        stickers = []
+
+                sp_values: list[int | float] = []
+                complexity = _coerce_metric_value(item.get("complexity"))
+                difficulty = _coerce_metric_value(item.get("difficulty"))
+
+                for sticker in stickers:
+                    sp_val = _extract_sticker_sp(sticker)
+                    if sp_val is not None:
+                        sp_values.append(sp_val)
+                    s_comp, s_diff = _extract_sticker_complexity_difficulty(sticker)
+                    if complexity is None and s_comp is not None:
+                        complexity = s_comp
+                    if difficulty is None and s_diff is not None:
+                        difficulty = s_diff
+
+                if sp_values:
+                    story_points: int | float | None = _normalize_number(
+                        round(sum(float(v) for v in sp_values), 6)
+                    )
+                else:
+                    raw_sp = item.get("storyPoints")
+                    if raw_sp is None:
+                        raw_sp = item.get("story_points")
+                    if raw_sp is None:
+                        raw_sp = item.get("sp")
+                    story_points = _to_number(raw_sp)
+
+                item["stickers"] = stickers
+                item["storyPoints"] = story_points
+                item["complexity"] = complexity
+                item["difficulty"] = difficulty
+
+                priority_id = item.get("priorityId")
+                if priority_id is not None and int(priority_id) in priorities_by_id:
+                    prio = priorities_by_id[int(priority_id)]
+                    item["priorityValue"] = prio.get("value")
+                    item["priorityLabel"] = prio.get("label")
+
+                tasks_metadata.append(item)
+
+        return tasks_metadata

@@ -33,6 +33,13 @@ def _get_expected_client_id() -> str:
     return os.getenv("OAUTH2_CLIENT_ID") or os.getenv("JWT_AUDIENCE") or settings.oauth2_client_id
 
 
+def _get_php_api_verify_ssl() -> bool:
+    raw = os.getenv("PHP_API_VERIFY_SSL")
+    if raw is None:
+        return settings.php_api_verify_ssl
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _get_verification_key() -> str:
     inline_key = os.getenv("JWT_PUBLIC_KEY", settings.jwt_public_key).strip()
     if inline_key:
@@ -65,7 +72,10 @@ def _extract_is_admin(payload: dict[str, Any]) -> bool:
 
 
 async def get_php_client() -> AsyncIterator[PHPClient]:
-    client = PHPClient(base_url=os.getenv("PHP_API_URL", settings.php_api_url))
+    client = PHPClient(
+        base_url=os.getenv("PHP_API_URL", settings.php_api_url),
+        verify_ssl=_get_php_api_verify_ssl(),
+    )
     await client.connect()
     try:
         yield client
@@ -76,7 +86,7 @@ async def get_php_client() -> AsyncIterator[PHPClient]:
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> CurrentUser:
-    """Проверяет RS256 Bearer JWT, публичный ключ, aud и client_id."""
+    """Validate RS256 Bearer JWT, public key, aud and client_id."""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -132,7 +142,7 @@ async def get_current_user(
 async def require_admin(
     current_user: CurrentUser = Depends(get_current_user),
 ) -> CurrentUser:
-    """Проверяет роль admin для системной аналитики и rebuild. Иначе возвращает 403."""
+    """Require admin privileges for system analytics and rebuild endpoints."""
     if not current_user.is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -155,7 +165,7 @@ async def verify_project_access(
     current_user: CurrentUser = Depends(get_current_user),
     php_client: PHPClient = Depends(get_php_client),
 ) -> CurrentUser:
-    """Проверяет существование проекта (404) и права доступа пользователя (403)."""
+    """Verify project existence (404) and user membership (403)."""
     try:
         await php_client.get_project(projectId, token=current_user.raw_token)
         if current_user.is_admin:
@@ -185,7 +195,7 @@ async def verify_board_access(
     current_user: CurrentUser = Depends(get_current_user),
     php_client: PHPClient = Depends(get_php_client),
 ) -> CurrentUser:
-    """Проверяет существование доски (404) и участие пользователя в её проекте (403)."""
+    """Verify board existence (404) and user membership in its project (403)."""
     try:
         board = await php_client.get_board(boardId, token=current_user.raw_token)
         if current_user.is_admin:

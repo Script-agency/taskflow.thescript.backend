@@ -58,8 +58,9 @@ async def test_php_client_yii_routes():
         return httpx.Response(404, json={"error": "Not found"})
 
     client = PHPClient(
-        base_url="http://webserver",
+        base_url="https://webserver",
         retry_backoff=0.01,
+        verify_ssl=False,
         transport=httpx.MockTransport(handler),
     )
 
@@ -87,6 +88,104 @@ async def test_php_client_yii_routes():
         await client.get_project(999)
 
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_get_project_tasks_metadata_fetches_boards_priorities_and_stickers():
+    requests_log: list[tuple[str, dict[str, str]]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests_log.append((request.url.path, dict(request.url.params)))
+        if request.url.path == "/project/10/board":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 5, "projectId": 10}, {"id": 6, "projectId": 10}]},
+            )
+        if request.url.path == "/task-priority":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 2, "value": 1, "label": "High", "color": "#ff9900"}]},
+            )
+        if request.url.path == "/task" and request.url.params.get("boardId") == "5":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 101, "boardId": 5, "priorityId": 2, "title": "Task A"}]},
+            )
+        if request.url.path == "/task" and request.url.params.get("boardId") == "6":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": 102, "boardId": 6, "priorityId": 2, "title": "Task B"},
+                        {"id": 103, "boardId": 6, "priorityId": 2, "title": "Task C"},
+                    ]
+                },
+            )
+        if request.url.path == "/task/101/sticker":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": 1, "name": "SP", "type": "system", "data": {"value": 5}},
+                        {"id": 2, "name": "SP: 3", "type": "user", "data": None},
+                        {"id": 3, "name": "complexity", "type": "user", "data": {"value": 4}},
+                    ]
+                },
+            )
+        if request.url.path == "/task/102/sticker":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": 4, "name": "Story Points", "type": "user", "data": {"sp": 2.5}},
+                        {"id": 5, "name": "difficulty: 3", "type": "user", "data": None},
+                    ]
+                },
+            )
+        if request.url.path == "/task/103/sticker":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 6, "name": "Bug", "type": "system", "data": {"time": 30}}]},
+            )
+        return httpx.Response(404, json={"error": "Not found"})
+
+    client = PHPClient(
+        base_url="https://webserver",
+        retry_backoff=0.01,
+        verify_ssl=False,
+        transport=httpx.MockTransport(handler),
+    )
+
+    tasks = await client.get_project_tasks_metadata(10)
+    await client.close()
+
+    assert [t["id"] for t in tasks] == [101, 102, 103]
+
+    # Task 101: summed SP stickers (5 + 3 = 8) and complexity sticker (4)
+    assert tasks[0]["projectId"] == 10
+    assert tasks[0]["priorityValue"] == 1
+    assert tasks[0]["priorityLabel"] == "High"
+    assert tasks[0]["storyPoints"] == 8
+    assert tasks[0]["complexity"] == 4
+    assert tasks[0]["difficulty"] is None
+    assert len(tasks[0]["stickers"]) == 3
+
+    # Task 102: float SP from sticker.data and difficulty parsed from sticker.name
+    assert tasks[1]["storyPoints"] == 2.5
+    assert tasks[1]["complexity"] is None
+    assert tasks[1]["difficulty"] == 3
+
+    # Task 103: non-SP/complexity sticker leaves metrics as None
+    assert tasks[2]["storyPoints"] is None
+    assert tasks[2]["complexity"] is None
+    assert tasks[2]["difficulty"] is None
+
+    assert ("/task", {"boardId": "5"}) in requests_log
+    assert ("/task", {"boardId": "6"}) in requests_log
+    assert ("/task/101/sticker", {}) in requests_log
+    assert ("/task/102/sticker", {}) in requests_log
+    assert ("/task/103/sticker", {}) in requests_log
+    assert all("projectId" not in params for path, params in requests_log if path == "/task")
 
 
 def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
@@ -120,7 +219,11 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
         return httpx.Response(404)
 
     async def override_php_client():
-        c = PHPClient(base_url="http://webserver", transport=httpx.MockTransport(fake_php_handler))
+        c = PHPClient(
+            base_url="https://webserver",
+            verify_ssl=False,
+            transport=httpx.MockTransport(fake_php_handler),
+        )
         await c.connect()
         try:
             yield c
@@ -132,7 +235,7 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
 
     now = datetime.now(UTC)
 
-    # 1. Токен без aud -> 401
+    # 1. Token without aud -> 401
     token_no_aud = jwt.encode(
         {"sub": "42", "exp": now + timedelta(minutes=10)},
         priv_pem,
@@ -140,7 +243,7 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
     )
     assert client.get("/me", headers={"Authorization": f"Bearer {token_no_aud}"}).status_code == 401
 
-    # 2. Токен с неверным client_id -> 401
+    # 2. Token with wrong client_id -> 401
     token_wrong_client = jwt.encode(
         {
             "sub": "42",
@@ -156,7 +259,7 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
         == 401
     )
 
-    # 3. Валидный RS256 токен участника проекта 10 -> 200, чужого -> 403
+    # 3. Valid RS256 token of project member -> 200, non-member -> 403
     token_member = jwt.encode(
         {
             "sub": "42",
