@@ -13,6 +13,7 @@ from app.api.dependencies import (
     get_current_user,
     get_php_client,
     require_admin,
+    verify_board_access,
     verify_project_access,
 )
 from app.infrastructure.php_client import PHPClient, PHPNotFoundError
@@ -55,6 +56,11 @@ async def test_php_client_yii_routes():
             )
         if request.url.path == "/company/3/member":
             return httpx.Response(200, json=[{"userId": 1, "role": "admin"}])
+        if request.url.path == "/users" and request.url.params.get("passportId") == "501":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 10, "passport_id": 501, "email": "u@example.com"}]},
+            )
         return httpx.Response(404, json={"error": "Not found"})
 
     client = PHPClient(
@@ -76,12 +82,17 @@ async def test_php_client_yii_routes():
     comp_members = await client.get_company_members(3)
     assert comp_members[0]["role"] == "admin"
 
+    local_user = await client.get_user_by_passport_id(501)
+    assert local_user is not None
+    assert local_user["id"] == 10
+
     assert visited_paths == [
         "/project/10",
         "/project/10/member",
         "/project/10/board",
         "/board/5/column",
         "/company/3/member",
+        "/users",
     ]
 
     with pytest.raises(PHPNotFoundError):
@@ -198,7 +209,11 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
 
     @test_app.get("/me")
     async def me(user: CurrentUser = Depends(get_current_user)):
-        return {"user_id": user.user_id, "is_admin": user.is_admin}
+        return {
+            "user_id": user.user_id,
+            "passport_id": user.passport_id,
+            "is_admin": user.is_admin,
+        }
 
     @test_app.get("/admin")
     async def admin_only(user: CurrentUser = Depends(require_admin)):
@@ -211,11 +226,27 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
     ):
         return {"project_id": projectId, "user_id": user.user_id}
 
+    @test_app.get("/boards/{boardId}/check")
+    async def board_check(
+        boardId: int,
+        user: CurrentUser = Depends(verify_board_access),
+    ):
+        return {"board_id": boardId, "user_id": user.user_id}
+
     async def fake_php_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users":
+            pid = request.url.params.get("passportId")
+            if pid == "501":
+                return httpx.Response(200, json={"items": [{"id": 10, "passport_id": 501}]})
+            if pid == "502":
+                return httpx.Response(200, json={"items": [{"id": 99, "passport_id": 502}]})
+            return httpx.Response(200, json={"items": []})
         if request.url.path == "/project/10":
             return httpx.Response(200, json={"id": 10})
         if request.url.path == "/project/10/member":
-            return httpx.Response(200, json=[{"userId": 42}])
+            return httpx.Response(200, json=[{"userId": 10}])
+        if request.url.path == "/board/5":
+            return httpx.Response(200, json={"id": 5, "projectId": 10})
         return httpx.Response(404)
 
     async def override_php_client():
@@ -237,7 +268,7 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
 
     # 1. Token without aud -> 401
     token_no_aud = jwt.encode(
-        {"sub": "42", "exp": now + timedelta(minutes=10)},
+        {"sub": "501", "exp": now + timedelta(minutes=10)},
         priv_pem,
         algorithm="RS256",
     )
@@ -246,7 +277,7 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
     # 2. Token with wrong client_id -> 401
     token_wrong_client = jwt.encode(
         {
-            "sub": "42",
+            "sub": "501",
             "aud": "taskflow",
             "client_id": "other",
             "exp": now + timedelta(minutes=10),
@@ -259,10 +290,10 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
         == 401
     )
 
-    # 3. Valid RS256 token of project member -> 200, non-member -> 403
+    # 3. Valid RS256 token where Passport sub (501) != local users.id (10) -> 200
     token_member = jwt.encode(
         {
-            "sub": "42",
+            "sub": "501",
             "aud": "taskflow",
             "client_id": "taskflow",
             "exp": now + timedelta(minutes=10),
@@ -270,6 +301,11 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
         priv_pem,
         algorithm="RS256",
     )
+    me_resp = client.get("/me", headers={"Authorization": f"Bearer {token_member}"})
+    assert me_resp.status_code == 200
+    assert me_resp.json()["user_id"] == 10
+    assert me_resp.json()["passport_id"] == "501"
+
     assert (
         client.get(
             "/projects/10/check",
@@ -277,10 +313,18 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
         ).status_code
         == 200
     )
+    assert (
+        client.get(
+            "/boards/5/check",
+            headers={"Authorization": f"Bearer {token_member}"},
+        ).status_code
+        == 200
+    )
 
+    # 4. Valid RS256 token mapped to non-member local user (sub=502 -> users.id=99) -> 403
     token_stranger = jwt.encode(
         {
-            "sub": "99",
+            "sub": "502",
             "aud": "taskflow",
             "client_id": "taskflow",
             "exp": now + timedelta(minutes=10),
@@ -294,4 +338,27 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
             headers={"Authorization": f"Bearer {token_stranger}"},
         ).status_code
         == 403
+    )
+    assert (
+        client.get(
+            "/boards/5/check",
+            headers={"Authorization": f"Bearer {token_stranger}"},
+        ).status_code
+        == 403
+    )
+
+    # 5. Valid RS256 token whose sub is absent in local users table -> 401
+    token_unknown_user = jwt.encode(
+        {
+            "sub": "999",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
+    assert (
+        client.get("/me", headers={"Authorization": f"Bearer {token_unknown_user}"}).status_code
+        == 401
     )

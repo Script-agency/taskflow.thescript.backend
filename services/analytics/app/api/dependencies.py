@@ -11,7 +11,13 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import settings
-from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
+from app.infrastructure.php_client import (
+    PHPClient,
+    PHPClientError,
+    PHPForbiddenError,
+    PHPNotFoundError,
+    PHPUnauthorizedError,
+)
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -23,6 +29,7 @@ class CurrentUser:
     company_id: int | None
     is_admin: bool
     raw_token: str
+    passport_id: int | str | None = None
 
 
 def _get_jwt_algorithm() -> str:
@@ -71,6 +78,29 @@ def _extract_is_admin(payload: dict[str, Any]) -> bool:
     return False
 
 
+def _extract_php_user_is_admin(user: dict[str, Any]) -> bool:
+    roles = user.get("roles")
+    if not isinstance(roles, list):
+        return False
+    for role in roles:
+        if isinstance(role, str) and role.lower() in {"admin", "superadmin"}:
+            return True
+        if isinstance(role, dict):
+            candidates: list[Any] = [
+                role.get("name"),
+                role.get("slug"),
+                role.get("code"),
+                role.get("role_name"),
+                role.get("roleName"),
+            ]
+            nested = role.get("role")
+            if isinstance(nested, dict):
+                candidates.extend([nested.get("name"), nested.get("slug")])
+            if any(isinstance(c, str) and c.lower() in {"admin", "superadmin"} for c in candidates):
+                return True
+    return False
+
+
 async def get_php_client() -> AsyncIterator[PHPClient]:
     client = PHPClient(
         base_url=os.getenv("PHP_API_URL", settings.php_api_url),
@@ -85,8 +115,9 @@ async def get_php_client() -> AsyncIterator[PHPClient]:
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    php_client: PHPClient = Depends(get_php_client),
 ) -> CurrentUser:
-    """Validate RS256 Bearer JWT, public key, aud and client_id."""
+    """Validate RS256 Bearer JWT and resolve Passport sub to local PHP users.id."""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -123,18 +154,46 @@ async def get_current_user(
             detail="Access token was issued for another client",
         )
 
-    user_id = payload.get("sub") or payload.get("user_id") or payload.get("id")
-    if user_id is None:
+    passport_sub = payload.get("sub") or payload.get("user_id") or payload.get("id")
+    if passport_sub is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token payload missing user identifier",
         )
 
+    try:
+        local_user = await php_client.get_user_by_passport_id(passport_sub, token=token)
+    except PHPUnauthorizedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token",
+        ) from exc
+    except PHPForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied while resolving authenticated user",
+        ) from exc
+    except PHPClientError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to resolve local user from PHP backend",
+        ) from exc
+
+    if local_user is None or local_user.get("id") is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated user not found in local users",
+        )
+
+    local_user_id: int | str = local_user["id"]
+    is_admin = _extract_is_admin(payload) or _extract_php_user_is_admin(local_user)
+
     return CurrentUser(
-        user_id=user_id,
+        user_id=local_user_id,
+        passport_id=passport_sub,
         role=str(payload.get("role", "user")),
         company_id=payload.get("company_id"),
-        is_admin=_extract_is_admin(payload),
+        is_admin=is_admin,
         raw_token=token,
     )
 
@@ -165,12 +224,22 @@ async def verify_project_access(
     current_user: CurrentUser = Depends(get_current_user),
     php_client: PHPClient = Depends(get_php_client),
 ) -> CurrentUser:
-    """Verify project existence (404) and user membership (403)."""
+    """Verify project existence (404) and user membership (403) by local users.id."""
     try:
         await php_client.get_project(projectId, token=current_user.raw_token)
         if current_user.is_admin:
             return current_user
         members = await php_client.get_project_members(projectId, token=current_user.raw_token)
+    except PHPUnauthorizedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token",
+        ) from exc
+    except PHPForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User is not a member of this project",
+        ) from exc
     except PHPNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -195,7 +264,7 @@ async def verify_board_access(
     current_user: CurrentUser = Depends(get_current_user),
     php_client: PHPClient = Depends(get_php_client),
 ) -> CurrentUser:
-    """Verify board existence (404) and user membership in its project (403)."""
+    """Verify board existence (404) and user membership in its project (403) by local users.id."""
     try:
         board = await php_client.get_board(boardId, token=current_user.raw_token)
         if current_user.is_admin:
@@ -210,6 +279,16 @@ async def verify_board_access(
             int(project_id),
             token=current_user.raw_token,
         )
+    except PHPUnauthorizedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token",
+        ) from exc
+    except PHPForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User has no access to this board",
+        ) from exc
     except PHPNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

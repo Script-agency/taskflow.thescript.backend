@@ -19,7 +19,7 @@ from app.schemas import (
 )
 
 
-def _auth_headers(monkeypatch) -> dict[str, str]:
+def _setup_jwt_keys(monkeypatch) -> str:
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     priv_pem = private_key.private_bytes(
         encoding=serialization.Encoding.PEM,
@@ -38,10 +38,13 @@ def _auth_headers(monkeypatch) -> dict[str, str]:
     monkeypatch.setenv("JWT_ALGORITHM", "RS256")
     monkeypatch.setenv("JWT_PUBLIC_KEY", pub_pem)
     monkeypatch.setenv("OAUTH2_CLIENT_ID", "taskflow")
+    return priv_pem
 
+
+def _make_headers(priv_pem: str, sub: str) -> dict[str, str]:
     token = jwt.encode(
         {
-            "sub": "10",
+            "sub": sub,
             "aud": "taskflow",
             "client_id": "taskflow",
             "exp": datetime.now(UTC) + timedelta(minutes=15),
@@ -52,8 +55,15 @@ def _auth_headers(monkeypatch) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _install_php_mock():
+def _install_php_mock() -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users":
+            pid = request.url.params.get("passportId")
+            if pid == "501":
+                return httpx.Response(200, json={"items": [{"id": 10, "passport_id": 501}]})
+            if pid == "502":
+                return httpx.Response(200, json={"items": [{"id": 99, "passport_id": 502}]})
+            return httpx.Response(200, json={"items": []})
         if request.url.path == "/project/1":
             return httpx.Response(200, json={"id": 1, "name": "Alpha"})
         if request.url.path == "/project/1/member":
@@ -85,7 +95,8 @@ def _install_php_mock():
 
 
 def test_project_and_board_dwell_time_with_real_columns(monkeypatch):
-    headers = _auth_headers(monkeypatch)
+    priv_pem = _setup_jwt_keys(monkeypatch)
+    headers = _make_headers(priv_pem, sub="501")
     _install_php_mock()
 
     async def fake_project_dwell(_project_id, _start, _end, columns_meta):
@@ -114,37 +125,53 @@ def test_project_and_board_dwell_time_with_real_columns(monkeypatch):
     monkeypatch.setattr(boards, "fetch_board_dwell_time", fake_board_dwell)
 
     client = TestClient(app)
+    try:
+        for url in ("/api/analytics/projects/1/dwell-time", "/api/analytics/boards/5/dwell-time"):
+            resp = client.get(url, headers=headers)
+            assert resp.status_code == 200
+            assert resp.json() == {
+                "items": [
+                    {
+                        "columnId": 10,
+                        "columnName": "To Do",
+                        "avgDwellSeconds": 86400,
+                        "avgDwellHuman": "1 day",
+                        "taskCount": 45,
+                    },
+                    {
+                        "columnId": 12,
+                        "columnName": "Done",
+                        "avgDwellSeconds": None,
+                        "avgDwellHuman": "final",
+                        "taskCount": 120,
+                    },
+                ]
+            }
+    finally:
+        app.dependency_overrides.clear()
 
-    for url in ("/api/analytics/projects/1/dwell-time", "/api/analytics/boards/5/dwell-time"):
-        resp = client.get(url, headers=headers)
-        assert resp.status_code == 200
-        assert resp.json() == {
-            "items": [
-                {
-                    "columnId": 10,
-                    "columnName": "To Do",
-                    "avgDwellSeconds": 86400,
-                    "avgDwellHuman": "1 day",
-                    "taskCount": 45,
-                },
-                {
-                    "columnId": 12,
-                    "columnName": "Done",
-                    "avgDwellSeconds": None,
-                    "avgDwellHuman": "final",
-                    "taskCount": 120,
-                },
-            ]
-        }
 
-    app.dependency_overrides.clear()
-
-
-def test_ktu_default_current_month_and_nonexistent_project_404(monkeypatch):
-    headers = _auth_headers(monkeypatch)
+def test_all_five_routes_with_passport_sub_different_from_local_user_id(monkeypatch):
+    priv_pem = _setup_jwt_keys(monkeypatch)
+    member_headers = _make_headers(priv_pem, sub="501")
+    stranger_headers = _make_headers(priv_pem, sub="502")
     _install_php_mock()
 
     captured_period: list[tuple[date, date]] = []
+
+    async def fake_project_dwell(_project_id, _start, _end, _columns_meta):
+        return [
+            DwellTimeItem(
+                columnId=10,
+                columnName="To Do",
+                avgDwellSeconds=3600,
+                avgDwellHuman=format_dwell_human(3600),
+                taskCount=5,
+            )
+        ]
+
+    async def fake_board_dwell(_board_id, _start, _end, _columns_meta):
+        return await fake_project_dwell(1, _start, _end, _columns_meta)
 
     async def fake_project_ktu(project_id, start, end):
         captured_period.append((start, end))
@@ -188,18 +215,37 @@ def test_ktu_default_current_month_and_nonexistent_project_404(monkeypatch):
             periodEnd=end,
         )
 
+    monkeypatch.setattr(projects, "fetch_project_dwell_time", fake_project_dwell)
+    monkeypatch.setattr(boards, "fetch_board_dwell_time", fake_board_dwell)
     monkeypatch.setattr(projects, "fetch_project_ktu", fake_project_ktu)
     monkeypatch.setattr(projects, "fetch_project_summary", fake_project_summary)
     monkeypatch.setattr(boards, "fetch_board_summary", fake_board_summary)
 
     client = TestClient(app)
+    five_routes = (
+        "/api/analytics/projects/1/dwell-time",
+        "/api/analytics/projects/1/ktu",
+        "/api/analytics/projects/1/summary",
+        "/api/analytics/boards/5/dwell-time",
+        "/api/analytics/boards/5/summary",
+    )
 
-    resp_ktu = client.get("/api/analytics/projects/1/ktu", headers=headers)
-    assert resp_ktu.status_code == 200
-    today = date.today()
-    assert captured_period == [(today.replace(day=1), today)]
+    try:
+        # Passport sub=501 -> local users.id=10 (project member): all 5 routes return 200
+        for url in five_routes:
+            resp = client.get(url, headers=member_headers)
+            assert resp.status_code == 200, f"Expected 200 for {url}, got {resp.status_code}"
 
-    resp_404 = client.get("/api/analytics/projects/9999/summary", headers=headers)
-    assert resp_404.status_code == 404
+        today = date.today()
+        assert captured_period == [(today.replace(day=1), today)]
 
-    app.dependency_overrides.clear()
+        # Passport sub=502 -> local users.id=99 (non-member): all 5 routes return 403
+        for url in five_routes:
+            resp = client.get(url, headers=stranger_headers)
+            assert resp.status_code == 403, f"Expected 403 for {url}, got {resp.status_code}"
+
+        # Nonexistent project -> 404
+        resp_404 = client.get("/api/analytics/projects/9999/summary", headers=member_headers)
+        assert resp_404.status_code == 404
+    finally:
+        app.dependency_overrides.clear()
