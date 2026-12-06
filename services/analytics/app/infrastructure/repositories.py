@@ -435,53 +435,54 @@ class TaskDwellTimeRepository:
         column_id: int,
         left_at: dt.datetime,
         entered_at: dt.datetime | None = None,
+        interval_id: int | None = None,
     ) -> TaskDwellTimeModel | None:
         """Идемпотентно закрывает открытый интервал и рассчитывает dwell_seconds."""
         normalized_left = left_at.replace(microsecond=0)
+        if entered_at is not None:
+            _validate_period(entered_at, normalized_left)
+
+        base_filters: list[ColumnElement[bool]] = [
+            TaskDwellTimeModel.task_id == task_id,
+            TaskDwellTimeModel.column_id == column_id,
+        ]
+        if interval_id is not None:
+            base_filters.append(TaskDwellTimeModel.id == interval_id)
+        if entered_at is not None:
+            base_filters.append(
+                TaskDwellTimeModel.entered_at == entered_at.replace(microsecond=0),
+            )
+
         async with _mysql_advisory_lock(self._session, "dwell", task_id, column_id):
-            open_filters: list[ColumnElement[bool]] = [
-                TaskDwellTimeModel.task_id == task_id,
-                TaskDwellTimeModel.column_id == column_id,
-                TaskDwellTimeModel.left_at.is_(None),
-            ]
-            if entered_at is not None:
-                open_filters.append(
-                    TaskDwellTimeModel.entered_at == entered_at.replace(microsecond=0),
-                )
+            already_closed_stmt = (
+                select(TaskDwellTimeModel)
+                .where(*base_filters, TaskDwellTimeModel.left_at == normalized_left)
+                .order_by(TaskDwellTimeModel.id.desc())
+                .limit(1)
+                .with_for_update()
+            )
+            closed_record = await self._session.scalar(already_closed_stmt)
+            if closed_record is not None:
+                await self._session.commit()
+                return closed_record
 
             open_stmt = (
                 select(TaskDwellTimeModel)
-                .where(*open_filters)
+                .where(
+                    *base_filters,
+                    TaskDwellTimeModel.left_at.is_(None),
+                    TaskDwellTimeModel.entered_at <= normalized_left,
+                )
                 .order_by(TaskDwellTimeModel.entered_at.desc(), TaskDwellTimeModel.id.desc())
                 .limit(1)
                 .with_for_update()
             )
             record = await self._session.scalar(open_stmt)
             if record is None:
-                closed_filters: list[ColumnElement[bool]] = [
-                    TaskDwellTimeModel.task_id == task_id,
-                    TaskDwellTimeModel.column_id == column_id,
-                    TaskDwellTimeModel.left_at == normalized_left,
-                ]
-                if entered_at is not None:
-                    closed_filters.append(
-                        TaskDwellTimeModel.entered_at == entered_at.replace(microsecond=0),
-                    )
-                already_closed_stmt = (
-                    select(TaskDwellTimeModel)
-                    .where(*closed_filters)
-                    .order_by(TaskDwellTimeModel.id.desc())
-                    .limit(1)
-                    .with_for_update()
-                )
-                closed_record = await self._session.scalar(already_closed_stmt)
-                if closed_record is not None:
-                    await self._session.commit()
-                return closed_record
+                return None
 
-            dwell_seconds = max(0, int((normalized_left - record.entered_at).total_seconds()))
             record.left_at = normalized_left
-            record.dwell_seconds = dwell_seconds
+            record.dwell_seconds = int((normalized_left - record.entered_at).total_seconds())
             await self._session.commit()
             return record
 

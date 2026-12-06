@@ -489,3 +489,82 @@ async def test_ktu_and_summary_repositories_concurrent_and_overlap() -> None:
     assert len(period_summary) == 1
     assert period_summary[0].metric_value == Decimal("15.0000")
     assert len(all_time_summary) == 1
+
+
+@pytest.mark.asyncio
+async def test_close_interval_stale_replay_does_not_close_new_open_interval() -> None:
+    """Повтор старого close_interval не затрагивает новый открытый интервал."""
+    t_10 = dt.datetime(2026, 12, 6, 10, 0, 0)
+    t_11 = dt.datetime(2026, 12, 6, 11, 0, 0)
+    t_11_30 = dt.datetime(2026, 12, 6, 11, 30, 0)
+    t_12 = dt.datetime(2026, 12, 6, 12, 0, 0)
+    t_12_30 = dt.datetime(2026, 12, 6, 12, 30, 0)
+
+    async with async_session_factory() as session:
+        repo = TaskDwellTimeRepository(session)
+        first = await repo.open_interval(
+            task_id=TEST_TASK_ID,
+            column_id=10,
+            project_id=TEST_PROJECT_ID,
+            board_id=TEST_BOARD_ID,
+            entered_at=t_10,
+            user_id=TEST_USER_ID,
+        )
+        closed_first = await repo.close_interval(
+            task_id=TEST_TASK_ID,
+            column_id=10,
+            left_at=t_11,
+        )
+        second = await repo.open_interval(
+            task_id=TEST_TASK_ID,
+            column_id=10,
+            project_id=TEST_PROJECT_ID,
+            board_id=TEST_BOARD_ID,
+            entered_at=t_12,
+            user_id=TEST_USER_ID,
+        )
+
+        # Повтор старого события закрытия (11:00) без entered_at не должен закрыть интервал 12:00
+        replayed = await repo.close_interval(
+            task_id=TEST_TASK_ID,
+            column_id=10,
+            left_at=t_11,
+        )
+        # Устаревшее закрытие раньше entered_at=12:00 (11:30) не должно сохраниться
+        stale_before_open = await repo.close_interval(
+            task_id=TEST_TASK_ID,
+            column_id=10,
+            left_at=t_11_30,
+        )
+        with pytest.raises(ValueError, match="period_start must be <= period_end"):
+            await repo.close_interval(
+                task_id=TEST_TASK_ID,
+                column_id=10,
+                entered_at=t_12,
+                left_at=t_11,
+            )
+
+        second_in_db = await session.scalar(
+            select(TaskDwellTimeModel)
+            .where(TaskDwellTimeModel.id == second.id)
+            .execution_options(populate_existing=True)
+        )
+        assert second_in_db is not None
+        assert second_in_db.left_at is None
+        assert second_in_db.dwell_seconds is None
+
+        closed_by_id = await repo.close_interval(
+            task_id=TEST_TASK_ID,
+            column_id=10,
+            left_at=t_12_30,
+            interval_id=second.id,
+        )
+
+    assert closed_first is not None and closed_first.dwell_seconds == 3600
+    assert replayed is not None and replayed.id == first.id
+    assert replayed.left_at == t_11
+    assert replayed.dwell_seconds == 3600
+    assert stale_before_open is None
+    assert closed_by_id is not None
+    assert closed_by_id.id == second.id
+    assert closed_by_id.dwell_seconds == 1800
