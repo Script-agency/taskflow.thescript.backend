@@ -56,7 +56,15 @@ class RedisClient:
             raise RedisUnavailableError("Redis client is not connected")
         return self._client
 
-    # --- Очередь событий (Redis Streams: at-least-once) ---
+    @staticmethod
+    def _decode_event_payload(raw: str) -> dict[str, Any]:
+        try:
+            decoded = json.loads(raw)
+            if isinstance(decoded, dict):
+                return decoded
+            return {"__invalid_json__": True, "raw": raw}
+        except json.JSONDecodeError:
+            return {"__invalid_json__": True, "raw": raw}
 
     async def ensure_consumer_group(self, stream: str | None = None) -> None:
         client = self._get_client()
@@ -144,23 +152,31 @@ class RedisClient:
             events: list[StreamEvent] = []
             for msg_id, fields in messages:
                 raw = fields.get("data", "{}")
-                events.append(StreamEvent(message_id=msg_id, payload=json.loads(raw)))
+                events.append(
+                    StreamEvent(
+                        message_id=msg_id,
+                        payload=self._decode_event_payload(raw),
+                    )
+                )
             return events
         except RedisError as exc:
             raise RedisUnavailableError(f"Failed to reclaim stale events: {exc}") from exc
 
-    @staticmethod
-    def _parse_stream_messages(response: list[Any]) -> list[StreamEvent]:
+    @classmethod
+    def _parse_stream_messages(cls, response: list[Any]) -> list[StreamEvent]:
         events: list[StreamEvent] = []
         if not response:
             return events
         for _stream_key, messages in response:
             for msg_id, fields in messages:
                 raw = fields.get("data", "{}")
-                events.append(StreamEvent(message_id=msg_id, payload=json.loads(raw)))
+                events.append(
+                    StreamEvent(
+                        message_id=msg_id,
+                        payload=cls._decode_event_payload(raw),
+                    )
+                )
         return events
-
-    # --- Кэширование аналитических срезов ---
 
     async def get_cache(self, key: str) -> Any | None:
         client = self._get_client()
