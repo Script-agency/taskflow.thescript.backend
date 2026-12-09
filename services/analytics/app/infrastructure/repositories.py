@@ -53,15 +53,17 @@ class ActionTimeBucket:
 
 @dataclass(frozen=True)
 class ColumnDwellStats:
-    """Среднее время нахождения задач в колонке.
+    """Статистика времени нахождения задач в колонке.
 
-    avg_dwell_seconds может быть None, если в колонке есть только незавершённые интервалы.
+    avg_dwell_seconds и total_dwell_seconds могут быть None, если в колонке
+    есть только незавершённые интервалы.
     task_count отражает число уникальных задач (COUNT DISTINCT task_id).
     """
 
     column_id: int
     avg_dwell_seconds: float | None
     task_count: int
+    total_dwell_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -489,21 +491,36 @@ class TaskDwellTimeRepository:
     async def get_average_by_column(
         self,
         *,
+        task_id: int | None = None,
         project_id: int | None = None,
         board_id: int | None = None,
+        period_start: dt.datetime | dt.date | None = None,
+        period_end: dt.datetime | dt.date | None = None,
     ) -> list[ColumnDwellStats]:
-        """Возвращает среднее время по колонкам для проекта, доски или всей системы."""
+        """Возвращает статистику по колонкам для задачи, проекта, доски или системы."""
+        _validate_period(period_start, period_end)
         filters: list[ColumnElement[bool]] = []
+        if task_id is not None:
+            filters.append(TaskDwellTimeModel.task_id == task_id)
         if project_id is not None:
             filters.append(TaskDwellTimeModel.project_id == project_id)
         if board_id is not None:
             filters.append(TaskDwellTimeModel.board_id == board_id)
+        if period_start is not None:
+            filters.append(TaskDwellTimeModel.entered_at >= _to_start_datetime(period_start))
+        if period_end is not None:
+            end_dt, is_strict = _to_end_datetime(period_end)
+            if is_strict:
+                filters.append(TaskDwellTimeModel.entered_at < end_dt)
+            else:
+                filters.append(TaskDwellTimeModel.entered_at <= end_dt)
 
         stmt = (
             select(
                 TaskDwellTimeModel.column_id,
                 func.avg(TaskDwellTimeModel.dwell_seconds),
                 func.count(func.distinct(TaskDwellTimeModel.task_id)),
+                func.sum(TaskDwellTimeModel.dwell_seconds),
             )
             .where(*filters)
             .group_by(TaskDwellTimeModel.column_id)
@@ -515,8 +532,9 @@ class TaskDwellTimeRepository:
                 column_id=int(column_id),
                 avg_dwell_seconds=float(avg_seconds) if avg_seconds is not None else None,
                 task_count=int(task_count),
+                total_dwell_seconds=int(total_seconds) if total_seconds is not None else None,
             )
-            for column_id, avg_seconds, task_count in rows
+            for column_id, avg_seconds, task_count, total_seconds in rows
         ]
 
 
