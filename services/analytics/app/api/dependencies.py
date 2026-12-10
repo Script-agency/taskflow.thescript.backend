@@ -369,3 +369,56 @@ async def verify_board_access(
             detail="User has no access to this board",
         )
     return current_user
+
+
+@dataclass(slots=True)
+class CompanyAccessContext:
+    """Контекст доступа к компании с предзагруженными метаданными и участниками."""
+
+    user: CurrentUser
+    company: dict[str, Any]
+    members: list[dict[str, Any]]
+
+
+async def verify_company_access(
+    companyId: int,
+    current_user: CurrentUser = Depends(get_current_user),
+    php_client: PHPClient = Depends(get_php_client),
+) -> CompanyAccessContext:
+    """Verify company existence (404) and user membership (403) without duplicate PHP calls."""
+    try:
+        company = await php_client.get_company(companyId, token=current_user.raw_token)
+        members = await php_client.get_company_members(companyId, token=current_user.raw_token)
+    except PHPUnauthorizedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token",
+        ) from exc
+    except PHPForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User is not a member of this company",
+        ) from exc
+    except PHPNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Company {companyId} not found",
+        ) from exc
+    except PHPClientError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to verify company permissions",
+        ) from exc
+
+    if not current_user.is_admin:
+        owner_id = company.get("ownerId")
+        if owner_id is None:
+            owner_id = company.get("owner_id")
+        is_owner = owner_id is not None and str(owner_id) == str(current_user.user_id)
+        if not is_owner and not _is_member_of(current_user.user_id, members):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="User is not a member of this company",
+            )
+
+    return CompanyAccessContext(user=current_user, company=company, members=members)
