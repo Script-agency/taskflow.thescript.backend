@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import AsyncMock
 
 import pytest
@@ -18,6 +21,7 @@ from app.infrastructure.repositories import (
     UserLoadAverage,
     UserTaskLoadRepository,
 )
+from app.orchestration.event_processor import build_default_event_processor
 
 MYSQL_DSN = os.getenv("MYSQL_DSN", settings.mysql_dsn)
 
@@ -548,6 +552,151 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
                 delete(AnalyticsSummaryModel).where(
                     AnalyticsSummaryModel.scope_type == "user",
                     AnalyticsSummaryModel.scope_id == user_id,
+                )
+            )
+            await cleanup.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_integration_event_processor_project_member_added_fetches_boards_from_php(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = 981_099
+    project_1 = 981_101
+    project_2 = 981_102
+    event_date = dt.date(2031, 8, 15)
+    requested_paths: list[str] = []
+
+    boards_by_project: dict[str, list[dict[str, object]]] = {
+        f"/project/{project_1}/board": [
+            {"id": 1, "name": "Dev", "is_active": True},
+            {"id": 2, "name": "QA", "is_active": True},
+            {"id": 3, "name": "Archived", "is_archived": True},
+            {"id": 4, "name": "Deleted", "deleted_at": "2031-08-01T00:00:00Z"},
+        ],
+        f"/project/{project_2}/board": [
+            {"id": 10, "name": "Backlog"},
+            {"id": 11, "name": "Release"},
+            {"id": 12, "name": "Support"},
+        ],
+    }
+
+    class _StubPHPHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requested_paths.append(self.path)
+            payload = boards_by_project.get(self.path)
+            if payload is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps({"items": payload}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StubPHPHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("PHP_API_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("PHP_API_VERIFY_SSL", "false")
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    try:
+        processor = build_default_event_processor(engine)
+
+        # Event without boards_count or board_ids: boards must be fetched via PHPClient
+        executed = await processor.process_event(
+            {
+                "event_type": "project_member_added",
+                "user_id": user_id,
+                "project_id": project_1,
+                "occurred_at": "2031-08-15T10:00:00Z",
+            }
+        )
+        assert executed == ["task_load", "summary"]
+        assert requested_paths == [f"/project/{project_1}/board"]
+
+        async with session_factory() as session:
+            calc = TaskLoadCalculator(
+                repository=UserTaskLoadRepository(session),
+                summary_repository=AnalyticsSummaryRepository(session),
+            )
+            load = await calc.calculate_user_project_load(user_id)
+            assert load.active_projects_count == 1
+            assert load.accessible_boards_count == 2
+            assert load.boards_by_project == {project_1: 2}
+
+        # Second project without boards_count adds 3 active boards -> total 5
+        await processor.process_event(
+            {
+                "event_type": "project_member_added",
+                "user_id": user_id,
+                "project_id": project_2,
+                "occurred_at": "2031-08-15T11:00:00Z",
+            }
+        )
+        assert requested_paths == [
+            f"/project/{project_1}/board",
+            f"/project/{project_2}/board",
+        ]
+
+        async with session_factory() as session:
+            calc = TaskLoadCalculator(
+                repository=UserTaskLoadRepository(session),
+                summary_repository=AnalyticsSummaryRepository(session),
+            )
+            load = await calc.calculate_user_project_load(user_id)
+            assert load.active_projects_count == 2
+            assert load.accessible_boards_count == 5
+            assert load.boards_by_project == {project_1: 2, project_2: 3}
+
+        # Removing first project leaves only second project's 3 boards
+        await processor.process_event(
+            {
+                "event_type": "project_member_removed",
+                "user_id": user_id,
+                "project_id": project_1,
+                "occurred_at": "2031-08-15T12:00:00Z",
+            }
+        )
+
+        async with session_factory() as session:
+            calc = TaskLoadCalculator(
+                repository=UserTaskLoadRepository(session),
+                summary_repository=AnalyticsSummaryRepository(session),
+            )
+            load = await calc.calculate_user_project_load(user_id)
+            assert load.active_projects_count == 1
+            assert load.accessible_boards_count == 3
+            assert load.boards_by_project == {project_2: 3}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    (
+                        (AnalyticsSummaryModel.scope_type == "user")
+                        & (AnalyticsSummaryModel.scope_id == user_id)
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == event_date)
+                        & (AnalyticsSummaryModel.period_end == event_date)
+                    )
                 )
             )
             await cleanup.commit()

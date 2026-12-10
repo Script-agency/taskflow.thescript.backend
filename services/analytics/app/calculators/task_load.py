@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
@@ -926,6 +927,19 @@ class TaskLoadCalculator:
         event_dt = _extract_event_timestamp(payload, metadata=metadata)
         event_date = event_dt.date()
         project_id: int | None
+        token = (
+            _extract_str(
+                payload,
+                "token",
+                "access_token",
+                "accessToken",
+                "auth_token",
+                "authToken",
+                metadata=metadata,
+            )
+            or os.getenv("PHP_API_TOKEN")
+            or None
+        )
 
         if raw_event in _REBUILD_EVENTS:
             return
@@ -975,6 +989,7 @@ class TaskLoadCalculator:
                 board_ids=board_ids,
                 is_active_project=True if is_active is None else is_active,
                 occurred_at=event_dt,
+                token=token,
             )
             return
 
@@ -1046,6 +1061,7 @@ class TaskLoadCalculator:
                 role=role_name,
                 role_id=role_id,
                 occurred_at=event_dt,
+                token=token,
             )
             return
 

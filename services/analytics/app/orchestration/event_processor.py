@@ -3,6 +3,7 @@ from __future__ import annotations
 import calendar
 import datetime as dt
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -11,7 +12,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.calculators.task_load import TaskLoadCalculator
+from app.config import settings
 from app.infrastructure.db import TaskDwellTimeModel
+from app.infrastructure.php_client import PHPClient, PHPClientError
 from app.infrastructure.repositories import (
     AnalyticsSummaryRepository,
     KtuRepository,
@@ -170,7 +173,17 @@ def _get_date(payload: dict[str, Any], *keys: str) -> dt.date | None:
     return None
 
 
-def build_default_event_processor(db_engine: AsyncEngine) -> EventProcessor:
+def _get_php_api_verify_ssl() -> bool:
+    raw = os.getenv("PHP_API_VERIFY_SSL")
+    if raw is None:
+        return settings.php_api_verify_ssl
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def build_default_event_processor(
+    db_engine: AsyncEngine,
+    php_client: PHPClient | None = None,
+) -> EventProcessor:
     """Create EventProcessor wired with all 4 calculators using PY-06 repositories."""
     session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
         bind=db_engine,
@@ -256,16 +269,30 @@ def build_default_event_processor(db_engine: AsyncEngine) -> EventProcessor:
             await session.commit()
 
     async def handle_task_load(payload: dict[str, Any]) -> None:
-        async with session_factory() as session:
-            calculator = TaskLoadCalculator(
-                repository=UserTaskLoadRepository(session),
-                summary_repository=AnalyticsSummaryRepository(session),
+        owned_php_client: PHPClient | None = None
+        resolved_php_client = php_client
+        if resolved_php_client is None:
+            owned_php_client = PHPClient(
+                base_url=os.getenv("PHP_API_URL", settings.php_api_url),
+                verify_ssl=_get_php_api_verify_ssl(),
             )
-            try:
-                await calculator.handle_event(payload)
-            except ValueError as exc:
-                raise EventProcessingError(str(exc)) from exc
-            await session.commit()
+            resolved_php_client = owned_php_client
+
+        try:
+            async with session_factory() as session:
+                calculator = TaskLoadCalculator(
+                    repository=UserTaskLoadRepository(session),
+                    summary_repository=AnalyticsSummaryRepository(session),
+                    php_client=resolved_php_client,
+                )
+                try:
+                    await calculator.handle_event(payload)
+                except (ValueError, PHPClientError) as exc:
+                    raise EventProcessingError(str(exc)) from exc
+                await session.commit()
+        finally:
+            if owned_php_client is not None:
+                await owned_php_client.close()
 
     async def handle_ktu(payload: dict[str, Any]) -> None:
         event_type = str(payload.get("event_type") or payload.get("event") or "")
