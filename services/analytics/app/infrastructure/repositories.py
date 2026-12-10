@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Literal, cast
 
-from sqlalchemy import ColumnElement, func, select, text
+from sqlalchemy import ColumnElement, delete, func, select, text
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -788,6 +788,30 @@ class KtuRepository:
             .order_by(KtuRecordModel.period_start.desc(), KtuRecordModel.project_id.asc())
         )
         return list((await self._session.scalars(stmt)).all())
+
+    async def delete_by_project_period(
+        self,
+        *,
+        project_id: int,
+        period_start: dt.date,
+        period_end: dt.date,
+        exclude_user_ids: Sequence[int] | None = None,
+    ) -> int:
+        """Удаляет устаревшие записи КТУ проекта за точный период."""
+        _validate_period(period_start, period_end)
+        filters: list[ColumnElement[bool]] = [
+            KtuRecordModel.project_id == project_id,
+            KtuRecordModel.period_start == period_start,
+            KtuRecordModel.period_end == period_end,
+        ]
+        if exclude_user_ids:
+            filters.append(KtuRecordModel.user_id.notin_(exclude_user_ids))
+        result = await self._session.execute(delete(KtuRecordModel).where(*filters))
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    async def commit(self) -> None:
+        """Фиксирует текущую транзакцию сессии БД."""
+        await self._session.commit()
 
 
 class AnalyticsSummaryRepository:
