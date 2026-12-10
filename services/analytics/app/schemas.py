@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class CamelModel(BaseModel):
@@ -67,6 +68,100 @@ class BoardSummaryItem(CamelModel):
 
 class BoardSummaryResponse(CamelModel):
     item: BoardSummaryItem
+
+
+class CompanySummaryItem(CamelModel):
+    """Сводная аналитика по компании за выбранный период."""
+
+    companyId: int
+    companyName: str | None = None
+    membersCount: int
+    totalTasks: int
+    activeTasks: int
+    completedTasks: int
+    totalActions: int
+    actionsByType: dict[str, int]
+    rolesDistribution: dict[str, int]
+    periodStart: date | None
+    periodEnd: date | None
+
+
+class CompanySummaryResponse(CamelModel):
+    """Обёртка ответа сводки по компании."""
+
+    item: CompanySummaryItem
+
+
+class CompanyMemberAnalyticsItem(CamelModel):
+    """Аналитика активности и средней нагрузки участника компании."""
+
+    userId: int
+    role: str | None = None
+    totalActions: int
+    actionsByType: dict[str, int]
+    avgTotalTasks: float
+    avgActiveTasks: float
+    avgCompletedTasks: float
+
+
+class CompanyMembersResponse(CamelModel):
+    """Обёртка списка аналитики участников компании."""
+
+    items: list[CompanyMemberAnalyticsItem]
+
+
+class SystemSummaryItem(CamelModel):
+    """Глобальная аналитическая сводка по всей системе."""
+
+    totalActions: int
+    actionsByType: dict[str, int]
+    totalTasks: int
+    activeTasks: int
+    completedTasks: int
+    activeUsers: int
+    activeProjects: int
+    activeCompanies: int
+    avgDwellSeconds: int | None
+    avgDwellHuman: str | None
+    periodStart: date | None
+    periodEnd: date | None
+
+
+class SystemSummaryResponse(CamelModel):
+    """Обёртка ответа системной сводки."""
+
+    item: SystemSummaryItem
+
+
+class PaginationMeta(CamelModel):
+    """Метаданные пагинации коллекции."""
+
+    total: int
+    page: int
+    limit: int
+    pages: int
+
+
+class ActionLogItem(CamelModel):
+    """Запись системного журнала действий пользователей."""
+
+    id: int
+    userId: int
+    actionType: str
+    entityType: str
+    entityId: int
+    projectId: int | None = None
+    boardId: int | None = None
+    companyId: int | None = None
+    metadata: dict[str, Any] | None = None
+    createdAt: datetime
+
+
+class SystemActionsResponse(CamelModel):
+    """Пагинированный ответ списка действий по системе."""
+
+    items: list[ActionLogItem]
+    meta: PaginationMeta = Field(serialization_alias="_meta")
 
 
 def format_dwell_human(seconds: int | float | None, is_final: bool = False) -> str:
