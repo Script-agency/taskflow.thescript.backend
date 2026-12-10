@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.calculators.task_load import TaskLoadCalculator
 from app.infrastructure.db import TaskDwellTimeModel
 from app.infrastructure.repositories import (
     AnalyticsSummaryRepository,
@@ -30,7 +31,14 @@ EVENT_CALCULATOR_ROUTES: dict[str, tuple[str, ...]] = {
     "task_completed": ("dwell_time", "task_load", "ktu", "summary"),
     "task_reopened": ("dwell_time", "task_load", "ktu", "summary"),
     "task_deleted": ("task_load", "summary"),
+    "task_restored": ("task_load", "summary"),
     "task_assigned": ("task_load", "summary"),
+    "task_reassigned": ("task_load", "summary"),
+    "project_member_added": ("task_load", "summary"),
+    "project_member_removed": ("task_load", "summary"),
+    "company_member_added": ("task_load", "summary"),
+    "company_member_removed": ("task_load", "summary"),
+    "company_member_role_updated": ("task_load", "summary"),
     "comment_added": ("ktu", "summary"),
     "rebuild_requested": ("dwell_time", "task_load", "ktu", "summary"),
 }
@@ -248,63 +256,15 @@ def build_default_event_processor(db_engine: AsyncEngine) -> EventProcessor:
             await session.commit()
 
     async def handle_task_load(payload: dict[str, Any]) -> None:
-        event_type = str(payload.get("event_type") or payload.get("event") or "")
-        user_id = _get_int(payload, "assignee_id", "assigneeId", "user_id", "userId")
-        if event_type == "rebuild_requested" and user_id is None:
-            return
-        if user_id is None:
-            raise EventProcessingError("task_load handler requires assignee_id or user_id")
-
-        project_id = _get_int(payload, "project_id", "projectId")
-        event_date = _get_event_datetime(payload).date()
-
-        async def _update_slice(
-            repo: UserTaskLoadRepository,
-            target_project_id: int | None,
-        ) -> None:
-            existing_rows = await repo.get_dynamics(
-                user_id=user_id,
-                project_id=target_project_id,
-                period_start=event_date,
-                period_end=event_date,
-            )
-            current = existing_rows[0] if existing_rows else None
-            total = current.total_tasks if current is not None else 0
-            active = current.active_tasks if current is not None else 0
-            completed = current.completed_tasks if current is not None else 0
-
-            if event_type in {"task_created", "task_assigned"}:
-                total += 1
-                active += 1
-            elif event_type == "task_completed":
-                total = max(total, active + completed, 1)
-                active = max(active - 1, 0)
-                completed += 1
-            elif event_type == "task_reopened":
-                total = max(total, 1)
-                active += 1
-                completed = max(completed - 1, 0)
-            elif event_type == "task_deleted":
-                total = max(total - 1, 0)
-                active = max(active - 1, 0)
-            elif current is None:
-                total = 1
-                active = 1
-
-            await repo.upsert_daily_load(
-                user_id=user_id,
-                project_id=target_project_id,
-                date=event_date,
-                total_tasks=total,
-                active_tasks=active,
-                completed_tasks=completed,
-            )
-
         async with session_factory() as session:
-            repo = UserTaskLoadRepository(session)
-            await _update_slice(repo, project_id)
-            if project_id is not None:
-                await _update_slice(repo, None)
+            calculator = TaskLoadCalculator(
+                repository=UserTaskLoadRepository(session),
+                summary_repository=AnalyticsSummaryRepository(session),
+            )
+            try:
+                await calculator.handle_event(payload)
+            except ValueError as exc:
+                raise EventProcessingError(str(exc)) from exc
             await session.commit()
 
     async def handle_ktu(payload: dict[str, Any]) -> None:
@@ -411,6 +371,8 @@ def build_default_event_processor(db_engine: AsyncEngine) -> EventProcessor:
             deltas["completed_tasks"] = Decimal("-1")
         elif event_type == "task_deleted":
             deltas["active_tasks"] = Decimal("-1")
+        elif event_type == "task_restored":
+            deltas["active_tasks"] = Decimal("1")
 
         async with session_factory() as session:
             repo = AnalyticsSummaryRepository(session)
