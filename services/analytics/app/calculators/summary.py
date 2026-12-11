@@ -80,6 +80,15 @@ _SIGNED_TASK_COUNTER_KEYS: frozenset[str] = frozenset(
 _AVG_SUMMARY_METRIC_KEYS: frozenset[str] = frozenset(
     {"avg_task_lifetime_seconds", "avg_dwell_seconds"},
 )
+_SUMMARY_SNAPSHOT_SENTINEL_KEYS: frozenset[str] = frozenset(
+    {
+        "total_actions",
+        "total_tasks",
+        "active_tasks",
+        "completed_tasks",
+        "conversion_rate",
+    },
+)
 _METRIC_ACTIVE_PROJECTS = "active_projects_count"
 _METRIC_ACCESSIBLE_BOARDS = "accessible_boards_count"
 _METRIC_COMPANIES_COUNT = "companies_count"
@@ -307,6 +316,24 @@ def _resolve_active_tasks(total_tasks: int, raw_active: int, completed_tasks: in
         return max(raw_active, 0)
     upper_bound = max(total_tasks - completed_tasks, 0)
     return max(min(raw_active, upper_bound), 0)
+
+
+def _persist_counter_value(
+    metrics: Mapping[str, float],
+    metric_key: str,
+    clamped_value: int,
+    period_start: dt.date | None,
+    period_end: dt.date | None,
+) -> Decimal:
+    if (
+        period_start is not None
+        and period_end is not None
+        and period_start == period_end
+        and metric_key in metrics
+        and metrics[metric_key] < 0
+    ):
+        return Decimal(int(round(metrics[metric_key])))
+    return Decimal(clamped_value)
 
 
 @dataclass(frozen=True)
@@ -747,19 +774,6 @@ class SummaryCalculator:
             )
             return {row.metric_key: float(row.metric_value) for row in rows}
 
-        base_filters: list[ColumnElement[bool]] = [
-            AnalyticsSummaryModel.scope_type == scope_type,
-            AnalyticsSummaryModel.scope_id == scope_id,
-        ]
-        if period_start is not None and period_end is not None and period_start == period_end:
-            rows = await self._summary_repository.get_summary(
-                scope_type=scope_type,
-                scope_id=scope_id,
-                period_start=period_start,
-                period_end=period_end,
-            )
-            return {row.metric_key: float(row.metric_value) for row in rows}
-
         def _rows_to_metrics(rows: Sequence[Any]) -> dict[str, float]:
             result: dict[str, float] = {}
             for key, sum_val, avg_val in rows:
@@ -769,65 +783,49 @@ class SummaryCalculator:
                     result[metric_key] = float(chosen)
             return result
 
-        if period_start is None and period_end is None:
-            dated_stmt = (
-                select(
-                    AnalyticsSummaryModel.metric_key,
-                    func.sum(AnalyticsSummaryModel.metric_value),
-                    func.avg(AnalyticsSummaryModel.metric_value),
-                )
-                .where(
-                    *base_filters,
-                    AnalyticsSummaryModel.period_start.is_not(None),
-                    AnalyticsSummaryModel.period_end.is_not(None),
-                    AnalyticsSummaryModel.period_start != _SUMMARY_DEDUP_MARKER_DATE,
-                    AnalyticsSummaryModel.period_start != _TASK_LOAD_DEDUP_MARKER_DATE,
-                )
-                .group_by(AnalyticsSummaryModel.metric_key)
+        if period_start is not None and period_end is not None and period_start == period_end:
+            rows = await self._summary_repository.get_summary(
+                scope_type=scope_type,
+                scope_id=scope_id,
+                period_start=period_start,
+                period_end=period_end,
             )
-            dated_rows: Sequence[Any] = (await session.execute(dated_stmt)).all()
-            if dated_rows:
-                return _rows_to_metrics(dated_rows)
+            return {row.metric_key: float(row.metric_value) for row in rows}
 
-            all_time_stmt = (
-                select(
-                    AnalyticsSummaryModel.metric_key,
-                    func.sum(AnalyticsSummaryModel.metric_value),
-                    func.avg(AnalyticsSummaryModel.metric_value),
-                )
-                .where(
-                    *base_filters,
-                    AnalyticsSummaryModel.period_start.is_(None),
-                    AnalyticsSummaryModel.period_end.is_(None),
-                )
-                .group_by(AnalyticsSummaryModel.metric_key)
-            )
-            all_time_rows: Sequence[Any] = (await session.execute(all_time_stmt)).all()
-            return _rows_to_metrics(all_time_rows)
-
-        dated_filters: list[ColumnElement[bool]] = [
-            *base_filters,
+        daily_filters: list[ColumnElement[bool]] = [
+            AnalyticsSummaryModel.scope_type == scope_type,
+            AnalyticsSummaryModel.scope_id == scope_id,
             AnalyticsSummaryModel.period_start.is_not(None),
             AnalyticsSummaryModel.period_end.is_not(None),
+            AnalyticsSummaryModel.period_start == AnalyticsSummaryModel.period_end,
             AnalyticsSummaryModel.period_start != _SUMMARY_DEDUP_MARKER_DATE,
             AnalyticsSummaryModel.period_start != _TASK_LOAD_DEDUP_MARKER_DATE,
         ]
         if period_start is not None:
-            dated_filters.append(AnalyticsSummaryModel.period_end >= period_start)
+            daily_filters.append(AnalyticsSummaryModel.period_start >= period_start)
         if period_end is not None:
-            dated_filters.append(AnalyticsSummaryModel.period_start <= period_end)
+            daily_filters.append(AnalyticsSummaryModel.period_end <= period_end)
 
-        ranged_stmt = (
+        daily_stmt = (
             select(
                 AnalyticsSummaryModel.metric_key,
                 func.sum(AnalyticsSummaryModel.metric_value),
                 func.avg(AnalyticsSummaryModel.metric_value),
             )
-            .where(*dated_filters)
+            .where(*daily_filters)
             .group_by(AnalyticsSummaryModel.metric_key)
         )
-        ranged_rows: Sequence[Any] = (await session.execute(ranged_stmt)).all()
-        return _rows_to_metrics(ranged_rows)
+        daily_rows: Sequence[Any] = (await session.execute(daily_stmt)).all()
+        if daily_rows:
+            return _rows_to_metrics(daily_rows)
+
+        exact_rows = await self._summary_repository.get_summary(
+            scope_type=scope_type,
+            scope_id=scope_id,
+            period_start=period_start,
+            period_end=period_end,
+        )
+        return {row.metric_key: float(row.metric_value) for row in exact_rows}
 
     async def _compute_avg_task_lifetime_seconds(
         self,
@@ -1021,6 +1019,77 @@ class SummaryCalculator:
 
         return deltas
 
+    async def _refresh_existing_all_time_summary(
+        self,
+        *,
+        scope_type: ScopeType,
+        scope_id: int,
+        event_dt: dt.datetime,
+        deltas: Mapping[str, Decimal],
+    ) -> None:
+        if self._get_async_session() is None:
+            return
+
+        all_time_rows = await self._summary_repository.get_summary(
+            scope_type=scope_type,
+            scope_id=scope_id,
+            period_start=None,
+            period_end=None,
+        )
+        existing_keys = {row.metric_key for row in all_time_rows}
+        has_summary_snapshot = any(
+            key in _SUMMARY_SNAPSHOT_SENTINEL_KEYS or key.startswith(_ACTION_PREFIX)
+            for key in existing_keys
+        )
+        if not has_summary_snapshot:
+            return
+
+        daily_metrics = await self._load_aggregated_summary_metrics(
+            scope_type=scope_type,
+            scope_id=scope_id,
+            period_start=None,
+            period_end=None,
+        )
+        total_tasks = max(int(round(daily_metrics.get("total_tasks", 0.0))), 0)
+        completed_tasks = max(int(round(daily_metrics.get("completed_tasks", 0.0))), 0)
+        active_tasks = _resolve_active_tasks(
+            total_tasks,
+            max(int(round(daily_metrics.get("active_tasks", 0.0))), 0),
+            completed_tasks,
+        )
+        total_actions = max(int(round(daily_metrics.get("total_actions", 0.0))), 0)
+
+        updates: dict[str, Decimal] = {
+            "total_actions": Decimal(total_actions),
+            "total_tasks": Decimal(total_tasks),
+            "active_tasks": Decimal(active_tasks),
+            "completed_tasks": Decimal(completed_tasks),
+        }
+        for key in deltas:
+            if key.startswith(_ACTION_PREFIX):
+                updates[key] = Decimal(max(int(round(daily_metrics.get(key, 0.0))), 0))
+
+        if scope_type in ("project", "board", "system"):
+            conversion = _compute_conversion_rate(total_tasks, completed_tasks)
+            updates["conversion_rate"] = Decimal(f"{conversion:.2f}")
+            avg_lifetime = await self._compute_avg_task_lifetime_seconds(
+                project_id=scope_id if scope_type == "project" else None,
+                board_id=scope_id if scope_type == "board" else None,
+            )
+            if avg_lifetime is not None:
+                updates["avg_task_lifetime_seconds"] = Decimal(f"{avg_lifetime:.2f}")
+
+        for metric_key, metric_value in updates.items():
+            await self._upsert_summary(
+                scope_type=scope_type,
+                scope_id=scope_id,
+                metric_key=metric_key,
+                metric_value=metric_value,
+                period_start=None,
+                period_end=None,
+                calculated_at=event_dt,
+            )
+
     async def _apply_scope_deltas(
         self,
         *,
@@ -1086,6 +1155,13 @@ class SummaryCalculator:
                     period_end=event_date,
                     calculated_at=event_dt,
                 )
+
+        await self._refresh_existing_all_time_summary(
+            scope_type=scope_type,
+            scope_id=scope_id,
+            event_dt=event_dt,
+            deltas=deltas,
+        )
 
     async def _handle_rebuild_event(
         self,
@@ -1527,9 +1603,15 @@ class SummaryCalculator:
             now = _normalize_datetime(None)
             persist_metrics: dict[str, Decimal] = {
                 "total_actions": Decimal(dto.total_actions),
-                "total_tasks": Decimal(dto.total_tasks),
-                "active_tasks": Decimal(dto.active_tasks),
-                "completed_tasks": Decimal(dto.completed_tasks),
+                "total_tasks": _persist_counter_value(
+                    metrics, "total_tasks", dto.total_tasks, period_start, period_end
+                ),
+                "active_tasks": _persist_counter_value(
+                    metrics, "active_tasks", dto.active_tasks, period_start, period_end
+                ),
+                "completed_tasks": _persist_counter_value(
+                    metrics, "completed_tasks", dto.completed_tasks, period_start, period_end
+                ),
                 "avg_total_tasks": Decimal(f"{dto.avg_total_tasks:.2f}"),
                 "avg_active_tasks": Decimal(f"{dto.avg_active_tasks:.2f}"),
                 "avg_completed_tasks": Decimal(f"{dto.avg_completed_tasks:.2f}"),
@@ -1616,9 +1698,15 @@ class SummaryCalculator:
             now = _normalize_datetime(None)
             persist_metrics: dict[str, Decimal] = {
                 "total_actions": Decimal(dto.total_actions),
-                "total_tasks": Decimal(dto.total_tasks),
-                "active_tasks": Decimal(dto.active_tasks),
-                "completed_tasks": Decimal(dto.completed_tasks),
+                "total_tasks": _persist_counter_value(
+                    metrics, "total_tasks", dto.total_tasks, period_start, period_end
+                ),
+                "active_tasks": _persist_counter_value(
+                    metrics, "active_tasks", dto.active_tasks, period_start, period_end
+                ),
+                "completed_tasks": _persist_counter_value(
+                    metrics, "completed_tasks", dto.completed_tasks, period_start, period_end
+                ),
                 "conversion_rate": Decimal(f"{dto.conversion_rate:.2f}"),
             }
             if dto.avg_task_lifetime_seconds is not None:
@@ -1704,9 +1792,15 @@ class SummaryCalculator:
             now = _normalize_datetime(None)
             persist_metrics: dict[str, Decimal] = {
                 "total_actions": Decimal(dto.total_actions),
-                "total_tasks": Decimal(dto.total_tasks),
-                "active_tasks": Decimal(dto.active_tasks),
-                "completed_tasks": Decimal(dto.completed_tasks),
+                "total_tasks": _persist_counter_value(
+                    metrics, "total_tasks", dto.total_tasks, period_start, period_end
+                ),
+                "active_tasks": _persist_counter_value(
+                    metrics, "active_tasks", dto.active_tasks, period_start, period_end
+                ),
+                "completed_tasks": _persist_counter_value(
+                    metrics, "completed_tasks", dto.completed_tasks, period_start, period_end
+                ),
                 "conversion_rate": Decimal(f"{dto.conversion_rate:.2f}"),
             }
             if dto.avg_task_lifetime_seconds is not None:
@@ -1882,9 +1976,15 @@ class SummaryCalculator:
             now = _normalize_datetime(None)
             persist_metrics: dict[str, Decimal] = {
                 "total_actions": Decimal(dto.total_actions),
-                "total_tasks": Decimal(dto.total_tasks),
-                "active_tasks": Decimal(dto.active_tasks),
-                "completed_tasks": Decimal(dto.completed_tasks),
+                "total_tasks": _persist_counter_value(
+                    metrics, "total_tasks", dto.total_tasks, period_start, period_end
+                ),
+                "active_tasks": _persist_counter_value(
+                    metrics, "active_tasks", dto.active_tasks, period_start, period_end
+                ),
+                "completed_tasks": _persist_counter_value(
+                    metrics, "completed_tasks", dto.completed_tasks, period_start, period_end
+                ),
                 "active_members_count": Decimal(dto.active_members_count),
             }
             for action_type, count in dto.actions_by_type.items():
@@ -1960,13 +2060,14 @@ class SummaryCalculator:
             summary_period_filters: list[ColumnElement[bool]] = [
                 AnalyticsSummaryModel.period_start.is_not(None),
                 AnalyticsSummaryModel.period_end.is_not(None),
+                AnalyticsSummaryModel.period_start == AnalyticsSummaryModel.period_end,
                 AnalyticsSummaryModel.period_start != _SUMMARY_DEDUP_MARKER_DATE,
                 AnalyticsSummaryModel.period_start != _TASK_LOAD_DEDUP_MARKER_DATE,
             ]
             if period_start is not None:
-                summary_period_filters.append(AnalyticsSummaryModel.period_end >= period_start)
+                summary_period_filters.append(AnalyticsSummaryModel.period_start >= period_start)
             if period_end is not None:
-                summary_period_filters.append(AnalyticsSummaryModel.period_start <= period_end)
+                summary_period_filters.append(AnalyticsSummaryModel.period_end <= period_end)
 
             async def _distinct_summary_scopes(scope: ScopeType) -> int:
                 val = await session.scalar(
@@ -2015,9 +2116,15 @@ class SummaryCalculator:
             now = _normalize_datetime(None)
             persist_metrics: dict[str, Decimal] = {
                 "total_actions": Decimal(dto.total_actions),
-                "total_tasks": Decimal(dto.total_tasks),
-                "active_tasks": Decimal(dto.active_tasks),
-                "completed_tasks": Decimal(dto.completed_tasks),
+                "total_tasks": _persist_counter_value(
+                    metrics, "total_tasks", dto.total_tasks, period_start, period_end
+                ),
+                "active_tasks": _persist_counter_value(
+                    metrics, "active_tasks", dto.active_tasks, period_start, period_end
+                ),
+                "completed_tasks": _persist_counter_value(
+                    metrics, "completed_tasks", dto.completed_tasks, period_start, period_end
+                ),
                 "conversion_rate": Decimal(f"{dto.conversion_rate:.2f}"),
                 "active_users": Decimal(dto.active_users),
                 "active_projects": Decimal(dto.active_projects),

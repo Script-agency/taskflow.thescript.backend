@@ -69,51 +69,59 @@ async def _load_company_summary_metrics(
     period_start: dt.date | None,
     period_end: dt.date | None,
 ) -> dict[str, float]:
-    """Загружает метрики компании из analytics_summary без задвоения all-time и дневных строк."""
+    """????????? ??????? ???????? ?? ??????? ??????? ? fallback ?? ?????? ??????? ??? ?????????."""
     base_filters: list[ColumnElement[bool]] = [
         AnalyticsSummaryModel.scope_type == "company",
         AnalyticsSummaryModel.scope_id == company_id,
     ]
-
-    if period_start is None and period_end is None:
-        all_time_stmt = (
-            select(
-                AnalyticsSummaryModel.metric_key,
-                func.sum(AnalyticsSummaryModel.metric_value),
-            )
-            .where(
-                *base_filters,
-                AnalyticsSummaryModel.period_start.is_(None),
-                AnalyticsSummaryModel.period_end.is_(None),
-            )
-            .group_by(AnalyticsSummaryModel.metric_key)
-        )
-        all_time_rows = (await session.execute(all_time_stmt)).all()
-        if all_time_rows:
-            return {str(key): float(val) for key, val in all_time_rows if val is not None}
-
-    dated_filters: list[ColumnElement[bool]] = [
+    daily_filters: list[ColumnElement[bool]] = [
         *base_filters,
         AnalyticsSummaryModel.period_start.is_not(None),
         AnalyticsSummaryModel.period_end.is_not(None),
+        AnalyticsSummaryModel.period_start == AnalyticsSummaryModel.period_end,
         AnalyticsSummaryModel.period_start != dt.date(1970, 1, 1),
         AnalyticsSummaryModel.period_start != dt.date(1970, 1, 2),
     ]
     if period_start is not None:
-        dated_filters.append(AnalyticsSummaryModel.period_start >= period_start)
+        daily_filters.append(AnalyticsSummaryModel.period_start >= period_start)
     if period_end is not None:
-        dated_filters.append(AnalyticsSummaryModel.period_end <= period_end)
+        daily_filters.append(AnalyticsSummaryModel.period_end <= period_end)
 
-    dated_stmt = (
+    daily_stmt = (
         select(
             AnalyticsSummaryModel.metric_key,
             func.sum(AnalyticsSummaryModel.metric_value),
         )
-        .where(*dated_filters)
+        .where(*daily_filters)
         .group_by(AnalyticsSummaryModel.metric_key)
     )
-    dated_rows = (await session.execute(dated_stmt)).all()
-    return {str(key): float(val) for key, val in dated_rows if val is not None}
+    daily_rows = (await session.execute(daily_stmt)).all()
+    if daily_rows:
+        return {str(key): float(val) for key, val in daily_rows if val is not None}
+
+    exact_filters: list[ColumnElement[bool]] = [
+        *base_filters,
+        (
+            AnalyticsSummaryModel.period_start.is_(None)
+            if period_start is None
+            else AnalyticsSummaryModel.period_start == period_start
+        ),
+        (
+            AnalyticsSummaryModel.period_end.is_(None)
+            if period_end is None
+            else AnalyticsSummaryModel.period_end == period_end
+        ),
+    ]
+    exact_stmt = (
+        select(
+            AnalyticsSummaryModel.metric_key,
+            func.sum(AnalyticsSummaryModel.metric_value),
+        )
+        .where(*exact_filters)
+        .group_by(AnalyticsSummaryModel.metric_key)
+    )
+    exact_rows = (await session.execute(exact_stmt)).all()
+    return {str(key): float(val) for key, val in exact_rows if val is not None}
 
 
 async def fetch_company_summary(
