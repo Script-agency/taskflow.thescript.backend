@@ -63,21 +63,48 @@ async def fetch_project_summary(
     engine = create_async_engine(db_url, pool_pre_ping=True)
     try:
         async with engine.connect() as conn:
-            summary_rows = (
-                (
-                    await conn.execute(
-                        text(
-                            "SELECT metric_key, metric_value FROM analytics_summary "
-                            "WHERE scope_type = 'project' AND scope_id = :project_id "
-                            "AND (:start IS NULL OR period_start >= :start) "
-                            "AND (:end IS NULL OR period_end <= :end)"
-                        ),
-                        {"project_id": project_id, "start": period_start, "end": period_end},
+            summary_rows = []
+            if period_start is None and period_end is None:
+                summary_rows = list(
+                    (
+                        await conn.execute(
+                            text(
+                                "SELECT metric_key, "
+                                "SUM(metric_value) AS sum_val, "
+                                "AVG(metric_value) AS avg_val "
+                                "FROM analytics_summary "
+                                "WHERE scope_type = 'project' AND scope_id = :project_id "
+                                "AND period_start IS NULL AND period_end IS NULL "
+                                "GROUP BY metric_key"
+                            ),
+                            {"project_id": project_id},
+                        )
                     )
+                    .mappings()
+                    .all()
                 )
-                .mappings()
-                .all()
-            )
+            if not summary_rows:
+                summary_rows = list(
+                    (
+                        await conn.execute(
+                            text(
+                                "SELECT metric_key, "
+                                "SUM(metric_value) AS sum_val, "
+                                "AVG(metric_value) AS avg_val "
+                                "FROM analytics_summary "
+                                "WHERE scope_type = 'project' AND scope_id = :project_id "
+                                "AND period_start IS NOT NULL AND period_end IS NOT NULL "
+                                "AND period_start NOT IN ('1970-01-01', '1970-01-02') "
+                                "AND (:start IS NULL OR period_end >= :start) "
+                                "AND (:end IS NULL OR period_start <= :end) "
+                                "GROUP BY metric_key"
+                            ),
+                            {"project_id": project_id, "start": period_start, "end": period_end},
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
 
             action_rows = (
                 (
@@ -103,17 +130,41 @@ async def fetch_project_summary(
     finally:
         await engine.dispose()
 
-    metrics = {row["metric_key"]: float(row["metric_value"]) for row in summary_rows}
+    sum_metrics = {
+        str(row["metric_key"]): float(row["sum_val"])
+        for row in summary_rows
+        if row["sum_val"] is not None
+    }
+    avg_metrics = {
+        str(row["metric_key"]): float(row["avg_val"])
+        for row in summary_rows
+        if row["avg_val"] is not None
+    }
     actions_by_type = {row["action_type"]: int(row["cnt"]) for row in action_rows}
 
-    avg_lifetime = metrics.get("avg_task_lifetime_seconds")
+    total_tasks = max(int(round(sum_metrics.get("total_tasks", 0.0))), 0)
+    completed_tasks = max(int(round(sum_metrics.get("completed_tasks", 0.0))), 0)
+    raw_active = max(int(round(sum_metrics.get("active_tasks", 0.0))), 0)
+    active_tasks = (
+        max(min(raw_active, max(total_tasks - completed_tasks, 0)), 0)
+        if total_tasks > 0
+        else raw_active
+    )
+    if total_tasks > 0:
+        conversion_rate = round(min(max((completed_tasks / total_tasks) * 100.0, 0.0), 100.0), 2)
+    elif "total_tasks" in sum_metrics or "completed_tasks" in sum_metrics:
+        conversion_rate = 0.0
+    else:
+        conversion_rate = round(min(max(avg_metrics.get("conversion_rate", 0.0), 0.0), 100.0), 2)
+
+    avg_lifetime = avg_metrics.get("avg_task_lifetime_seconds")
     return ProjectSummaryItem(
         projectId=project_id,
-        totalTasks=int(metrics.get("total_tasks", 0)),
-        activeTasks=int(metrics.get("active_tasks", 0)),
-        completedTasks=int(metrics.get("completed_tasks", 0)),
-        conversionRate=round(metrics.get("conversion_rate", 0.0), 2),
-        avgTaskLifetimeSeconds=int(avg_lifetime) if avg_lifetime is not None else None,
+        totalTasks=total_tasks,
+        activeTasks=active_tasks,
+        completedTasks=completed_tasks,
+        conversionRate=conversion_rate,
+        avgTaskLifetimeSeconds=int(round(avg_lifetime)) if avg_lifetime is not None else None,
         totalActions=sum(actions_by_type.values()),
         actionsByType=actions_by_type,
         periodStart=period_start,

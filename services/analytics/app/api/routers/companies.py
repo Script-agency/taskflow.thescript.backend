@@ -96,6 +96,8 @@ async def _load_company_summary_metrics(
         *base_filters,
         AnalyticsSummaryModel.period_start.is_not(None),
         AnalyticsSummaryModel.period_end.is_not(None),
+        AnalyticsSummaryModel.period_start != dt.date(1970, 1, 1),
+        AnalyticsSummaryModel.period_start != dt.date(1970, 1, 2),
     ]
     if period_start is not None:
         dated_filters.append(AnalyticsSummaryModel.period_start >= period_start)
@@ -148,13 +150,22 @@ async def fetch_company_summary(
         role_name = str(raw_role).strip() if raw_role else "member"
         roles_counter[role_name] += 1
 
+    total_tasks = max(int(round(metrics.get("total_tasks", 0.0))), 0)
+    completed_tasks = max(int(round(metrics.get("completed_tasks", 0.0))), 0)
+    raw_active = max(int(round(metrics.get("active_tasks", 0.0))), 0)
+    active_tasks = (
+        max(min(raw_active, max(total_tasks - completed_tasks, 0)), 0)
+        if total_tasks > 0
+        else raw_active
+    )
+
     return CompanySummaryItem(
         companyId=company_id,
         companyName=company_name,
         membersCount=len(members),
-        totalTasks=int(metrics.get("total_tasks", 0)),
-        activeTasks=int(metrics.get("active_tasks", 0)),
-        completedTasks=int(metrics.get("completed_tasks", 0)),
+        totalTasks=total_tasks,
+        activeTasks=active_tasks,
+        completedTasks=completed_tasks,
         totalActions=sum(actions_by_type.values()),
         actionsByType=actions_by_type,
         rolesDistribution=dict(sorted(roles_counter.items())),
