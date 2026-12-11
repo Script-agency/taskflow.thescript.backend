@@ -103,7 +103,10 @@ class AnalyticsWorker:
             await self._redis.ack_event(event.message_id)
             return False
 
-        executed = await self._processor.process_event(event.payload)
+        executed = await self._processor.process_event(
+            event.payload,
+            message_id=event.message_id,
+        )
         if not executed:
             raise EventProcessingError(
                 f"No handlers executed for stream message {event.message_id}"
@@ -147,8 +150,14 @@ class AnalyticsWorker:
                         if self._stop_event.is_set():
                             break
 
-                except (RedisUnavailableError, SQLAlchemyError, OSError) as exc:
-                    logger.error("Backend error (%s). Retrying in %.1fs", exc, backoff)
+                except (
+                    RedisUnavailableError,
+                    SQLAlchemyError,
+                    EventProcessingError,
+                    ValueError,
+                    OSError,
+                ) as exc:
+                    logger.error("Event processing error (%s). Retrying in %.1fs", exc, backoff)
                     await self._sleep_or_stop(backoff)
                     backoff = min(backoff * 2, self._max_backoff)
                 except Exception as exc:  # noqa: BLE001

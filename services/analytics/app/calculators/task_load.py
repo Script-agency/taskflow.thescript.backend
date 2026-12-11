@@ -114,8 +114,6 @@ _ROLE_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 
 @dataclass(frozen=True)
 class DailyLoadPointDto:
-    """Точка дневной динамики нагрузки пользователя."""
-
     date: dt.date
     total_tasks: int
     active_tasks: int
@@ -124,8 +122,6 @@ class DailyLoadPointDto:
 
 @dataclass(frozen=True)
 class WeeklyLoadPointDto:
-    """Точка недельной динамики нагрузки пользователя (ISO-неделя пн–вс)."""
-
     week_start: dt.date
     week_end: dt.date
     iso_year: int
@@ -142,8 +138,6 @@ class WeeklyLoadPointDto:
 
 @dataclass(frozen=True)
 class AverageLoadDto:
-    """Средняя нагрузка пользователя за период."""
-
     user_id: int
     project_id: int | None
     period_start: dt.date | None
@@ -156,8 +150,6 @@ class AverageLoadDto:
 
 @dataclass(frozen=True)
 class TaskLoadDynamicsDto:
-    """Комбинированный отчёт динамики и средней нагрузки за период."""
-
     user_id: int
     project_id: int | None
     granularity: Granularity
@@ -170,8 +162,6 @@ class TaskLoadDynamicsDto:
 
 @dataclass(frozen=True)
 class UserProjectLoadDto:
-    """Метрики участия пользователя в проектах и доступных досках (User Project Load)."""
-
     user_id: int
     active_projects_count: int
     accessible_boards_count: int
@@ -181,8 +171,6 @@ class UserProjectLoadDto:
 
 @dataclass(frozen=True)
 class UserCompanyMembershipDto:
-    """Метрики участия пользователя в компаниях и распределение ролей (User Company Membership)."""
-
     user_id: int
     companies_count: int
     role_distribution: dict[str, int]
@@ -190,7 +178,6 @@ class UserCompanyMembershipDto:
 
 
 def _normalize_datetime(value: dt.datetime | dt.date | str | int | float | None) -> dt.datetime:
-    """Приводит метку времени события к naive UTC с точностью до секунд."""
     if value is None:
         return dt.datetime.now(dt.UTC).replace(tzinfo=None, microsecond=0)
     if isinstance(value, dt.datetime):
@@ -217,20 +204,17 @@ def _normalize_datetime(value: dt.datetime | dt.date | str | int | float | None)
 
 
 def _normalize_date(value: dt.datetime | dt.date | str | int | float | None) -> dt.date:
-    """Приводит дату/время события к dt.date (UTC)."""
     if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
         return value
     return _normalize_datetime(value).date()
 
 
 def _validate_date_period(period_start: dt.date | None, period_end: dt.date | None) -> None:
-    """Проверяет корректность диапазона дат."""
     if period_start is not None and period_end is not None and period_start > period_end:
         raise ValueError("period_start cannot be greater than period_end")
 
 
 def _extract_int_from_mapping(source: Mapping[str, Any], *keys: str) -> int | None:
-    """Извлекает целое число по первому найденному ключу словаря."""
     for key in keys:
         value = source.get(key)
         if value is None or isinstance(value, bool):
@@ -250,7 +234,6 @@ def _extract_int(
     *keys: str,
     metadata: Mapping[str, Any] | None = None,
 ) -> int | None:
-    """Извлекает целое число по приоритету ключей из payload с fallback на metadata."""
     sources: tuple[Mapping[str, Any], ...] = (
         (payload, metadata) if metadata is not None else (payload,)
     )
@@ -268,7 +251,6 @@ def _require_int(
     *keys: str,
     metadata: Mapping[str, Any] | None = None,
 ) -> int:
-    """Извлекает обязательное целое поле или выбрасывает ValueError."""
     value = _extract_int(payload, *keys, metadata=metadata)
     if value is None:
         raise ValueError(f"Missing required field: {field_label}")
@@ -280,7 +262,6 @@ def _extract_bool(
     *keys: str,
     metadata: Mapping[str, Any] | None = None,
 ) -> bool | None:
-    """Извлекает булево значение из payload или metadata."""
     sources: tuple[Mapping[str, Any], ...] = (
         (payload, metadata) if metadata is not None else (payload,)
     )
@@ -307,7 +288,6 @@ def _extract_str(
     *keys: str,
     metadata: Mapping[str, Any] | None = None,
 ) -> str | None:
-    """Извлекает непустую строку из payload или metadata."""
     sources: tuple[Mapping[str, Any], ...] = (
         (payload, metadata) if metadata is not None else (payload,)
     )
@@ -324,7 +304,6 @@ def _extract_int_list(
     *keys: str,
     metadata: Mapping[str, Any] | None = None,
 ) -> list[int] | None:
-    """Извлекает список целочисленных идентификаторов из payload или metadata."""
     sources: tuple[Mapping[str, Any], ...] = (
         (payload, metadata) if metadata is not None else (payload,)
     )
@@ -353,7 +332,6 @@ def _extract_event_timestamp(
     *,
     metadata: Mapping[str, Any] | None = None,
 ) -> dt.datetime:
-    """Извлекает и нормализует метку времени события из payload или metadata."""
     timestamp_keys = (
         "occurred_at",
         "occurredAt",
@@ -379,7 +357,6 @@ def _extract_event_timestamp(
 
 
 def _normalize_role(role: str | None, *, fallback: str = "member") -> str:
-    """Нормализует название роли в безопасный slug длиной до 32 символов."""
     if not role or not role.strip():
         return fallback
     slug = _ROLE_SLUG_RE.sub("_", role.strip().lower()).strip("_")
@@ -389,7 +366,6 @@ def _normalize_role(role: str | None, *, fallback: str = "member") -> str:
 
 
 def _is_active_entity(entity: Mapping[str, Any]) -> bool:
-    """Проверяет, что проект/доска/участие активны (не удалены и не в архиве)."""
     if entity.get("deleted_at") is not None or entity.get("deletedAt") is not None:
         return False
     is_deleted = _extract_bool(entity, "is_deleted", "isDeleted", "deleted")
@@ -408,7 +384,6 @@ def _is_active_entity(entity: Mapping[str, Any]) -> bool:
 
 
 def _extract_member_user_id(member: Mapping[str, Any]) -> int | None:
-    """Извлекает user_id участника из ответа PHP API."""
     direct = _extract_int_from_mapping(member, "user_id", "userId", "id")
     if direct is not None:
         return direct
@@ -419,7 +394,6 @@ def _extract_member_user_id(member: Mapping[str, Any]) -> int | None:
 
 
 def _extract_member_role(member: Mapping[str, Any]) -> tuple[str | None, int | None]:
-    """Извлекает строковую роль и/или role_id участника компании."""
     role_obj = member.get("role")
     if isinstance(role_obj, Mapping):
         role_name = _extract_str(role_obj, "name", "code", "slug", "title")
@@ -458,8 +432,6 @@ def _dedup_key_and_bucket(event_id: str) -> tuple[str, int]:
 
 
 class TaskLoadCalculator:
-    """Калькулятор нагрузки пользователей по задачам, проектам и компаниям (PY-09)."""
-
     def __init__(
         self,
         repository: UserTaskLoadRepository,
@@ -468,11 +440,9 @@ class TaskLoadCalculator:
         php_client: PHPClient | None = None,
         final_column_ids: Collection[int] | None = None,
     ) -> None:
-        """Инициализирует калькулятор репозиториями и опциональным PHP-клиентом."""
         self._repository = repository
         self._summary_repository = summary_repository
         self._php_client = php_client
-        self._processed_event_ids: set[str] = set()
         self._final_column_ids: frozenset[int] = (
             frozenset(final_column_ids) if final_column_ids is not None else frozenset()
         )
@@ -492,7 +462,6 @@ class TaskLoadCalculator:
         active_delta: int = 0,
         completed_delta: int = 0,
     ) -> UserTaskLoadModel:
-        """Обновляет дневной срез пользователя с переносом последнего известного состояния."""
         history = await self._repository.get_dynamics(
             user_id=user_id,
             project_id=project_id,
@@ -528,7 +497,6 @@ class TaskLoadCalculator:
         active_delta: int = 0,
         completed_delta: int = 0,
     ) -> UserTaskLoadModel:
-        """Обновляет проектный (если задан) и общий (project_id=None) дневные срезы."""
         primary = await self._apply_slice_delta(
             user_id=user_id,
             project_id=project_id,
@@ -556,7 +524,6 @@ class TaskLoadCalculator:
         event_date: dt.datetime | dt.date | str | int | float | None = None,
         is_completed: bool = False,
     ) -> UserTaskLoadModel:
-        """Увеличивает счётчики дневного среза при создании задачи."""
         normalized_date = _normalize_date(event_date)
         return await self._apply_user_transition(
             user_id=user_id,
@@ -576,7 +543,6 @@ class TaskLoadCalculator:
         event_date: dt.datetime | dt.date | str | int | float | None = None,
         is_completed: bool = False,
     ) -> tuple[UserTaskLoadModel | None, UserTaskLoadModel | None]:
-        """Обновляет срезы при назначении, снятии или смене исполнителя задачи."""
         if old_user_id is None and new_user_id is None:
             raise ValueError("Task assignment requires old_user_id or new_user_id")
         if old_user_id == new_user_id:
@@ -620,7 +586,6 @@ class TaskLoadCalculator:
         is_final: bool | None = None,
         final_column_ids: Collection[int] | None = None,
     ) -> UserTaskLoadModel | None:
-        """Обновляет срез при перемещении задачи в финальную колонку или возврате из неё."""
         final_ids = (
             frozenset(final_column_ids) if final_column_ids is not None else self._final_column_ids
         )
@@ -658,7 +623,6 @@ class TaskLoadCalculator:
         project_id: int | None = None,
         event_date: dt.datetime | dt.date | str | int | float | None = None,
     ) -> UserTaskLoadModel:
-        """Переводит задачу из активных в завершённые в дневном срезе."""
         normalized_date = _normalize_date(event_date)
         return await self._apply_user_transition(
             user_id=user_id,
@@ -676,7 +640,6 @@ class TaskLoadCalculator:
         project_id: int | None = None,
         event_date: dt.datetime | dt.date | str | int | float | None = None,
     ) -> UserTaskLoadModel:
-        """Возвращает задачу из завершённых в активные в дневном срезе."""
         normalized_date = _normalize_date(event_date)
         return await self._apply_user_transition(
             user_id=user_id,
@@ -695,7 +658,6 @@ class TaskLoadCalculator:
         event_date: dt.datetime | dt.date | str | int | float | None = None,
         is_completed: bool = False,
     ) -> UserTaskLoadModel:
-        """Уменьшает счётчики дневного среза при мягком удалении задачи."""
         normalized_date = _normalize_date(event_date)
         return await self._apply_user_transition(
             user_id=user_id,
@@ -714,7 +676,6 @@ class TaskLoadCalculator:
         event_date: dt.datetime | dt.date | str | int | float | None = None,
         is_completed: bool = False,
     ) -> UserTaskLoadModel:
-        """Восстанавливает счётчики дневного среза при восстановлении мягко удалённой задачи."""
         normalized_date = _normalize_date(event_date)
         return await self._apply_user_transition(
             user_id=user_id,
@@ -736,7 +697,6 @@ class TaskLoadCalculator:
         occurred_at: dt.datetime | dt.date | str | int | float | None = None,
         token: str | None = None,
     ) -> UserProjectLoadDto:
-        """Идемпотентно обновляет метрики User Project Load при добавлении участника в проект."""
         summary_repo = self._require_summary_repository()
         event_dt = _normalize_datetime(occurred_at)
 
@@ -798,7 +758,6 @@ class TaskLoadCalculator:
         project_id: int,
         occurred_at: dt.datetime | dt.date | str | int | float | None = None,
     ) -> UserProjectLoadDto:
-        """Идемпотентно обновляет метрики User Project Load при удалении участника из проекта."""
         summary_repo = self._require_summary_repository()
         event_dt = _normalize_datetime(occurred_at)
 
@@ -848,7 +807,6 @@ class TaskLoadCalculator:
         occurred_at: dt.datetime | dt.date | str | int | float | None = None,
         token: str | None = None,
     ) -> UserCompanyMembershipDto:
-        """Идемпотентно обновляет User Company Membership при добавлении или смене роли."""
         summary_repo = self._require_summary_repository()
         event_dt = _normalize_datetime(occurred_at)
 
@@ -910,7 +868,6 @@ class TaskLoadCalculator:
         company_id: int,
         occurred_at: dt.datetime | dt.date | str | int | float | None = None,
     ) -> UserCompanyMembershipDto:
-        """Идемпотентно обновляет User Company Membership при удалении участника из компании."""
         summary_repo = self._require_summary_repository()
         event_dt = _normalize_datetime(occurred_at)
 
@@ -944,8 +901,6 @@ class TaskLoadCalculator:
         )
 
     async def _is_event_processed(self, event_id: str) -> bool:
-        if event_id in self._processed_event_ids:
-            return True
         if self._summary_repository is None:
             return False
         metric_key, bucket_id = _dedup_key_and_bucket(event_id)
@@ -955,17 +910,13 @@ class TaskLoadCalculator:
             period_start=_DEDUP_MARKER_DATE,
             period_end=_DEDUP_MARKER_DATE,
         )
-        if any(row.metric_key == metric_key for row in rows):
-            self._processed_event_ids.add(event_id)
-            return True
-        return False
+        return any(row.metric_key == metric_key for row in rows)
 
     async def _mark_event_processed(
         self,
         event_id: str,
         occurred_at: dt.datetime,
     ) -> None:
-        self._processed_event_ids.add(event_id)
         if self._summary_repository is None:
             return
         metric_key, bucket_id = _dedup_key_and_bucket(event_id)
@@ -997,7 +948,6 @@ class TaskLoadCalculator:
             await self._mark_event_processed(event_id, event_dt)
 
     async def _handle_event_body(self, payload: Mapping[str, Any]) -> None:
-        """Маршрутизирует сырое событие (Redis Stream / EventProcessor / action_log)."""
         raw_event = payload.get("event_type") or payload.get("action_type") or payload.get("event")
         if not isinstance(raw_event, str) or not raw_event:
             raise ValueError("Missing required field: event_type")
@@ -1422,7 +1372,6 @@ class TaskLoadCalculator:
         period_start: dt.date | None = None,
         period_end: dt.date | None = None,
     ) -> list[DailyLoadPointDto]:
-        """Возвращает динамику нагрузки пользователя по дням."""
         _validate_date_period(period_start, period_end)
         rows = await self._repository.get_dynamics(
             user_id=user_id,
@@ -1448,7 +1397,6 @@ class TaskLoadCalculator:
         period_start: dt.date | None = None,
         period_end: dt.date | None = None,
     ) -> list[WeeklyLoadPointDto]:
-        """Агрегирует дневную динамику нагрузки пользователя по ISO-неделям (пн–вс)."""
         daily = await self.calculate_daily_dynamics(
             user_id,
             project_id=project_id,
@@ -1495,7 +1443,6 @@ class TaskLoadCalculator:
         period_start: dt.date | None = None,
         period_end: dt.date | None = None,
     ) -> AverageLoadDto:
-        """Рассчитывает среднюю нагрузку пользователя за период."""
         _validate_date_period(period_start, period_end)
         avg = await self._repository.get_average_load(
             user_id=user_id,
@@ -1523,7 +1470,6 @@ class TaskLoadCalculator:
         period_end: dt.date | None = None,
         granularity: Granularity = "day",
     ) -> TaskLoadDynamicsDto:
-        """Возвращает динамику (по дням или неделям) и среднюю нагрузку за период."""
         if granularity not in ("day", "week"):
             raise ValueError(f"Unsupported granularity: {granularity}")
         _validate_date_period(period_start, period_end)
@@ -1560,7 +1506,6 @@ class TaskLoadCalculator:
         )
 
     async def calculate_user_project_load(self, user_id: int) -> UserProjectLoadDto:
-        """Возвращает сохранённые метрики User Project Load для пользователя."""
         summary_repo = self._require_summary_repository()
         rows = await summary_repo.get_summary(
             scope_type="user",
@@ -1572,7 +1517,6 @@ class TaskLoadCalculator:
         return self._build_project_load_dto(user_id=user_id, metric_map=metric_map)
 
     async def calculate_user_company_membership(self, user_id: int) -> UserCompanyMembershipDto:
-        """Возвращает сохранённые метрики User Company Membership для пользователя."""
         summary_repo = self._require_summary_repository()
         rows = await summary_repo.get_summary(
             scope_type="user",
@@ -1591,7 +1535,6 @@ class TaskLoadCalculator:
         token: str | None = None,
         persist: bool = False,
     ) -> UserProjectLoadDto:
-        """Собирает актуальный User Project Load через PHPClient (с опциональным сохранением)."""
         if self._php_client is None:
             raise RuntimeError("php_client is required for calculate_project_load_from_php")
 
@@ -1646,7 +1589,6 @@ class TaskLoadCalculator:
         token: str | None = None,
         persist: bool = False,
     ) -> UserCompanyMembershipDto:
-        """Собирает актуальный User Company Membership через PHPClient."""
         if self._php_client is None:
             raise RuntimeError("php_client is required for calculate_company_membership_from_php")
 
@@ -1691,7 +1633,6 @@ class TaskLoadCalculator:
         user_id: int,
         projects: Sequence[Mapping[str, Any]],
     ) -> UserProjectLoadDto:
-        """Рассчитывает User Project Load из списка проектов и их досок."""
         boards_by_project: dict[int, int] = {}
         for project in projects:
             if not _is_active_entity(project):
@@ -1727,7 +1668,6 @@ class TaskLoadCalculator:
         user_id: int,
         memberships: Sequence[Mapping[str, Any]],
     ) -> UserCompanyMembershipDto:
-        """Рассчитывает User Company Membership (число компаний и распределение ролей)."""
         company_roles: dict[int, str] = {}
         for item in memberships:
             if not _is_active_entity(item):
