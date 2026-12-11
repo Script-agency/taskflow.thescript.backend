@@ -3,13 +3,15 @@ from __future__ import annotations
 import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from app.api.exception_handlers import BadRequestError
 from app.config import settings
 from app.infrastructure.php_client import (
     PHPClient,
@@ -18,6 +20,7 @@ from app.infrastructure.php_client import (
     PHPNotFoundError,
     PHPUnauthorizedError,
 )
+from app.schemas import PeriodParams, validate_period
 
 bearer_scheme = HTTPBearer(auto_error=False)
 _ADMIN_ROLE_NAMES = frozenset({"admin", "superadmin"})
@@ -422,3 +425,20 @@ async def verify_company_access(
             )
 
     return CompanyAccessContext(user=current_user, company=company, members=members)
+
+
+def get_period_params(
+    periodStart: date | None = Query(default=None),
+    periodEnd: date | None = Query(default=None),
+    period_start: date | None = Query(default=None, include_in_schema=False),
+    period_end: date | None = Query(default=None, include_in_schema=False),
+) -> PeriodParams:
+    """Извлекает и валидирует параметры периода (camelCase и snake_case)."""
+    if periodStart is not None and period_start is not None and periodStart != period_start:
+        raise BadRequestError("Conflicting periodStart and period_start values")
+    if periodEnd is not None and period_end is not None and periodEnd != period_end:
+        raise BadRequestError("Conflicting periodEnd and period_end values")
+    resolved_start = periodStart if periodStart is not None else period_start
+    resolved_end = periodEnd if periodEnd is not None else period_end
+    validate_period(resolved_start, resolved_end)
+    return PeriodParams(periodStart=resolved_start, periodEnd=resolved_end)
