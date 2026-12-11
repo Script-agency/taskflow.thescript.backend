@@ -74,6 +74,9 @@ _REBUILD_EVENTS: frozenset[str] = frozenset(
 )
 
 _ACTION_PREFIX = "actions."
+_SIGNED_TASK_COUNTER_KEYS: frozenset[str] = frozenset(
+    {"total_tasks", "active_tasks", "completed_tasks"},
+)
 _METRIC_ACTIVE_PROJECTS = "active_projects_count"
 _METRIC_ACCESSIBLE_BOARDS = "accessible_boards_count"
 _METRIC_COMPANIES_COUNT = "companies_count"
@@ -1021,7 +1024,12 @@ class SummaryCalculator:
         existing_by_key = {row.metric_key: Decimal(row.metric_value) for row in existing_rows}
 
         for metric_key, delta in deltas.items():
-            new_value = max(existing_by_key.get(metric_key, Decimal("0")) + delta, Decimal("0"))
+            raw_value = existing_by_key.get(metric_key, Decimal("0")) + delta
+            new_value = (
+                raw_value
+                if metric_key in _SIGNED_TASK_COUNTER_KEYS
+                else max(raw_value, Decimal("0"))
+            )
             existing_by_key[metric_key] = new_value
             await self._upsert_summary(
                 scope_type=scope_type,
@@ -1034,8 +1042,8 @@ class SummaryCalculator:
             )
 
         if scope_type in ("project", "board", "system"):
-            total_tasks = int(existing_by_key.get("total_tasks", Decimal("0")))
-            completed_tasks = int(existing_by_key.get("completed_tasks", Decimal("0")))
+            total_tasks = max(int(existing_by_key.get("total_tasks", Decimal("0"))), 0)
+            completed_tasks = max(int(existing_by_key.get("completed_tasks", Decimal("0"))), 0)
             conversion = _compute_conversion_rate(total_tasks, completed_tasks)
             await self._upsert_summary(
                 scope_type=scope_type,
@@ -1380,11 +1388,11 @@ class SummaryCalculator:
             period_end=period_end,
         )
 
-        total_tasks = int(round(metrics.get("total_tasks", 0.0)))
-        completed_tasks = int(round(metrics.get("completed_tasks", 0.0)))
+        total_tasks = max(int(round(metrics.get("total_tasks", 0.0))), 0)
+        completed_tasks = max(int(round(metrics.get("completed_tasks", 0.0))), 0)
         active_tasks = _resolve_active_tasks(
             total_tasks,
-            int(round(metrics.get("active_tasks", 0.0))),
+            max(int(round(metrics.get("active_tasks", 0.0))), 0),
             completed_tasks,
         )
         avg_total_tasks = float(total_tasks)
@@ -1559,11 +1567,11 @@ class SummaryCalculator:
             period_end=period_end,
         )
 
-        total_tasks = int(round(metrics.get("total_tasks", 0.0)))
-        completed_tasks = int(round(metrics.get("completed_tasks", 0.0)))
+        total_tasks = max(int(round(metrics.get("total_tasks", 0.0))), 0)
+        completed_tasks = max(int(round(metrics.get("completed_tasks", 0.0))), 0)
         active_tasks = _resolve_active_tasks(
             total_tasks,
-            int(round(metrics.get("active_tasks", 0.0))),
+            max(int(round(metrics.get("active_tasks", 0.0))), 0),
             completed_tasks,
         )
         conversion_rate = _compute_conversion_rate(total_tasks, completed_tasks)
@@ -1647,11 +1655,11 @@ class SummaryCalculator:
             period_end=period_end,
         )
 
-        total_tasks = int(round(metrics.get("total_tasks", 0.0)))
-        completed_tasks = int(round(metrics.get("completed_tasks", 0.0)))
+        total_tasks = max(int(round(metrics.get("total_tasks", 0.0))), 0)
+        completed_tasks = max(int(round(metrics.get("completed_tasks", 0.0))), 0)
         active_tasks = _resolve_active_tasks(
             total_tasks,
-            int(round(metrics.get("active_tasks", 0.0))),
+            max(int(round(metrics.get("active_tasks", 0.0))), 0),
             completed_tasks,
         )
         conversion_rate = _compute_conversion_rate(total_tasks, completed_tasks)
@@ -1826,11 +1834,11 @@ class SummaryCalculator:
             period_start=period_start,
             period_end=period_end,
         )
-        total_tasks = int(round(metrics.get("total_tasks", 0.0)))
-        completed_tasks = int(round(metrics.get("completed_tasks", 0.0)))
+        total_tasks = max(int(round(metrics.get("total_tasks", 0.0))), 0)
+        completed_tasks = max(int(round(metrics.get("completed_tasks", 0.0))), 0)
         active_tasks = _resolve_active_tasks(
             total_tasks,
-            int(round(metrics.get("active_tasks", 0.0))),
+            max(int(round(metrics.get("active_tasks", 0.0))), 0),
             completed_tasks,
         )
         members_comparison = await self._build_company_members_comparison(
@@ -1907,11 +1915,11 @@ class SummaryCalculator:
             period_end=period_end,
         )
 
-        total_tasks = int(round(metrics.get("total_tasks", 0.0)))
-        completed_tasks = int(round(metrics.get("completed_tasks", 0.0)))
+        total_tasks = max(int(round(metrics.get("total_tasks", 0.0))), 0)
+        completed_tasks = max(int(round(metrics.get("completed_tasks", 0.0))), 0)
         active_tasks = _resolve_active_tasks(
             total_tasks,
-            int(round(metrics.get("active_tasks", 0.0))),
+            max(int(round(metrics.get("active_tasks", 0.0))), 0),
             completed_tasks,
         )
         conversion_rate = _compute_conversion_rate(total_tasks, completed_tasks)

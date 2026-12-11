@@ -929,3 +929,195 @@ async def test_integration_summary_interruption_before_marker_and_message_id_ded
             )
             await cleanup.commit()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_integration_summary_cross_day_transitions_and_redis_cache() -> None:
+    user_1 = 985_001
+    project_1 = 985_101
+    board_1 = 985_201
+    company_1 = 985_301
+    project_2 = 985_102
+    board_2 = 985_202
+    company_2 = 985_302
+    day_1 = dt.date(2031, 11, 1)
+    day_2 = dt.date(2031, 11, 2)
+    day_3 = dt.date(2031, 11, 3)
+    event_ids = [
+        "evt-crossday-1-create",
+        "evt-crossday-1-delete",
+        "evt-crossday-2-create",
+        "evt-crossday-2-complete",
+        "evt-crossday-2-reopen",
+    ]
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    redis_client = RedisClient(redis_url=REDIS_URL, default_cache_ttl=120)
+    await redis_client.connect()
+
+    try:
+        processor = build_default_event_processor(engine, redis_client=redis_client)
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[0],
+                "event_type": "task_created",
+                "task_id": 985_501,
+                "user_id": user_1,
+                "assignee_id": user_1,
+                "project_id": project_1,
+                "board_id": board_1,
+                "company_id": company_1,
+                "occurred_at": "2031-11-01T10:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[1],
+                "event_type": "task_deleted",
+                "task_id": 985_501,
+                "user_id": user_1,
+                "assignee_id": user_1,
+                "project_id": project_1,
+                "board_id": board_1,
+                "company_id": company_1,
+                "occurred_at": "2031-11-02T10:00:00Z",
+            }
+        )
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                redis_client=redis_client,
+            )
+            proj_1_summary = await calc.calculate_project_summary(project_1, use_cache=True)
+            board_1_summary = await calc.calculate_board_summary(board_1, use_cache=True)
+            comp_1_summary = await calc.calculate_company_summary(company_1, use_cache=True)
+
+            assert (proj_1_summary.total_tasks, proj_1_summary.active_tasks) == (0, 0)
+            assert (board_1_summary.total_tasks, board_1_summary.active_tasks) == (0, 0)
+            assert (comp_1_summary.total_tasks, comp_1_summary.active_tasks) == (0, 0)
+
+        cached_proj_1 = await redis_client.get_cache(build_summary_cache_key("project", project_1))
+        assert cached_proj_1 is not None
+        assert (cached_proj_1["total_tasks"], cached_proj_1["active_tasks"]) == (0, 0)
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[2],
+                "event_type": "task_created",
+                "task_id": 985_502,
+                "user_id": user_1,
+                "assignee_id": user_1,
+                "project_id": project_2,
+                "board_id": board_2,
+                "company_id": company_2,
+                "occurred_at": "2031-11-01T11:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[3],
+                "event_type": "task_completed",
+                "task_id": 985_502,
+                "user_id": user_1,
+                "assignee_id": user_1,
+                "project_id": project_2,
+                "board_id": board_2,
+                "company_id": company_2,
+                "occurred_at": "2031-11-02T11:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[4],
+                "event_type": "task_reopened",
+                "task_id": 985_502,
+                "user_id": user_1,
+                "assignee_id": user_1,
+                "project_id": project_2,
+                "board_id": board_2,
+                "company_id": company_2,
+                "column_id": 10,
+                "occurred_at": "2031-11-03T11:00:00Z",
+            }
+        )
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                redis_client=redis_client,
+            )
+            proj_2_summary = await calc.calculate_project_summary(project_2, use_cache=True)
+            board_2_summary = await calc.calculate_board_summary(board_2, use_cache=True)
+
+            assert (
+                proj_2_summary.total_tasks,
+                proj_2_summary.active_tasks,
+                proj_2_summary.completed_tasks,
+                proj_2_summary.conversion_rate,
+            ) == (1, 1, 0, 0.0)
+            assert (
+                board_2_summary.total_tasks,
+                board_2_summary.active_tasks,
+                board_2_summary.completed_tasks,
+                board_2_summary.conversion_rate,
+            ) == (1, 1, 0, 0.0)
+
+        cached_proj_2 = await redis_client.get_cache(build_summary_cache_key("project", project_2))
+        assert cached_proj_2 is not None
+        assert (
+            cached_proj_2["active_tasks"],
+            cached_proj_2["completed_tasks"],
+            cached_proj_2["conversion_rate"],
+        ) == (1, 0, 0.0)
+    finally:
+        for scope_type, scope_id in (
+            ("user", user_1),
+            ("project", project_1),
+            ("board", board_1),
+            ("company", company_1),
+            ("project", project_2),
+            ("board", board_2),
+            ("company", company_2),
+            ("system", 0),
+        ):
+            await redis_client.invalidate_by_pattern(f"analytics:summary:{scope_type}:{scope_id}:*")
+        await redis_client.close()
+
+        task_load_keys = [_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        summary_keys = [_summary_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(TaskDwellTimeModel).where(
+                    TaskDwellTimeModel.project_id.in_([project_1, project_2])
+                )
+            )
+            await cleanup.execute(
+                delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id == user_1)
+            )
+            await cleanup.execute(
+                delete(KtuRecordModel).where(KtuRecordModel.project_id.in_([project_1, project_2]))
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.period_start.in_([day_1, day_2, day_3])
+                    | (
+                        (AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.period_end == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(task_load_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _SUMMARY_DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.period_end == _SUMMARY_DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(summary_keys))
+                    )
+                )
+            )
+            await cleanup.commit()
+        await engine.dispose()
