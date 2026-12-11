@@ -3,12 +3,12 @@ from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import CompanyAccessContext, verify_company_access
+from app.api.dependencies import CompanyAccessContext, get_period_params, verify_company_access
 from app.infrastructure.db import (
     ActionLogModel,
     AnalyticsSummaryModel,
@@ -21,17 +21,18 @@ from app.schemas import (
     CompanyMembersResponse,
     CompanySummaryItem,
     CompanySummaryResponse,
-    validate_period,
+    ErrorDto,
+    PeriodParams,
 )
 
 router = APIRouter(prefix="/api/analytics/companies", tags=["Companies Analytics"])
 
 _COMPANY_RESPONSES: dict[int | str, dict[str, Any]] = {
-    400: {"description": "Invalid period parameters"},
-    401: {"description": "Missing or invalid authentication token"},
-    403: {"description": "User is not a member of this company"},
-    404: {"description": "Company not found"},
-    503: {"description": "MySQL or PHP backend unavailable"},
+    400: {"model": ErrorDto, "description": "Invalid period parameters"},
+    401: {"model": ErrorDto, "description": "Missing or invalid authentication token"},
+    403: {"model": ErrorDto, "description": "User is not a member of this company"},
+    404: {"model": ErrorDto, "description": "Company not found"},
+    503: {"model": ErrorDto, "description": "MySQL or PHP backend unavailable"},
 }
 
 
@@ -267,13 +268,11 @@ async def fetch_company_members_analytics(
 )
 async def get_company_summary(
     companyId: int,
-    periodStart: dt.date | None = Query(default=None),
-    periodEnd: dt.date | None = Query(default=None),
     access: CompanyAccessContext = Depends(verify_company_access),
+    period: PeriodParams = Depends(get_period_params),
     session: AsyncSession = Depends(get_db_session),
 ) -> CompanySummaryResponse:
     """Возвращает сводную аналитику по компании за период."""
-    validate_period(periodStart, periodEnd)
     raw_name = access.company.get("name")
     company_name = str(raw_name) if raw_name is not None else None
     item = await fetch_company_summary(
@@ -281,8 +280,8 @@ async def get_company_summary(
         company_id=companyId,
         company_name=company_name,
         members=access.members,
-        period_start=periodStart,
-        period_end=periodEnd,
+        period_start=period.periodStart,
+        period_end=period.periodEnd,
     )
     return CompanySummaryResponse(item=item)
 
@@ -294,18 +293,16 @@ async def get_company_summary(
 )
 async def get_company_members_analytics(
     companyId: int,
-    periodStart: dt.date | None = Query(default=None),
-    periodEnd: dt.date | None = Query(default=None),
     access: CompanyAccessContext = Depends(verify_company_access),
+    period: PeriodParams = Depends(get_period_params),
     session: AsyncSession = Depends(get_db_session),
 ) -> CompanyMembersResponse:
     """Возвращает аналитику по участникам компании (активность и нагрузка)."""
-    validate_period(periodStart, periodEnd)
     items = await fetch_company_members_analytics(
         session,
         company_id=companyId,
         members=access.members,
-        period_start=periodStart,
-        period_end=periodEnd,
+        period_start=period.periodStart,
+        period_end=period.periodEnd,
     )
     return CompanyMembersResponse(items=items)

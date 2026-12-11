@@ -4,12 +4,17 @@ import os
 from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.api.dependencies import CurrentUser, get_php_client, verify_board_access
+from app.api.dependencies import (
+    CurrentUser,
+    get_period_params,
+    get_php_client,
+    verify_board_access,
+)
 from app.config import settings
 from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
 from app.schemas import (
@@ -17,8 +22,8 @@ from app.schemas import (
     BoardSummaryResponse,
     DwellTimeItem,
     DwellTimeResponse,
+    PeriodParams,
     format_dwell_human,
-    validate_period,
 )
 
 router = APIRouter(prefix="/api/analytics/boards", tags=["Boards Analytics"])
@@ -193,24 +198,20 @@ async def fetch_board_dwell_time(
 @router.get("/{boardId}/summary", response_model=BoardSummaryResponse)
 async def get_board_summary(
     boardId: int,
-    periodStart: date | None = Query(default=None),
-    periodEnd: date | None = Query(default=None),
     _user: CurrentUser = Depends(verify_board_access),
+    period: PeriodParams = Depends(get_period_params),
 ) -> BoardSummaryResponse:
-    validate_period(periodStart, periodEnd)
-    item = await fetch_board_summary(boardId, periodStart, periodEnd)
+    item = await fetch_board_summary(boardId, period.periodStart, period.periodEnd)
     return BoardSummaryResponse(item=item)
 
 
 @router.get("/{boardId}/dwell-time", response_model=DwellTimeResponse)
 async def get_board_dwell_time(
     boardId: int,
-    periodStart: date | None = Query(default=None),
-    periodEnd: date | None = Query(default=None),
     user: CurrentUser = Depends(verify_board_access),
+    period: PeriodParams = Depends(get_period_params),
     php_client: PHPClient = Depends(get_php_client),
 ) -> DwellTimeResponse:
-    validate_period(periodStart, periodEnd)
     try:
         columns_meta = await php_client.get_board_columns(boardId, token=user.raw_token)
     except PHPNotFoundError as exc:
@@ -224,5 +225,10 @@ async def get_board_dwell_time(
             detail="Unable to load board columns from PHP backend",
         ) from exc
 
-    items = await fetch_board_dwell_time(boardId, periodStart, periodEnd, columns_meta)
+    items = await fetch_board_dwell_time(
+        boardId,
+        period.periodStart,
+        period.periodEnd,
+        columns_meta,
+    )
     return DwellTimeResponse(items=items)

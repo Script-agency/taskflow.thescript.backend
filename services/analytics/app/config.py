@@ -2,6 +2,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    """Конфигурация сервиса аналитики."""
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -17,6 +19,10 @@ class Settings(BaseSettings):
     jwt_public_key: str = ""
     oauth2_client_id: str = "taskflow"
     log_level: str = "INFO"
+    app_env: str = "prod"
+    debug: bool = False
+    debug_lvl: int = 0
+    analytics_timezone: str = ""
 
 
 settings = Settings()
