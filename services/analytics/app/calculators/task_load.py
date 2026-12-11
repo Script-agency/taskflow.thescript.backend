@@ -10,7 +10,9 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal
 
-from app.infrastructure.db import UserTaskLoadModel
+from sqlalchemy import delete
+
+from app.infrastructure.db import AnalyticsSummaryModel, UserTaskLoadModel
 from app.infrastructure.php_client import PHPClient
 from app.infrastructure.repositories import (
     AnalyticsSummaryRepository,
@@ -930,6 +932,23 @@ class TaskLoadCalculator:
             calculated_at=occurred_at,
         )
 
+    async def _clear_event_marker(self, event_id: str) -> None:
+        if self._summary_repository is None:
+            return
+        metric_key, bucket_id = _dedup_key_and_bucket(event_id)
+        session = getattr(self._summary_repository, "_session", None)
+        if session is not None:
+            await session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.scope_type == "system",
+                    AnalyticsSummaryModel.scope_id == bucket_id,
+                    AnalyticsSummaryModel.metric_key == metric_key,
+                    AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE,
+                    AnalyticsSummaryModel.period_end == _DEDUP_MARKER_DATE,
+                )
+            )
+            await session.commit()
+
     async def handle_event(self, payload: Mapping[str, Any]) -> None:
         raw_metadata = payload.get("metadata")
         metadata: Mapping[str, Any] | None = (
@@ -939,13 +958,18 @@ class TaskLoadCalculator:
         if event_id is not None and await self._is_event_processed(event_id):
             return
 
-        await self._handle_event_body(payload)
-
         if event_id is not None:
             event_dt = _extract_event_timestamp(
                 dict(payload), metadata=dict(metadata) if metadata is not None else None
             )
             await self._mark_event_processed(event_id, event_dt)
+
+        try:
+            await self._handle_event_body(payload)
+        except Exception:
+            if event_id is not None:
+                await self._clear_event_marker(event_id)
+            raise
 
     async def _handle_event_body(self, payload: Mapping[str, Any]) -> None:
         raw_event = payload.get("event_type") or payload.get("action_type") or payload.get("event")
