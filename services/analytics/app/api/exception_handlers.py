@@ -22,7 +22,17 @@ logger = logging.getLogger(__name__)
 
 _PERIOD_ERROR_MARKERS = ("periodStart", "periodEnd", "period_start", "period_end")
 _SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "set-cookie", "x-api-key"})
-_SENSITIVE_SUBSTRINGS = ("password", "secret", "token", "cookie", "auth", "key")
+_SENSITIVE_SUBSTRINGS = (
+    "password",
+    "secret",
+    "token",
+    "cookie",
+    "auth",
+    "key",
+    "session",
+    "jwt",
+    "csrf",
+)
 _MAX_ARG_LENGTH = 100
 
 DEFAULT_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
@@ -157,19 +167,31 @@ def _is_period_error_item(err: Any) -> bool:
     return any(marker in loc_parts or marker in msg for marker in _PERIOD_ERROR_MARKERS)
 
 
+def _is_sensitive_key(name: str) -> bool:
+    lowered = name.lower()
+    return any(marker in lowered for marker in _SENSITIVE_SUBSTRINGS)
+
+
 def _redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
     redacted: dict[str, str] = {}
     for name, value in headers.items():
-        if name.lower() in _SENSITIVE_HEADERS:
+        if name.lower() in _SENSITIVE_HEADERS or _is_sensitive_key(name):
             redacted[name] = "[REDACTED]"
         else:
             redacted[name] = value
     return redacted
 
 
-def _is_sensitive_key(name: str) -> bool:
-    lowered = name.lower()
-    return any(marker in lowered for marker in _SENSITIVE_SUBSTRINGS)
+def _sanitize_debug_url(request: Request) -> str:
+    """Возвращает URL запроса без query string, фрагмента и учётных данных."""
+    url = request.url
+    host = url.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{url.port}" if url.port is not None else host
+    if url.scheme and netloc:
+        return f"{url.scheme}://{netloc}{url.path}"
+    return url.path
 
 
 def _redact_json_value(value: Any) -> Any:
@@ -386,6 +408,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RedisError)
     async def handle_redis_error(request: Request, exc: RedisError) -> JSONResponse:
+        """Возвращает 503 только при неперехваченном сбое Redis (когда нельзя обойтись MySQL)."""
         logger.error("Redis error on %s %s: %s", request.method, request.url.path, exc)
         return _build_error_response(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -397,6 +420,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         request: Request,
         exc: RedisUnavailableError,
     ) -> JSONResponse:
+        """Возвращает 503 при критической недоступности Redis для конкретного запроса."""
         logger.error("Redis unavailable on %s %s: %s", request.method, request.url.path, exc)
         return _build_error_response(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -415,7 +439,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             if debug_lvl >= 2:
                 debug_details["request"] = {
                     "method": request.method,
-                    "url": str(request.url),
+                    "url": _sanitize_debug_url(request),
                     "headers": _redact_headers(dict(request.headers)),
                     "body": await _read_and_redact_body(request),
                 }

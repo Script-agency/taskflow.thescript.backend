@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import AsyncIterator
 from datetime import date, timedelta
+from typing import Any
 
 import pytest
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -10,6 +12,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.dependencies import CurrentUser, get_period_params, require_admin
@@ -19,6 +22,7 @@ from app.api.exception_handlers import (
     ServiceUnavailableError,
     register_exception_handlers,
 )
+from app.infrastructure.db import get_db_session
 from app.infrastructure.redis_client import RedisUnavailableError
 from app.main import app as real_app
 from app.schemas import (
@@ -302,15 +306,136 @@ def test_analytics_timezone_and_invalid_zone_fallback(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Невалидная ANALYTICS_TIMEZONE не роняет сервис с 500, а откатывается на local date."""
+    """Невалидная ANALYTICS_TIMEZONE (включая /UTC, ../UTC, ..) безопасно откатывается."""
     monkeypatch.setenv("ANALYTICS_TIMEZONE", "UTC")
     assert isinstance(get_current_analytics_date(), date)
 
-    monkeypatch.setenv("ANALYTICS_TIMEZONE", "Invalid/Timezone_Name")
-    with caplog.at_level(logging.WARNING):
-        fallback_date = get_current_analytics_date()
-    assert fallback_date == date.today()
-    assert any("ANALYTICS_TIMEZONE" in rec.message for rec in caplog.records)
+    for bad_tz in ("Invalid/Timezone_Name", "/UTC", "../UTC", ".."):
+        caplog.clear()
+        monkeypatch.setenv("ANALYTICS_TIMEZONE", bad_tz)
+        with caplog.at_level(logging.WARNING):
+            fallback_date = get_current_analytics_date()
+        assert fallback_date == date.today()
+        assert any("ANALYTICS_TIMEZONE" in rec.message for rec in caplog.records)
+
+    client = TestClient(_create_test_app())
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    for bad_tz in ("/UTC", "../UTC", ".."):
+        monkeypatch.setenv("ANALYTICS_TIMEZONE", bad_tz)
+        resp_no_period = client.get("/period")
+        assert resp_no_period.status_code == 200
+        assert resp_no_period.json() == {"items": []}
+
+        resp_with_period = client.get(
+            "/period",
+            params={"periodStart": yesterday, "periodEnd": yesterday},
+        )
+        assert resp_with_period.status_code == 200
+        assert resp_with_period.json() == {"items": []}
+
+
+def test_redis_unavailable_graceful_degradation_and_critical_503() -> None:
+    """При доступной MySQL и отключённом Redis API отвечает 200; 503 только при сбое без MySQL."""
+
+    class _FakeExecResult:
+        def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+            self._rows = rows
+
+        def all(self) -> list[tuple[Any, ...]]:
+            return self._rows
+
+        def one(self) -> tuple[Any, ...]:
+            return self._rows[0]
+
+    class _FakeHealthyConn:
+        async def __aenter__(self) -> _FakeHealthyConn:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        async def execute(self, *_args: object, **_kwargs: object) -> None:
+            return None
+
+    class _FakeHealthyEngine:
+        def connect(self) -> _FakeHealthyConn:
+            return _FakeHealthyConn()
+
+    class _BrokenRedis:
+        async def ping(self) -> bool:
+            raise RedisConnectionError("redis connection refused")
+
+        async def get(self, _key: str) -> str | None:
+            raise RedisConnectionError("redis connection refused")
+
+    class _FakeHealthySession:
+        def __init__(self) -> None:
+            self._results = iter(
+                [
+                    _FakeExecResult(
+                        [("total_tasks", 5), ("active_tasks", 3), ("completed_tasks", 2)],
+                    ),
+                    _FakeExecResult([("task.created", 2)]),
+                    _FakeExecResult([(1, 1, 1)]),
+                ],
+            )
+
+        async def execute(self, *_args: object, **_kwargs: object) -> _FakeExecResult:
+            return next(self._results)
+
+        async def scalar(self, *_args: object, **_kwargs: object) -> int:
+            return 3600
+
+    async def fake_admin() -> CurrentUser:
+        return CurrentUser(
+            user_id=1,
+            role="admin",
+            company_id=None,
+            is_admin=True,
+            raw_token="test-token",
+        )
+
+    async def fake_db_session() -> AsyncIterator[AsyncSession]:
+        yield _FakeHealthySession()  # type: ignore[misc]
+
+    had_engine = hasattr(real_app.state, "db_engine")
+    prev_engine = getattr(real_app.state, "db_engine", None)
+    had_redis = hasattr(real_app.state, "redis")
+    prev_redis = getattr(real_app.state, "redis", None)
+
+    real_app.state.db_engine = _FakeHealthyEngine()
+    real_app.state.redis = _BrokenRedis()
+    real_app.dependency_overrides[require_admin] = fake_admin
+    real_app.dependency_overrides[get_db_session] = fake_db_session
+    try:
+        client = TestClient(real_app)
+
+        resp_health = client.get("/api/analytics/health")
+        assert resp_health.status_code == 200
+        assert resp_health.json() == {"status": "degraded", "mysql": "ok", "redis": "error"}
+
+        resp_summary = client.get("/api/analytics/system/summary")
+        assert resp_summary.status_code == 200
+        item = resp_summary.json()["item"]
+        assert item["totalTasks"] == 5
+        assert item["totalActions"] == 2
+        assert item["avgDwellHuman"] == "1 hour"
+    finally:
+        real_app.dependency_overrides.clear()
+        if had_engine:
+            real_app.state.db_engine = prev_engine
+        elif hasattr(real_app.state, "db_engine"):
+            delattr(real_app.state, "db_engine")
+        if had_redis:
+            real_app.state.redis = prev_redis
+        elif hasattr(real_app.state, "redis"):
+            delattr(real_app.state, "redis")
+
+    # Критичный для конкретного запроса сбой Redis (неперехваченный) отдаёт 503
+    isolated_client = TestClient(_create_test_app())
+    resp_503 = isolated_client.get("/redis-down")
+    assert resp_503.status_code == 503
+    assert resp_503.json() == {"error": {"code": 503, "message": "Redis service unavailable"}}
 
 
 def test_real_app_openapi_schemas_and_error_responses() -> None:
@@ -483,28 +608,38 @@ def test_unhandled_500_respects_prod_and_dev_debug_levels(
 ) -> None:
     """В prod и при DEBUG=false 500 не раскрывает детали; в dev поддерживает DEBUG_LVL=1/2/3."""
     client = TestClient(_create_test_app(), raise_server_exceptions=False)
-    req_headers = {"Authorization": "Bearer secret-jwt", "Cookie": "sid=abc", "X-Test": "ok"}
+    boom_url = "/boom?token=query-secret&api_key=query-key&page=1"
+    req_headers = {
+        "Authorization": "Bearer secret-jwt",
+        "Cookie": "sid=abc",
+        "X-Access-Token": "access-secret-123",
+        "X-Auth-Token": "auth-secret-456",
+        "X-API-Key": "api-key-789",
+        "X-Session-Id": "sess-000",
+        "Proxy-Authorization": "Basic dXNlcjpwYXNz",
+        "X-Test": "ok",
+    }
     req_body = {"username": "alice", "password": "secret", "access_token": "tok123"}
 
     for prod_env in ("prod", "production"):
         monkeypatch.setenv("APP_ENV", prod_env)
         monkeypatch.setenv("DEBUG", "true")
         monkeypatch.setenv("DEBUG_LVL", "3")
-        resp_prod = client.post("/boom", headers=req_headers, json=req_body)
+        resp_prod = client.post(boom_url, headers=req_headers, json=req_body)
         assert resp_prod.status_code == 500
         assert resp_prod.json() == {"error": {"code": 500, "message": "Internal server error"}}
 
     monkeypatch.setenv("APP_ENV", "dev")
     monkeypatch.setenv("DEBUG", "false")
     monkeypatch.setenv("DEBUG_LVL", "3")
-    resp_dev_off = client.post("/boom", headers=req_headers, json=req_body)
+    resp_dev_off = client.post(boom_url, headers=req_headers, json=req_body)
     assert resp_dev_off.status_code == 500
     assert resp_dev_off.json() == {"error": {"code": 500, "message": "Internal server error"}}
 
     monkeypatch.setenv("APP_ENV", "dev")
     monkeypatch.setenv("DEBUG", "true")
     monkeypatch.setenv("DEBUG_LVL", "1")
-    resp_lvl1 = client.post("/boom", headers=req_headers, json=req_body)
+    resp_lvl1 = client.post(boom_url, headers=req_headers, json=req_body)
     assert resp_lvl1.status_code == 500
     lvl1_details = resp_lvl1.json()["error"]["details"]
     assert isinstance(lvl1_details["trace"], list)
@@ -512,13 +647,31 @@ def test_unhandled_500_respects_prod_and_dev_debug_levels(
     assert all("args" not in frame for frame in lvl1_details["trace"])
 
     monkeypatch.setenv("DEBUG_LVL", "2")
-    resp_lvl2 = client.post("/boom", headers=req_headers, json=req_body)
+    resp_lvl2 = client.post(boom_url, headers=req_headers, json=req_body)
     assert resp_lvl2.status_code == 500
     lvl2_req = resp_lvl2.json()["error"]["details"]["request"]
     assert lvl2_req["method"] == "POST"
+    assert lvl2_req["url"] == "http://testserver/boom"
+    assert "?" not in lvl2_req["url"]
     assert lvl2_req["headers"]["authorization"] == "[REDACTED]"
     assert lvl2_req["headers"]["cookie"] == "[REDACTED]"
+    assert lvl2_req["headers"]["x-access-token"] == "[REDACTED]"
+    assert lvl2_req["headers"]["x-auth-token"] == "[REDACTED]"
+    assert lvl2_req["headers"]["x-api-key"] == "[REDACTED]"
+    assert lvl2_req["headers"]["x-session-id"] == "[REDACTED]"
+    assert lvl2_req["headers"]["proxy-authorization"] == "[REDACTED]"
     assert lvl2_req["headers"]["x-test"] == "ok"
+    for leaked_secret in (
+        "query-secret",
+        "query-key",
+        "secret-jwt",
+        "access-secret-123",
+        "auth-secret-456",
+        "api-key-789",
+        "sess-000",
+        "dXNlcjpwYXNz",
+    ):
+        assert leaked_secret not in resp_lvl2.text
     parsed_body = json.loads(lvl2_req["body"])
     assert parsed_body == {
         "username": "alice",
@@ -527,7 +680,7 @@ def test_unhandled_500_respects_prod_and_dev_debug_levels(
     }
 
     monkeypatch.setenv("DEBUG_LVL", "3")
-    resp_lvl3 = client.post("/boom", headers=req_headers, json=req_body)
+    resp_lvl3 = client.post(boom_url, headers=req_headers, json=req_body)
     assert resp_lvl3.status_code == 500
     lvl3_trace = resp_lvl3.json()["error"]["details"]["trace"]
     target_frames = [f for f in lvl3_trace if f["function"] == "_raise_with_args"]
