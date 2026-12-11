@@ -27,6 +27,7 @@ class ProjectSummaryItem(CamelModel):
     totalTasks: int
     activeTasks: int
     completedTasks: int
+    deletedTasks: int = 0
     conversionRate: float
     avgTaskLifetimeSeconds: int | None
     totalActions: int
@@ -58,6 +59,7 @@ class BoardSummaryItem(CamelModel):
     totalTasks: int
     activeTasks: int
     completedTasks: int
+    deletedTasks: int = 0
     conversionRate: float
     avgTaskLifetimeSeconds: int | None
     totalActions: int
@@ -79,6 +81,7 @@ class CompanySummaryItem(CamelModel):
     totalTasks: int
     activeTasks: int
     completedTasks: int
+    deletedTasks: int = 0
     totalActions: int
     actionsByType: dict[str, int]
     rolesDistribution: dict[str, int]
@@ -118,6 +121,7 @@ class SystemSummaryItem(CamelModel):
     totalTasks: int
     activeTasks: int
     completedTasks: int
+    deletedTasks: int = 0
     activeUsers: int
     activeProjects: int
     activeCompanies: int

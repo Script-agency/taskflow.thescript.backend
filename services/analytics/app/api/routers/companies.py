@@ -69,7 +69,7 @@ async def _load_company_summary_metrics(
     period_start: dt.date | None,
     period_end: dt.date | None,
 ) -> dict[str, float]:
-    """????????? ??????? ???????? ?? ??????? ??????? ? fallback ?? ?????? ??????? ??? ?????????."""
+    """Загружает метрики компании по дневным строкам с fallback на точный снапшот."""
     base_filters: list[ColumnElement[bool]] = [
         AnalyticsSummaryModel.scope_type == "company",
         AnalyticsSummaryModel.scope_id == company_id,
@@ -81,6 +81,7 @@ async def _load_company_summary_metrics(
         AnalyticsSummaryModel.period_start == AnalyticsSummaryModel.period_end,
         AnalyticsSummaryModel.period_start != dt.date(1970, 1, 1),
         AnalyticsSummaryModel.period_start != dt.date(1970, 1, 2),
+        AnalyticsSummaryModel.period_start != dt.date(1970, 1, 3),
     ]
     if period_start is not None:
         daily_filters.append(AnalyticsSummaryModel.period_start >= period_start)
@@ -160,6 +161,7 @@ async def fetch_company_summary(
 
     total_tasks = max(int(round(metrics.get("total_tasks", 0.0))), 0)
     completed_tasks = max(int(round(metrics.get("completed_tasks", 0.0))), 0)
+    deleted_tasks = max(int(round(metrics.get("deleted_tasks", 0.0))), 0)
     raw_active = max(int(round(metrics.get("active_tasks", 0.0))), 0)
     active_tasks = (
         max(min(raw_active, max(total_tasks - completed_tasks, 0)), 0)
@@ -174,6 +176,7 @@ async def fetch_company_summary(
         totalTasks=total_tasks,
         activeTasks=active_tasks,
         completedTasks=completed_tasks,
+        deletedTasks=deleted_tasks,
         totalActions=sum(actions_by_type.values()),
         actionsByType=actions_by_type,
         rolesDistribution=dict(sorted(roles_counter.items())),

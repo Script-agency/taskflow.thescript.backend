@@ -17,6 +17,7 @@ from app.api.routers.projects import fetch_project_summary
 from app.api.routers.system import fetch_system_summary
 from app.calculators.summary import (
     _SUMMARY_DEDUP_MARKER_DATE,
+    _TASK_STATE_MARKER_DATE,
     BoardSummaryDto,
     CompanyMemberComparisonDto,
     CompanySummaryDto,
@@ -1646,6 +1647,586 @@ async def test_integration_summary_persisted_all_time_and_range_idempotency(
                         (AnalyticsSummaryModel.period_start == _SUMMARY_DEDUP_MARKER_DATE)
                         & (AnalyticsSummaryModel.period_end == _SUMMARY_DEDUP_MARKER_DATE)
                         & (AnalyticsSummaryModel.metric_key.in_(summary_keys))
+                    )
+                )
+            )
+            await cleanup.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_integration_summary_parallel_events_and_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = 988_001
+    project_id = 988_101
+    board_id = 988_201
+    company_id = 988_301
+    event_day = dt.date(2031, 12, 11)
+    event_ids = [f"evt-parallel-{i}" for i in range(10)]
+    task_ids = [988_500 + i for i in range(10)]
+
+    monkeypatch.setenv("MYSQL_DSN", MYSQL_DSN)
+    monkeypatch.setenv("DATABASE_URL", MYSQL_DSN)
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True, pool_size=15, max_overflow=15)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    redis_client = RedisClient(redis_url=REDIS_URL, default_cache_ttl=120)
+    await redis_client.connect()
+
+    try:
+        processor = build_default_event_processor(engine, redis_client=redis_client)
+        events = [
+            {
+                "event_id": event_ids[i],
+                "event_type": "task_created",
+                "task_id": task_ids[i],
+                "user_id": user_id,
+                "assignee_id": user_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "company_id": company_id,
+                "occurred_at": f"2031-12-11T10:{i:02d}:00Z",
+            }
+            for i in range(10)
+        ]
+
+        first_results = await asyncio.gather(
+            *(processor.process_event(ev) for ev in events),
+            return_exceptions=True,
+        )
+        for res in first_results:
+            if isinstance(res, BaseException):
+                raise res
+        second_results = await asyncio.gather(
+            *(processor.process_event(ev) for ev in events),
+            return_exceptions=True,
+        )
+        for res in second_results:
+            if isinstance(res, BaseException):
+                raise res
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                redis_client=redis_client,
+            )
+            proj_fresh = await calc.calculate_project_summary(project_id, use_cache=False)
+            proj_cached = await calc.calculate_project_summary(project_id, use_cache=True)
+
+            assert proj_fresh.total_actions == 10
+            assert proj_fresh.total_tasks == 10
+            assert proj_fresh.active_tasks == 10
+            assert proj_cached.total_actions == 10
+            assert proj_cached.total_tasks == 10
+
+        proj_api = await fetch_project_summary(project_id, event_day, event_day)
+        assert proj_api.totalTasks == 10
+        assert proj_api.activeTasks == 10
+    finally:
+        for scope_type, scope_id in (
+            ("user", user_id),
+            ("project", project_id),
+            ("board", board_id),
+            ("company", company_id),
+            ("system", 0),
+        ):
+            await redis_client.invalidate_by_pattern(f"analytics:summary:{scope_type}:{scope_id}:*")
+        await redis_client.close()
+
+        task_load_keys = [_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        summary_keys = [_summary_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id == user_id)
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(AnalyticsSummaryModel.period_start == event_day)
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    (
+                        (AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(task_load_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _SUMMARY_DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(summary_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _TASK_STATE_MARKER_DATE)
+                        & (AnalyticsSummaryModel.scope_id.in_(task_ids))
+                    )
+                )
+            )
+            await cleanup.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_integration_summary_creator_vs_assignee_and_deleted_tasks_and_final_col(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    creator_id = 993_501
+    assignee_id = 993_502
+    project_id = 993_101
+    board_id = 993_201
+    company_id = 993_301
+    task_id = 993_401
+    event_day = dt.date(2031, 12, 12)
+    event_ids = [
+        "evt-rev5-create",
+        "evt-rev5-move-final",
+        "evt-rev5-move-back",
+        "evt-rev5-move-final-2",
+        "evt-rev5-delete",
+        "evt-rev5-restore",
+    ]
+
+    monkeypatch.setenv("MYSQL_DSN", MYSQL_DSN)
+    monkeypatch.setenv("DATABASE_URL", MYSQL_DSN)
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    redis_client = RedisClient(redis_url=REDIS_URL, default_cache_ttl=120)
+    await redis_client.connect()
+
+    php_mock = AsyncMock()
+    php_mock.get_board_columns.return_value = [
+        {"id": 10, "name": "To Do", "isFinal": False},
+        {"id": 20, "name": "In Progress", "isFinal": False},
+        {"id": 99, "name": "Done", "isFinal": True},
+    ]
+
+    try:
+        processor = build_default_event_processor(
+            engine,
+            php_client=php_mock,
+            redis_client=redis_client,
+        )
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[0],
+                "event_type": "task_created",
+                "task_id": task_id,
+                "user_id": creator_id,
+                "assignee_id": assignee_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "company_id": company_id,
+                "column_id": 10,
+                "occurred_at": "2031-12-12T09:00:00Z",
+            }
+        )
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                task_load_repository=UserTaskLoadRepository(session),
+                redis_client=redis_client,
+            )
+            creator_cached = await calc.calculate_user_summary(creator_id, use_cache=True)
+            creator_fresh = await calc.calculate_user_summary(creator_id, use_cache=False)
+            assignee_cached = await calc.calculate_user_summary(assignee_id, use_cache=True)
+            assignee_fresh = await calc.calculate_user_summary(assignee_id, use_cache=False)
+
+            assert (creator_cached.total_actions, creator_cached.total_tasks) == (1, 0)
+            assert (creator_fresh.total_actions, creator_fresh.total_tasks) == (1, 0)
+            assert (assignee_cached.total_actions, assignee_cached.total_tasks) == (0, 1)
+            assert (assignee_fresh.total_actions, assignee_fresh.total_tasks) == (0, 1)
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[1],
+                "event_type": "task_moved",
+                "task_id": task_id,
+                "user_id": creator_id,
+                "assignee_id": assignee_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "company_id": company_id,
+                "old_column_id": 10,
+                "new_column_id": 99,
+                "occurred_at": "2031-12-12T10:00:00Z",
+            }
+        )
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                redis_client=redis_client,
+            )
+            proj_after_final = await calc.calculate_project_summary(project_id, use_cache=True)
+            assert proj_after_final.completed_tasks == 1
+            assert proj_after_final.active_tasks == 0
+            assert proj_after_final.conversion_rate == 100.0
+            assert proj_after_final.avg_task_lifetime_seconds == 3600.0
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[2],
+                "event_type": "task_moved",
+                "task_id": task_id,
+                "user_id": creator_id,
+                "assignee_id": assignee_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "company_id": company_id,
+                "old_column_id": 99,
+                "new_column_id": 10,
+                "occurred_at": "2031-12-12T10:30:00Z",
+            }
+        )
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                redis_client=redis_client,
+            )
+            proj_after_back = await calc.calculate_project_summary(project_id, use_cache=True)
+            assert proj_after_back.completed_tasks == 0
+            assert proj_after_back.active_tasks == 1
+            assert proj_after_back.conversion_rate == 0.0
+            assert proj_after_back.avg_task_lifetime_seconds is None
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[3],
+                "event_type": "task_moved",
+                "task_id": task_id,
+                "user_id": creator_id,
+                "assignee_id": assignee_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "company_id": company_id,
+                "old_column_id": 10,
+                "new_column_id": 99,
+                "occurred_at": "2031-12-12T11:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[4],
+                "event_type": "task_deleted",
+                "task_id": task_id,
+                "user_id": creator_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "company_id": company_id,
+                "occurred_at": "2031-12-12T11:30:00Z",
+            }
+        )
+
+        proj_deleted_api = await fetch_project_summary(project_id, None, None)
+        board_deleted_api = await fetch_board_summary(board_id, None, None)
+        assert (
+            proj_deleted_api.totalTasks,
+            proj_deleted_api.activeTasks,
+            proj_deleted_api.completedTasks,
+            proj_deleted_api.deletedTasks,
+        ) == (0, 0, 0, 1)
+        assert (
+            board_deleted_api.totalTasks,
+            board_deleted_api.activeTasks,
+            board_deleted_api.completedTasks,
+            board_deleted_api.deletedTasks,
+        ) == (0, 0, 0, 1)
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                redis_client=redis_client,
+            )
+            assignee_after_del = await calc.calculate_user_summary(assignee_id, use_cache=True)
+            assert (
+                assignee_after_del.total_tasks,
+                assignee_after_del.completed_tasks,
+                assignee_after_del.deleted_tasks,
+            ) == (0, 0, 1)
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[5],
+                "event_type": "task_restored",
+                "task_id": task_id,
+                "user_id": creator_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "company_id": company_id,
+                "occurred_at": "2031-12-12T12:00:00Z",
+            }
+        )
+
+        proj_restored_api = await fetch_project_summary(project_id, None, None)
+        assert (
+            proj_restored_api.totalTasks,
+            proj_restored_api.activeTasks,
+            proj_restored_api.completedTasks,
+            proj_restored_api.deletedTasks,
+            proj_restored_api.avgTaskLifetimeSeconds,
+        ) == (1, 0, 1, 0, 7200)
+    finally:
+        for scope_type, scope_id in (
+            ("user", creator_id),
+            ("user", assignee_id),
+            ("project", project_id),
+            ("board", board_id),
+            ("company", company_id),
+            ("system", 0),
+        ):
+            await redis_client.invalidate_by_pattern(f"analytics:summary:{scope_type}:{scope_id}:*")
+        await redis_client.close()
+
+        task_load_keys = [_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        summary_keys = [_summary_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(TaskDwellTimeModel).where(TaskDwellTimeModel.project_id == project_id)
+            )
+            await cleanup.execute(
+                delete(UserTaskLoadModel).where(
+                    UserTaskLoadModel.user_id.in_([creator_id, assignee_id])
+                )
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(AnalyticsSummaryModel.period_start == event_day)
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    (
+                        (AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(task_load_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _SUMMARY_DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(summary_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _TASK_STATE_MARKER_DATE)
+                        & (AnalyticsSummaryModel.scope_id == task_id)
+                    )
+                )
+            )
+            await cleanup.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = 994_001
+    proj_1 = 994_101
+    board_1 = 994_201
+    proj_2 = 994_102
+    board_2 = 994_202
+    day_1 = dt.date(2031, 12, 13)
+    day_2 = dt.date(2031, 12, 14)
+    task_ids = [994_501, 994_502, 994_503, 994_504, 994_505]
+    event_ids = [f"evt-lt-{i}" for i in range(11)]
+
+    monkeypatch.setenv("MYSQL_DSN", MYSQL_DSN)
+    monkeypatch.setenv("DATABASE_URL", MYSQL_DSN)
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    try:
+        processor = build_default_event_processor(engine)
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[0],
+                "event_type": "task_created",
+                "task_id": task_ids[0],
+                "user_id": user_id,
+                "project_id": proj_1,
+                "board_id": board_1,
+                "column_id": 10,
+                "occurred_at": "2031-12-13T09:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[1],
+                "event_type": "task_moved",
+                "task_id": task_ids[0],
+                "user_id": user_id,
+                "project_id": proj_1,
+                "board_id": board_1,
+                "old_column_id": 10,
+                "new_column_id": 20,
+                "occurred_at": "2031-12-13T10:00:00Z",
+            }
+        )
+        async with session_factory() as session:
+            calc = SummaryCalculator(summary_repository=AnalyticsSummaryRepository(session))
+            p1_open = await calc.calculate_project_summary(proj_1, use_cache=False)
+            assert p1_open.avg_task_lifetime_seconds is None
+            dwell_stats = await TaskDwellTimeRepository(session).get_average_by_column(
+                project_id=proj_1
+            )
+            dwell_by_col = {item.column_id: item.avg_dwell_seconds for item in dwell_stats}
+            assert dwell_by_col[10] == pytest.approx(3600.0)
+        assert (await fetch_project_summary(proj_1, None, None)).avgTaskLifetimeSeconds is None
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[2],
+                "event_type": "task_completed",
+                "task_id": task_ids[0],
+                "user_id": user_id,
+                "project_id": proj_1,
+                "board_id": board_1,
+                "occurred_at": "2031-12-13T11:00:00Z",
+            }
+        )
+        assert (await fetch_project_summary(proj_1, None, None)).avgTaskLifetimeSeconds == 7200
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[3],
+                "event_type": "task_created",
+                "task_id": task_ids[1],
+                "user_id": user_id,
+                "project_id": proj_1,
+                "board_id": board_1,
+                "occurred_at": "2031-12-13T09:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[4],
+                "event_type": "task_completed",
+                "task_id": task_ids[1],
+                "user_id": user_id,
+                "project_id": proj_1,
+                "board_id": board_1,
+                "occurred_at": "2031-12-13T11:00:00Z",
+            }
+        )
+        assert (await fetch_project_summary(proj_1, None, None)).avgTaskLifetimeSeconds == 7200
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[5],
+                "event_type": "task_created",
+                "task_id": task_ids[2],
+                "user_id": user_id,
+                "project_id": proj_2,
+                "board_id": board_2,
+                "occurred_at": "2031-12-13T09:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[6],
+                "event_type": "task_completed",
+                "task_id": task_ids[2],
+                "user_id": user_id,
+                "project_id": proj_2,
+                "board_id": board_2,
+                "occurred_at": "2031-12-13T10:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[7],
+                "event_type": "task_created",
+                "task_id": task_ids[3],
+                "user_id": user_id,
+                "project_id": proj_2,
+                "board_id": board_2,
+                "occurred_at": "2031-12-14T00:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[8],
+                "event_type": "task_completed",
+                "task_id": task_ids[3],
+                "user_id": user_id,
+                "project_id": proj_2,
+                "board_id": board_2,
+                "occurred_at": "2031-12-14T10:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[9],
+                "event_type": "task_created",
+                "task_id": task_ids[4],
+                "user_id": user_id,
+                "project_id": proj_2,
+                "board_id": board_2,
+                "occurred_at": "2031-12-14T00:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[10],
+                "event_type": "task_completed",
+                "task_id": task_ids[4],
+                "user_id": user_id,
+                "project_id": proj_2,
+                "board_id": board_2,
+                "occurred_at": "2031-12-14T10:00:00Z",
+            }
+        )
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(summary_repository=AnalyticsSummaryRepository(session))
+            p2_calc = await calc.calculate_project_summary(proj_2, use_cache=False)
+            b2_calc = await calc.calculate_board_summary(board_2, use_cache=False)
+            assert p2_calc.avg_task_lifetime_seconds == 25200.0
+            assert b2_calc.avg_task_lifetime_seconds == 25200.0
+
+        p2_api = await fetch_project_summary(proj_2, None, None)
+        b2_api = await fetch_board_summary(board_2, None, None)
+        assert p2_api.avgTaskLifetimeSeconds == 25200
+        assert b2_api.avgTaskLifetimeSeconds == 25200
+    finally:
+        task_load_keys = [_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        summary_keys = [_summary_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(TaskDwellTimeModel).where(
+                    TaskDwellTimeModel.project_id.in_([proj_1, proj_2])
+                )
+            )
+            await cleanup.execute(
+                delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id == user_id)
+            )
+            await cleanup.execute(
+                delete(KtuRecordModel).where(KtuRecordModel.project_id.in_([proj_1, proj_2]))
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.period_start.in_([day_1, day_2])
+                    | (
+                        (AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(task_load_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _SUMMARY_DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(summary_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _TASK_STATE_MARKER_DATE)
+                        & (AnalyticsSummaryModel.scope_id.in_(task_ids))
                     )
                 )
             )
