@@ -11,14 +11,16 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.calculators.summary import SummaryCalculator
 from app.calculators.task_load import TaskLoadCalculator
 from app.config import settings
 from app.infrastructure.db import TaskDwellTimeModel
 from app.infrastructure.php_client import PHPClient, PHPClientError
+from app.infrastructure.redis_client import RedisClient
 from app.infrastructure.repositories import (
+    ActionLogRepository,
     AnalyticsSummaryRepository,
     KtuRepository,
-    ScopeType,
     TaskDwellTimeRepository,
     UserTaskLoadRepository,
 )
@@ -196,6 +198,7 @@ def _get_php_api_verify_ssl() -> bool:
 def build_default_event_processor(
     db_engine: AsyncEngine,
     php_client: PHPClient | None = None,
+    redis_client: RedisClient | None = None,
 ) -> EventProcessor:
     session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
         bind=db_engine,
@@ -376,71 +379,23 @@ def build_default_event_processor(
             await session.commit()
 
     async def handle_summary(payload: dict[str, Any]) -> None:
-        event_type = str(payload.get("event_type") or payload.get("event") or "")
-        event_dt = _get_event_datetime(payload)
-        event_date = event_dt.date()
-
-        scopes: list[tuple[ScopeType, int]] = [("system", 0)]
-        company_id = _get_int(payload, "company_id", "companyId")
-        project_id = _get_int(payload, "project_id", "projectId")
-        board_id = _get_int(payload, "board_id", "boardId")
-        user_id = _get_int(payload, "user_id", "userId", "assignee_id", "assigneeId")
-
-        if company_id is not None:
-            scopes.append(("company", company_id))
-        if project_id is not None:
-            scopes.append(("project", project_id))
-        if board_id is not None:
-            scopes.append(("board", board_id))
-        if user_id is not None:
-            scopes.append(("user", user_id))
-
-        deltas: dict[str, Decimal] = {
-            "total_actions": Decimal("1"),
-            f"actions.{event_type}": Decimal("1"),
-        }
-        if event_type == "task_created":
-            deltas["total_tasks"] = Decimal("1")
-            deltas["active_tasks"] = Decimal("1")
-        elif event_type == "task_completed":
-            deltas["completed_tasks"] = Decimal("1")
-            deltas["active_tasks"] = Decimal("-1")
-        elif event_type == "task_reopened":
-            deltas["active_tasks"] = Decimal("1")
-            deltas["completed_tasks"] = Decimal("-1")
-        elif event_type == "task_deleted":
-            deltas["active_tasks"] = Decimal("-1")
-        elif event_type == "task_restored":
-            deltas["active_tasks"] = Decimal("1")
-
         async with session_factory() as session:
-            repo = AnalyticsSummaryRepository(session)
-            for scope_type, scope_id in scopes:
-                existing_rows = await repo.get_summary(
-                    scope_type=scope_type,
-                    scope_id=scope_id,
-                    period_start=event_date,
-                    period_end=event_date,
-                )
-                existing_by_key = {
-                    row.metric_key: Decimal(row.metric_value) for row in existing_rows
-                }
-                for metric_key, delta in deltas.items():
-                    new_value = max(
-                        existing_by_key.get(metric_key, Decimal("0")) + delta,
-                        Decimal("0"),
-                    )
-                    await repo.upsert_summary(
-                        scope_type=scope_type,
-                        scope_id=scope_id,
-                        metric_key=metric_key,
-                        metric_value=new_value,
-                        period_start=event_date,
-                        period_end=event_date,
-                        calculated_at=event_dt,
-                    )
+            calculator = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                action_log_repository=ActionLogRepository(session),
+                dwell_time_repository=TaskDwellTimeRepository(session),
+                task_load_repository=UserTaskLoadRepository(session),
+                ktu_repository=KtuRepository(session),
+                redis_client=redis_client,
+            )
+            try:
+                async with session.begin():
+                    affected = await calculator.handle_event(payload, refresh_cache=False)
+            except ValueError as exc:
+                raise EventProcessingError(str(exc)) from exc
 
-            await session.commit()
+            if affected:
+                await calculator.refresh_cached_scopes(affected)
 
     processor.register_calculator("dwell_time", handle_dwell_time)
     processor.register_calculator("task_load", handle_task_load)
