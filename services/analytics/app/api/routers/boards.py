@@ -46,7 +46,6 @@ async def fetch_board_summary(
     engine = create_async_engine(db_url, pool_pre_ping=True)
     try:
         async with engine.connect() as conn:
-            summary_rows = []
             if period_start is None and period_end is None:
                 summary_rows = list(
                     (
@@ -57,7 +56,9 @@ async def fetch_board_summary(
                                 "AVG(metric_value) AS avg_val "
                                 "FROM analytics_summary "
                                 "WHERE scope_type = 'board' AND scope_id = :board_id "
-                                "AND period_start IS NULL AND period_end IS NULL "
+                                "AND period_start IS NOT NULL AND period_end IS NOT NULL "
+                                "AND period_start = period_end "
+                                "AND period_start NOT IN ('1970-01-01', '1970-01-02') "
                                 "GROUP BY metric_key"
                             ),
                             {"board_id": board_id},
@@ -66,7 +67,26 @@ async def fetch_board_summary(
                     .mappings()
                     .all()
                 )
-            if not summary_rows:
+                if not summary_rows:
+                    summary_rows = list(
+                        (
+                            await conn.execute(
+                                text(
+                                    "SELECT metric_key, "
+                                    "SUM(metric_value) AS sum_val, "
+                                    "AVG(metric_value) AS avg_val "
+                                    "FROM analytics_summary "
+                                    "WHERE scope_type = 'board' AND scope_id = :board_id "
+                                    "AND period_start IS NULL AND period_end IS NULL "
+                                    "GROUP BY metric_key"
+                                ),
+                                {"board_id": board_id},
+                            )
+                        )
+                        .mappings()
+                        .all()
+                    )
+            else:
                 summary_rows = list(
                     (
                         await conn.execute(
@@ -77,9 +97,10 @@ async def fetch_board_summary(
                                 "FROM analytics_summary "
                                 "WHERE scope_type = 'board' AND scope_id = :board_id "
                                 "AND period_start IS NOT NULL AND period_end IS NOT NULL "
+                                "AND period_start = period_end "
                                 "AND period_start NOT IN ('1970-01-01', '1970-01-02') "
-                                "AND (:start IS NULL OR period_end >= :start) "
-                                "AND (:end IS NULL OR period_start <= :end) "
+                                "AND (:start IS NULL OR period_start >= :start) "
+                                "AND (:end IS NULL OR period_end <= :end) "
                                 "GROUP BY metric_key"
                             ),
                             {"board_id": board_id, "start": period_start, "end": period_end},
@@ -88,7 +109,28 @@ async def fetch_board_summary(
                     .mappings()
                     .all()
                 )
-
+                if not summary_rows:
+                    summary_rows = list(
+                        (
+                            await conn.execute(
+                                text(
+                                    "SELECT metric_key, "
+                                    "SUM(metric_value) AS sum_val, "
+                                    "AVG(metric_value) AS avg_val "
+                                    "FROM analytics_summary "
+                                    "WHERE scope_type = 'board' AND scope_id = :board_id "
+                                    "AND ((:start IS NULL AND period_start IS NULL) "
+                                    "OR period_start = :start) "
+                                    "AND ((:end IS NULL AND period_end IS NULL) "
+                                    "OR period_end = :end) "
+                                    "GROUP BY metric_key"
+                                ),
+                                {"board_id": board_id, "start": period_start, "end": period_end},
+                            )
+                        )
+                        .mappings()
+                        .all()
+                    )
             action_rows = (
                 (
                     await conn.execute(

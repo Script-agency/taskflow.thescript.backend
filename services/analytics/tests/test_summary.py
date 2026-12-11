@@ -1358,3 +1358,296 @@ async def test_integration_api_summary_readers_consistent_with_signed_daily_delt
             )
             await cleanup.commit()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_integration_summary_persisted_all_time_and_range_idempotency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = 987_001
+    project_1 = 987_101
+    board_1 = 987_201
+    company_1 = 987_301
+    project_2 = 987_102
+    board_2 = 987_202
+    company_2 = 987_302
+    day_1 = dt.date(2031, 12, 7)
+    day_2 = dt.date(2031, 12, 8)
+    event_ids = [
+        "evt-persist-sync-1-create",
+        "evt-persist-sync-1-delete",
+        "evt-persist-range-2-create",
+    ]
+
+    monkeypatch.setenv("MYSQL_DSN", MYSQL_DSN)
+    monkeypatch.setenv("DATABASE_URL", MYSQL_DSN)
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    redis_client = RedisClient(redis_url=REDIS_URL, default_cache_ttl=120)
+    await redis_client.connect()
+
+    try:
+        processor = build_default_event_processor(engine, redis_client=redis_client)
+
+        async with session_factory() as session:
+            baseline_sys = (
+                await fetch_system_summary(session, period_start=None, period_end=None)
+            ).totalTasks
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[0],
+                "event_type": "task_created",
+                "task_id": 987_501,
+                "user_id": user_id,
+                "assignee_id": user_id,
+                "project_id": project_1,
+                "board_id": board_1,
+                "company_id": company_1,
+                "occurred_at": "2031-12-07T10:00:00Z",
+            }
+        )
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                redis_client=redis_client,
+            )
+            await calc.calculate_project_summary(project_1, use_cache=False, persist=True)
+            await calc.calculate_board_summary(board_1, use_cache=False, persist=True)
+            await calc.calculate_company_summary(company_1, use_cache=False, persist=True)
+            await calc.calculate_system_summary(use_cache=False, persist=True)
+            await session.commit()
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[1],
+                "event_type": "task_deleted",
+                "task_id": 987_501,
+                "user_id": user_id,
+                "assignee_id": user_id,
+                "project_id": project_1,
+                "board_id": board_1,
+                "company_id": company_1,
+                "occurred_at": "2031-12-08T10:00:00Z",
+            }
+        )
+
+        proj_1_api = await fetch_project_summary(project_1, None, None)
+        board_1_api = await fetch_board_summary(board_1, None, None)
+        assert (proj_1_api.totalTasks, proj_1_api.activeTasks) == (0, 0)
+        assert (board_1_api.totalTasks, board_1_api.activeTasks) == (0, 0)
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                redis_client=redis_client,
+            )
+            comp_1_api = await fetch_company_summary(
+                session,
+                company_id=company_1,
+                company_name="PersistCo",
+                members=[],
+                period_start=None,
+                period_end=None,
+            )
+            sys_api_after_delete = await fetch_system_summary(
+                session,
+                period_start=None,
+                period_end=None,
+            )
+            assert (comp_1_api.totalTasks, comp_1_api.activeTasks) == (0, 0)
+            assert sys_api_after_delete.totalTasks == baseline_sys
+
+            proj_1_calc = await calc.calculate_project_summary(project_1, use_cache=True)
+            assert (proj_1_calc.total_tasks, proj_1_calc.active_tasks) == (0, 0)
+
+            all_time_rows = await AnalyticsSummaryRepository(session).get_summary(
+                scope_type="project",
+                scope_id=project_1,
+                period_start=None,
+                period_end=None,
+            )
+            all_time_map = {row.metric_key: row.metric_value for row in all_time_rows}
+            assert all_time_map["total_tasks"] == Decimal("0.0000")
+            assert all_time_map["active_tasks"] == Decimal("0.0000")
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[2],
+                "event_type": "task_created",
+                "task_id": 987_502,
+                "user_id": user_id,
+                "assignee_id": user_id,
+                "project_id": project_2,
+                "board_id": board_2,
+                "company_id": company_2,
+                "occurred_at": "2031-12-07T12:00:00Z",
+            }
+        )
+
+        for _ in range(2):
+            async with session_factory() as session:
+                calc = SummaryCalculator(
+                    summary_repository=AnalyticsSummaryRepository(session),
+                    redis_client=redis_client,
+                )
+                proj_range = await calc.calculate_project_summary(
+                    project_2,
+                    period_start=day_1,
+                    period_end=day_2,
+                    use_cache=False,
+                    persist=True,
+                )
+                board_range = await calc.calculate_board_summary(
+                    board_2,
+                    period_start=day_1,
+                    period_end=day_2,
+                    use_cache=False,
+                    persist=True,
+                )
+                comp_range = await calc.calculate_company_summary(
+                    company_2,
+                    period_start=day_1,
+                    period_end=day_2,
+                    use_cache=False,
+                    persist=True,
+                )
+                sys_range = await calc.calculate_system_summary(
+                    period_start=day_1,
+                    period_end=day_2,
+                    use_cache=False,
+                    persist=True,
+                )
+                await session.commit()
+
+                assert proj_range.total_tasks == 1
+                assert board_range.total_tasks == 1
+                assert comp_range.total_tasks == 1
+                assert sys_range.total_tasks == 1
+
+                proj_all_calc = await calc.calculate_project_summary(project_2, use_cache=False)
+                board_all_calc = await calc.calculate_board_summary(board_2, use_cache=False)
+                comp_all_calc = await calc.calculate_company_summary(company_2, use_cache=False)
+                sys_all_calc = await calc.calculate_system_summary(use_cache=False)
+                assert proj_all_calc.total_tasks == 1
+                assert board_all_calc.total_tasks == 1
+                assert comp_all_calc.total_tasks == 1
+                assert sys_all_calc.total_tasks == baseline_sys + 1
+
+            proj_range_api = await fetch_project_summary(project_2, day_1, day_2)
+            proj_all_api = await fetch_project_summary(project_2, None, None)
+            board_range_api = await fetch_board_summary(board_2, day_1, day_2)
+            board_all_api = await fetch_board_summary(board_2, None, None)
+            assert proj_range_api.totalTasks == 1
+            assert proj_all_api.totalTasks == 1
+            assert board_range_api.totalTasks == 1
+            assert board_all_api.totalTasks == 1
+
+            async with session_factory() as session:
+                comp_range_api = await fetch_company_summary(
+                    session,
+                    company_id=company_2,
+                    company_name="RangeCo",
+                    members=[],
+                    period_start=day_1,
+                    period_end=day_2,
+                )
+                comp_all_api = await fetch_company_summary(
+                    session,
+                    company_id=company_2,
+                    company_name="RangeCo",
+                    members=[],
+                    period_start=None,
+                    period_end=None,
+                )
+                sys_range_api = await fetch_system_summary(
+                    session,
+                    period_start=day_1,
+                    period_end=day_2,
+                )
+                sys_all_api = await fetch_system_summary(
+                    session,
+                    period_start=None,
+                    period_end=None,
+                )
+                assert comp_range_api.totalTasks == 1
+                assert comp_all_api.totalTasks == 1
+                assert sys_range_api.totalTasks == 1
+                assert sys_all_api.totalTasks == baseline_sys + 1
+    finally:
+        for scope_type, scope_id in (
+            ("user", user_id),
+            ("project", project_1),
+            ("board", board_1),
+            ("company", company_1),
+            ("project", project_2),
+            ("board", board_2),
+            ("company", company_2),
+            ("system", 0),
+        ):
+            await redis_client.invalidate_by_pattern(f"analytics:summary:{scope_type}:{scope_id}:*")
+        await redis_client.close()
+
+        task_load_keys = [_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        summary_keys = [_summary_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(TaskDwellTimeModel).where(
+                    TaskDwellTimeModel.project_id.in_([project_1, project_2])
+                )
+            )
+            await cleanup.execute(
+                delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id == user_id)
+            )
+            await cleanup.execute(
+                delete(KtuRecordModel).where(KtuRecordModel.project_id.in_([project_1, project_2]))
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    (
+                        (AnalyticsSummaryModel.scope_type == "project")
+                        & AnalyticsSummaryModel.scope_id.in_([project_1, project_2])
+                    )
+                    | (
+                        (AnalyticsSummaryModel.scope_type == "board")
+                        & AnalyticsSummaryModel.scope_id.in_([board_1, board_2])
+                    )
+                    | (
+                        (AnalyticsSummaryModel.scope_type == "company")
+                        & AnalyticsSummaryModel.scope_id.in_([company_1, company_2])
+                    )
+                    | (
+                        (AnalyticsSummaryModel.scope_type == "user")
+                        & (AnalyticsSummaryModel.scope_id == user_id)
+                    )
+                    | (
+                        (AnalyticsSummaryModel.scope_type == "system")
+                        & (AnalyticsSummaryModel.scope_id == 0)
+                        & (
+                            AnalyticsSummaryModel.period_start.in_([day_1, day_2])
+                            | (
+                                AnalyticsSummaryModel.period_start.is_(None)
+                                & AnalyticsSummaryModel.period_end.is_(None)
+                            )
+                        )
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.period_end == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(task_load_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _SUMMARY_DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.period_end == _SUMMARY_DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(summary_keys))
+                    )
+                )
+            )
+            await cleanup.commit()
+        await engine.dispose()
