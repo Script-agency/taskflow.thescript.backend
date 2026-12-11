@@ -10,12 +10,13 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal
 
-from sqlalchemy import delete
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.infrastructure.db import AnalyticsSummaryModel, UserTaskLoadModel
+from app.infrastructure.db import UserTaskLoadModel
 from app.infrastructure.php_client import PHPClient
 from app.infrastructure.repositories import (
     AnalyticsSummaryRepository,
+    ScopeType,
     UserTaskLoadRepository,
 )
 
@@ -454,6 +455,78 @@ class TaskLoadCalculator:
             raise RuntimeError("summary_repository is required for membership metrics")
         return self._summary_repository
 
+    def _get_async_session(self) -> AsyncSession | None:
+        repo_session = getattr(self._repository, "_session", None)
+        if isinstance(repo_session, AsyncSession):
+            return repo_session
+        summary_session = getattr(self._summary_repository, "_session", None)
+        if isinstance(summary_session, AsyncSession):
+            return summary_session
+        return None
+
+    async def _upsert_daily_load(
+        self,
+        *,
+        user_id: int,
+        project_id: int | None,
+        date: dt.date,
+        total_tasks: int,
+        active_tasks: int,
+        completed_tasks: int,
+    ) -> UserTaskLoadModel:
+        if isinstance(self._repository, UserTaskLoadRepository):
+            return await self._repository.upsert_daily_load(
+                user_id=user_id,
+                project_id=project_id,
+                date=date,
+                total_tasks=total_tasks,
+                active_tasks=active_tasks,
+                completed_tasks=completed_tasks,
+                commit=False,
+            )
+        return await self._repository.upsert_daily_load(
+            user_id=user_id,
+            project_id=project_id,
+            date=date,
+            total_tasks=total_tasks,
+            active_tasks=active_tasks,
+            completed_tasks=completed_tasks,
+        )
+
+    async def _upsert_summary(
+        self,
+        summary_repo: AnalyticsSummaryRepository,
+        *,
+        scope_type: ScopeType,
+        scope_id: int,
+        metric_key: str,
+        metric_value: Decimal,
+        period_start: dt.date | None,
+        period_end: dt.date | None,
+        calculated_at: dt.datetime,
+    ) -> None:
+        if isinstance(summary_repo, AnalyticsSummaryRepository):
+            await summary_repo.upsert_summary(
+                scope_type=scope_type,
+                scope_id=scope_id,
+                metric_key=metric_key,
+                metric_value=metric_value,
+                period_start=period_start,
+                period_end=period_end,
+                calculated_at=calculated_at,
+                commit=False,
+            )
+            return
+        await summary_repo.upsert_summary(
+            scope_type=scope_type,
+            scope_id=scope_id,
+            metric_key=metric_key,
+            metric_value=metric_value,
+            period_start=period_start,
+            period_end=period_end,
+            calculated_at=calculated_at,
+        )
+
     async def _apply_slice_delta(
         self,
         *,
@@ -480,7 +553,7 @@ class TaskLoadCalculator:
         raw_total = max(base_total + total_delta, 0)
         new_total = max(raw_total, new_active + new_completed)
 
-        return await self._repository.upsert_daily_load(
+        return await self._upsert_daily_load(
             user_id=user_id,
             project_id=project_id,
             date=event_date,
@@ -727,7 +800,8 @@ class TaskLoadCalculator:
         existing_map[f"{_PREFIX_PROJECT_MEMBER}{project_id}"] = membership_val
         existing_map[f"{_PREFIX_PROJECT_BOARDS}{project_id}"] = resolved_boards
 
-        await summary_repo.upsert_summary(
+        await self._upsert_summary(
+            summary_repo,
             scope_type="user",
             scope_id=user_id,
             metric_key=f"{_PREFIX_PROJECT_MEMBER}{project_id}",
@@ -736,7 +810,8 @@ class TaskLoadCalculator:
             period_end=None,
             calculated_at=event_dt,
         )
-        await summary_repo.upsert_summary(
+        await self._upsert_summary(
+            summary_repo,
             scope_type="user",
             scope_id=user_id,
             metric_key=f"{_PREFIX_PROJECT_BOARDS}{project_id}",
@@ -773,7 +848,8 @@ class TaskLoadCalculator:
         existing_map[f"{_PREFIX_PROJECT_MEMBER}{project_id}"] = 0
         existing_map[f"{_PREFIX_PROJECT_BOARDS}{project_id}"] = 0
 
-        await summary_repo.upsert_summary(
+        await self._upsert_summary(
+            summary_repo,
             scope_type="user",
             scope_id=user_id,
             metric_key=f"{_PREFIX_PROJECT_MEMBER}{project_id}",
@@ -782,7 +858,8 @@ class TaskLoadCalculator:
             period_end=None,
             calculated_at=event_dt,
         )
-        await summary_repo.upsert_summary(
+        await self._upsert_summary(
+            summary_repo,
             scope_type="user",
             scope_id=user_id,
             metric_key=f"{_PREFIX_PROJECT_BOARDS}{project_id}",
@@ -835,7 +912,8 @@ class TaskLoadCalculator:
         for key, value in list(existing_map.items()):
             if key.startswith(company_prefix) and key != target_key and value > 0:
                 existing_map[key] = 0
-                await summary_repo.upsert_summary(
+                await self._upsert_summary(
+                    summary_repo,
                     scope_type="user",
                     scope_id=user_id,
                     metric_key=key,
@@ -846,7 +924,8 @@ class TaskLoadCalculator:
                 )
 
         existing_map[target_key] = 1
-        await summary_repo.upsert_summary(
+        await self._upsert_summary(
+            summary_repo,
             scope_type="user",
             scope_id=user_id,
             metric_key=target_key,
@@ -885,7 +964,8 @@ class TaskLoadCalculator:
         for key, value in list(existing_map.items()):
             if key.startswith(company_prefix) and value > 0:
                 existing_map[key] = 0
-                await summary_repo.upsert_summary(
+                await self._upsert_summary(
+                    summary_repo,
                     scope_type="user",
                     scope_id=user_id,
                     metric_key=key,
@@ -922,7 +1002,8 @@ class TaskLoadCalculator:
         if self._summary_repository is None:
             return
         metric_key, bucket_id = _dedup_key_and_bucket(event_id)
-        await self._summary_repository.upsert_summary(
+        await self._upsert_summary(
+            self._summary_repository,
             scope_type="system",
             scope_id=bucket_id,
             metric_key=metric_key,
@@ -932,31 +1013,17 @@ class TaskLoadCalculator:
             calculated_at=occurred_at,
         )
 
-    async def _clear_event_marker(self, event_id: str) -> None:
-        if self._summary_repository is None:
-            return
-        metric_key, bucket_id = _dedup_key_and_bucket(event_id)
-        session = getattr(self._summary_repository, "_session", None)
-        if session is not None:
-            await session.execute(
-                delete(AnalyticsSummaryModel).where(
-                    AnalyticsSummaryModel.scope_type == "system",
-                    AnalyticsSummaryModel.scope_id == bucket_id,
-                    AnalyticsSummaryModel.metric_key == metric_key,
-                    AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE,
-                    AnalyticsSummaryModel.period_end == _DEDUP_MARKER_DATE,
-                )
-            )
-            await session.commit()
-
-    async def handle_event(self, payload: Mapping[str, Any]) -> None:
-        raw_metadata = payload.get("metadata")
-        metadata: Mapping[str, Any] | None = (
-            raw_metadata if isinstance(raw_metadata, Mapping) else None
-        )
-        event_id = _extract_event_id(payload, metadata=metadata)
+    async def _handle_event_in_transaction(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        event_id: str | None,
+        metadata: Mapping[str, Any] | None,
+    ) -> None:
         if event_id is not None and await self._is_event_processed(event_id):
             return
+
+        await self._handle_event_body(payload)
 
         if event_id is not None:
             event_dt = _extract_event_timestamp(
@@ -964,12 +1031,28 @@ class TaskLoadCalculator:
             )
             await self._mark_event_processed(event_id, event_dt)
 
-        try:
-            await self._handle_event_body(payload)
-        except Exception:
-            if event_id is not None:
-                await self._clear_event_marker(event_id)
-            raise
+    async def handle_event(self, payload: Mapping[str, Any]) -> None:
+        raw_metadata = payload.get("metadata")
+        metadata: Mapping[str, Any] | None = (
+            raw_metadata if isinstance(raw_metadata, Mapping) else None
+        )
+        event_id = _extract_event_id(payload, metadata=metadata)
+
+        session = self._get_async_session()
+        if session is not None:
+            async with session.begin_nested():
+                await self._handle_event_in_transaction(
+                    payload,
+                    event_id=event_id,
+                    metadata=metadata,
+                )
+            return
+
+        await self._handle_event_in_transaction(
+            payload,
+            event_id=event_id,
+            metadata=metadata,
+        )
 
     async def _handle_event_body(self, payload: Mapping[str, Any]) -> None:
         raw_event = payload.get("event_type") or payload.get("action_type") or payload.get("event")
@@ -1723,7 +1806,8 @@ class TaskLoadCalculator:
         calculated_at: dt.datetime,
     ) -> UserProjectLoadDto:
         dto = self._build_project_load_dto(user_id=user_id, metric_map=metric_map)
-        await summary_repo.upsert_summary(
+        await self._upsert_summary(
+            summary_repo,
             scope_type="user",
             scope_id=user_id,
             metric_key=_METRIC_ACTIVE_PROJECTS,
@@ -1732,7 +1816,8 @@ class TaskLoadCalculator:
             period_end=None,
             calculated_at=calculated_at,
         )
-        await summary_repo.upsert_summary(
+        await self._upsert_summary(
+            summary_repo,
             scope_type="user",
             scope_id=user_id,
             metric_key=_METRIC_ACCESSIBLE_BOARDS,
@@ -1753,7 +1838,8 @@ class TaskLoadCalculator:
     ) -> UserCompanyMembershipDto:
         dto = self._build_company_membership_dto(user_id=user_id, metric_map=metric_map)
 
-        await summary_repo.upsert_summary(
+        await self._upsert_summary(
+            summary_repo,
             scope_type="user",
             scope_id=user_id,
             metric_key=_METRIC_COMPANIES_COUNT,
@@ -1769,7 +1855,8 @@ class TaskLoadCalculator:
                 all_roles.add(key[len(_PREFIX_COMPANY_ROLE) :])
 
         for role in sorted(all_roles):
-            await summary_repo.upsert_summary(
+            await self._upsert_summary(
+                summary_repo,
                 scope_type="user",
                 scope_id=user_id,
                 metric_key=f"{_PREFIX_COMPANY_ROLE}{role}",

@@ -828,7 +828,9 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
 
 
 @pytest.mark.asyncio
-async def test_integration_interruption_before_marker_and_message_id_dedup_in_mysql() -> None:
+async def test_integration_interruption_before_marker_and_message_id_dedup_in_mysql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     user_interrupted = 982_050
     user_stream = 982_051
     project_id = 982_150
@@ -868,20 +870,25 @@ async def test_integration_interruption_before_marker_and_message_id_dedup_in_my
             "project_id": project_id,
             "occurred_at": "2031-09-11T09:00:00Z",
         }
-        async with session_factory() as session:
-            calc = TaskLoadCalculator(
-                repository=UserTaskLoadRepository(session),
-                summary_repository=AnalyticsSummaryRepository(session),
-            )
-            await calc._mark_event_processed(
-                interrupted_event_id,
-                dt.datetime(2031, 9, 11, 9, 0, 0),
-            )
-            await session.commit()
+
+        original_mark = TaskLoadCalculator._mark_event_processed
+        fail_once = {"triggered": False}
+
+        async def _fail_before_marker(
+            self: TaskLoadCalculator,
+            event_id: str,
+            occurred_at: dt.datetime,
+        ) -> None:
+            if event_id == interrupted_event_id and not fail_once["triggered"]:
+                fail_once["triggered"] = True
+                raise RuntimeError("Simulated interruption before saving dedup marker")
+            await original_mark(self, event_id, occurred_at)
+
+        monkeypatch.setattr(TaskLoadCalculator, "_mark_event_processed", _fail_before_marker)
 
         processor = build_default_event_processor(engine)
-        await processor.process_event(interrupted_payload)
-        await processor.process_event(interrupted_payload)
+        with pytest.raises(RuntimeError, match="Simulated interruption before saving dedup marker"):
+            await processor.process_event(interrupted_payload)
 
         async with session_factory() as session:
             stmt = select(UserTaskLoadModel).where(
@@ -890,6 +897,11 @@ async def test_integration_interruption_before_marker_and_message_id_dedup_in_my
             )
             result = await session.execute(stmt)
             assert list(result.scalars().all()) == []
+
+        await processor.process_event(interrupted_payload)
+        await processor.process_event(interrupted_payload)
+        assert await _snapshot(user_interrupted, project_id) == (1, 1, 0)
+        assert await _snapshot(user_interrupted, None) == (1, 1, 0)
 
         payload_without_event_id = {
             "event_type": "task_created",
@@ -914,25 +926,6 @@ async def test_integration_interruption_before_marker_and_message_id_dedup_in_my
         )
         await worker._process_and_ack(stream_event)
         await worker._process_and_ack(stream_event)
-        assert await _snapshot(user_stream, project_id) == (1, 1, 0)
-        assert await _snapshot(user_stream, None) == (1, 1, 0)
-
-        stream_dedup_key = _dedup_key_and_bucket(stream_message_id)[0]
-        async with session_factory() as cleanup:
-            await cleanup.execute(
-                delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id == user_stream)
-            )
-            await cleanup.execute(
-                delete(AnalyticsSummaryModel).where(
-                    AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE,
-                    AnalyticsSummaryModel.period_end == _DEDUP_MARKER_DATE,
-                    AnalyticsSummaryModel.metric_key == stream_dedup_key,
-                )
-            )
-            await cleanup.commit()
-
-        await processor.process_event(payload_without_event_id, message_id=stream_message_id)
-        await processor.process_event(payload_without_event_id, message_id=stream_message_id)
         assert await _snapshot(user_stream, project_id) == (1, 1, 0)
         assert await _snapshot(user_stream, None) == (1, 1, 0)
     finally:

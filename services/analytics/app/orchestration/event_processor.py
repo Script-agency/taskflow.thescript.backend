@@ -298,11 +298,10 @@ def build_default_event_processor(
                     php_client=resolved_php_client,
                 )
                 try:
-                    await calculator.handle_event(payload)
+                    async with session.begin():
+                        await calculator.handle_event(payload)
                 except (ValueError, PHPClientError) as exc:
-                    await session.rollback()
                     raise EventProcessingError(str(exc)) from exc
-                await session.commit()
         finally:
             if owned_php_client is not None:
                 await owned_php_client.close()
