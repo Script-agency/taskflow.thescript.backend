@@ -91,9 +91,9 @@ def get_current_analytics_date() -> date:
         return datetime.now(UTC).date()
     try:
         return datetime.now(ZoneInfo(tz_name)).date()
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError):
         logger.warning(
-            "Unknown or unavailable ANALYTICS_TIMEZONE '%s', falling back to local date",
+            "Invalid or unavailable ANALYTICS_TIMEZONE '%s', falling back to local date",
             tz_name,
         )
         return date.today()
@@ -101,6 +101,8 @@ def get_current_analytics_date() -> date:
 
 def check_period_bounds(period_start: date | None, period_end: date | None) -> None:
     """Проверяет границы периода и выбрасывает ValueError при нарушении."""
+    if period_start is None and period_end is None:
+        return
     today = get_current_analytics_date()
     if period_start is not None and period_start > today:
         raise ValueError("periodStart cannot be in the future")
