@@ -3,6 +3,7 @@ from __future__ import annotations
 import calendar
 import datetime as dt
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -10,7 +11,10 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.calculators.task_load import TaskLoadCalculator
+from app.config import settings
 from app.infrastructure.db import TaskDwellTimeModel
+from app.infrastructure.php_client import PHPClient, PHPClientError
 from app.infrastructure.repositories import (
     AnalyticsSummaryRepository,
     KtuRepository,
@@ -30,22 +34,29 @@ EVENT_CALCULATOR_ROUTES: dict[str, tuple[str, ...]] = {
     "task_completed": ("dwell_time", "task_load", "ktu", "summary"),
     "task_reopened": ("dwell_time", "task_load", "ktu", "summary"),
     "task_deleted": ("task_load", "summary"),
+    "task_restored": ("task_load", "summary"),
     "task_assigned": ("task_load", "summary"),
+    "task_reassigned": ("task_load", "summary"),
+    "project_member_added": ("task_load", "summary"),
+    "project_member_removed": ("task_load", "summary"),
+    "company_member_added": ("task_load", "summary"),
+    "company_member_removed": ("task_load", "summary"),
+    "company_member_role_updated": ("task_load", "summary"),
     "comment_added": ("ktu", "summary"),
     "rebuild_requested": ("dwell_time", "task_load", "ktu", "summary"),
 }
 
 
 class EventProcessingError(RuntimeError):
-    """Base error raised when an event cannot be processed."""
+    pass
 
 
 class UnroutableEventError(EventProcessingError):
-    """Raised when an event has no valid event_type or configured route."""
+    pass
 
 
 class HandlerNotRegisteredError(EventProcessingError):
-    """Raised when one or more target calculators are not registered."""
+    pass
 
 
 class EventProcessor:
@@ -64,7 +75,12 @@ class EventProcessor:
     def registered_calculators(self) -> tuple[str, ...]:
         return tuple(self._calculators.keys())
 
-    async def process_event(self, payload: dict[str, Any]) -> list[str]:
+    async def process_event(
+        self,
+        payload: dict[str, Any],
+        *,
+        message_id: str | None = None,
+    ) -> list[str]:
         if payload.get("__invalid_json__"):
             logger.warning("Skipping invalid JSON event: %s", payload.get("raw"))
             return []
@@ -83,10 +99,18 @@ class EventProcessor:
                 f"Calculators {missing} are not registered for event_type={event_type}"
             )
 
+        effective_payload = dict(payload)
+        if (
+            message_id
+            and not effective_payload.get("event_id")
+            and not effective_payload.get("message_id")
+        ):
+            effective_payload["message_id"] = message_id
+
         executed: list[str] = []
         for calc_name in target_calculators:
             handler = self._calculators[calc_name]
-            await handler(payload)
+            await handler(effective_payload)
             executed.append(calc_name)
 
         return executed
@@ -162,8 +186,17 @@ def _get_date(payload: dict[str, Any], *keys: str) -> dt.date | None:
     return None
 
 
-def build_default_event_processor(db_engine: AsyncEngine) -> EventProcessor:
-    """Create EventProcessor wired with all 4 calculators using PY-06 repositories."""
+def _get_php_api_verify_ssl() -> bool:
+    raw = os.getenv("PHP_API_VERIFY_SSL")
+    if raw is None:
+        return settings.php_api_verify_ssl
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def build_default_event_processor(
+    db_engine: AsyncEngine,
+    php_client: PHPClient | None = None,
+) -> EventProcessor:
     session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
         bind=db_engine,
         class_=AsyncSession,
@@ -248,64 +281,30 @@ def build_default_event_processor(db_engine: AsyncEngine) -> EventProcessor:
             await session.commit()
 
     async def handle_task_load(payload: dict[str, Any]) -> None:
-        event_type = str(payload.get("event_type") or payload.get("event") or "")
-        user_id = _get_int(payload, "assignee_id", "assigneeId", "user_id", "userId")
-        if event_type == "rebuild_requested" and user_id is None:
-            return
-        if user_id is None:
-            raise EventProcessingError("task_load handler requires assignee_id or user_id")
-
-        project_id = _get_int(payload, "project_id", "projectId")
-        event_date = _get_event_datetime(payload).date()
-
-        async def _update_slice(
-            repo: UserTaskLoadRepository,
-            target_project_id: int | None,
-        ) -> None:
-            existing_rows = await repo.get_dynamics(
-                user_id=user_id,
-                project_id=target_project_id,
-                period_start=event_date,
-                period_end=event_date,
+        owned_php_client: PHPClient | None = None
+        resolved_php_client = php_client
+        if resolved_php_client is None:
+            owned_php_client = PHPClient(
+                base_url=os.getenv("PHP_API_URL", settings.php_api_url),
+                verify_ssl=_get_php_api_verify_ssl(),
             )
-            current = existing_rows[0] if existing_rows else None
-            total = current.total_tasks if current is not None else 0
-            active = current.active_tasks if current is not None else 0
-            completed = current.completed_tasks if current is not None else 0
+            resolved_php_client = owned_php_client
 
-            if event_type in {"task_created", "task_assigned"}:
-                total += 1
-                active += 1
-            elif event_type == "task_completed":
-                total = max(total, active + completed, 1)
-                active = max(active - 1, 0)
-                completed += 1
-            elif event_type == "task_reopened":
-                total = max(total, 1)
-                active += 1
-                completed = max(completed - 1, 0)
-            elif event_type == "task_deleted":
-                total = max(total - 1, 0)
-                active = max(active - 1, 0)
-            elif current is None:
-                total = 1
-                active = 1
-
-            await repo.upsert_daily_load(
-                user_id=user_id,
-                project_id=target_project_id,
-                date=event_date,
-                total_tasks=total,
-                active_tasks=active,
-                completed_tasks=completed,
-            )
-
-        async with session_factory() as session:
-            repo = UserTaskLoadRepository(session)
-            await _update_slice(repo, project_id)
-            if project_id is not None:
-                await _update_slice(repo, None)
-            await session.commit()
+        try:
+            async with session_factory() as session:
+                calculator = TaskLoadCalculator(
+                    repository=UserTaskLoadRepository(session),
+                    summary_repository=AnalyticsSummaryRepository(session),
+                    php_client=resolved_php_client,
+                )
+                try:
+                    async with session.begin():
+                        await calculator.handle_event(payload)
+                except (ValueError, PHPClientError) as exc:
+                    raise EventProcessingError(str(exc)) from exc
+        finally:
+            if owned_php_client is not None:
+                await owned_php_client.close()
 
     async def handle_ktu(payload: dict[str, Any]) -> None:
         event_type = str(payload.get("event_type") or payload.get("event") or "")
@@ -411,6 +410,8 @@ def build_default_event_processor(db_engine: AsyncEngine) -> EventProcessor:
             deltas["completed_tasks"] = Decimal("-1")
         elif event_type == "task_deleted":
             deltas["active_tasks"] = Decimal("-1")
+        elif event_type == "task_restored":
+            deltas["active_tasks"] = Decimal("1")
 
         async with session_factory() as session:
             repo = AnalyticsSummaryRepository(session)

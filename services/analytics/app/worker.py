@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import settings
+from app.infrastructure.php_client import PHPClient
 from app.infrastructure.redis_client import RedisClient, RedisUnavailableError, StreamEvent
 from app.orchestration.event_processor import (
     EventProcessingError,
@@ -102,7 +103,10 @@ class AnalyticsWorker:
             await self._redis.ack_event(event.message_id)
             return False
 
-        executed = await self._processor.process_event(event.payload)
+        executed = await self._processor.process_event(
+            event.payload,
+            message_id=event.message_id,
+        )
         if not executed:
             raise EventProcessingError(
                 f"No handlers executed for stream message {event.message_id}"
@@ -146,8 +150,14 @@ class AnalyticsWorker:
                         if self._stop_event.is_set():
                             break
 
-                except (RedisUnavailableError, SQLAlchemyError, OSError) as exc:
-                    logger.error("Backend error (%s). Retrying in %.1fs", exc, backoff)
+                except (
+                    RedisUnavailableError,
+                    SQLAlchemyError,
+                    EventProcessingError,
+                    ValueError,
+                    OSError,
+                ) as exc:
+                    logger.error("Event processing error (%s). Retrying in %.1fs", exc, backoff)
                     await self._sleep_or_stop(backoff)
                     backoff = min(backoff * 2, self._max_backoff)
                 except Exception as exc:  # noqa: BLE001
@@ -163,13 +173,23 @@ class AnalyticsWorker:
 async def main() -> None:
     redis_url = os.getenv("REDIS_URL", settings.redis_url)
     mysql_dsn = os.getenv("MYSQL_DSN", settings.mysql_dsn)
+    php_api_url = os.getenv("PHP_API_URL", settings.php_api_url)
+    raw_verify_ssl = os.getenv("PHP_API_VERIFY_SSL")
+    php_verify_ssl = (
+        settings.php_api_verify_ssl
+        if raw_verify_ssl is None
+        else raw_verify_ssl.strip().lower() in {"1", "true", "yes", "on"}
+    )
     engine = create_async_engine(mysql_dsn, pool_pre_ping=True)
     redis_client = RedisClient(redis_url=redis_url)
-    processor = build_default_event_processor(engine)
+    php_client = PHPClient(base_url=php_api_url, verify_ssl=php_verify_ssl)
+    await php_client.connect()
+    processor = build_default_event_processor(engine, php_client=php_client)
     worker = AnalyticsWorker(redis_client=redis_client, event_processor=processor)
     try:
         await worker.run()
     finally:
+        await php_client.close()
         await engine.dispose()
 
 

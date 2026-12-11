@@ -554,6 +554,7 @@ class UserTaskLoadRepository:
         total_tasks: int,
         active_tasks: int,
         completed_tasks: int,
+        commit: bool = True,
     ) -> UserTaskLoadModel:
         """Идемпотентно создаёт или обновляет дневной срез нагрузки пользователя.
 
@@ -577,7 +578,10 @@ class UserTaskLoadRepository:
                     existing.total_tasks = total_tasks
                     existing.active_tasks = active_tasks
                     existing.completed_tasks = completed_tasks
-                    await self._session.commit()
+                    if commit:
+                        await self._session.commit()
+                    else:
+                        await self._session.flush()
                     return existing
 
                 record = UserTaskLoadModel(
@@ -589,7 +593,10 @@ class UserTaskLoadRepository:
                     completed_tasks=completed_tasks,
                 )
                 self._session.add(record)
-                await self._session.commit()
+                if commit:
+                    await self._session.commit()
+                else:
+                    await self._session.flush()
                 return record
 
         insert_stmt = mysql_insert(UserTaskLoadModel).values(
@@ -831,6 +838,7 @@ class AnalyticsSummaryRepository:
         period_start: dt.date | None,
         period_end: dt.date | None,
         calculated_at: dt.datetime,
+        commit: bool = True,
     ) -> AnalyticsSummaryModel:
         """Идемпотентно создаёт или обновляет сводную метрику.
 
@@ -867,7 +875,10 @@ class AnalyticsSummaryRepository:
                 if existing is not None:
                     existing.metric_value = metric_value
                     existing.calculated_at = normalized_calc
-                    await self._session.commit()
+                    if commit:
+                        await self._session.commit()
+                    else:
+                        await self._session.flush()
                     return existing
 
                 record = AnalyticsSummaryModel(
@@ -880,7 +891,10 @@ class AnalyticsSummaryRepository:
                     calculated_at=normalized_calc,
                 )
                 self._session.add(record)
-                await self._session.commit()
+                if commit:
+                    await self._session.commit()
+                else:
+                    await self._session.flush()
                 return record
 
         insert_stmt = mysql_insert(AnalyticsSummaryModel).values(
