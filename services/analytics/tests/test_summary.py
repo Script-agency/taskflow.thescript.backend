@@ -5,6 +5,7 @@ import datetime as dt
 import os
 import uuid
 from decimal import Decimal
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -41,6 +42,7 @@ from app.infrastructure.db import (
     TaskDwellTimeModel,
     UserTaskLoadModel,
 )
+from app.infrastructure.php_client import PHPClientError
 from app.infrastructure.redis_client import RedisClient, RedisUnavailableError, StreamEvent
 from app.infrastructure.repositories import (
     ActionLogRepository,
@@ -2227,6 +2229,368 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
                     | (
                         (AnalyticsSummaryModel.period_start == _TASK_STATE_MARKER_DATE)
                         & (AnalyticsSummaryModel.scope_id.in_(task_ids))
+                    )
+                )
+            )
+            await cleanup.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_integration_summary_task_moved_php_error_retry_and_worker_ack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = f"test:summary:php-retry:{uuid.uuid4().hex}"
+    group = "test-summary-php-retry-group"
+    user_id = 995_001
+    project_id = 995_101
+    board_id = 995_201
+    company_id = 995_301
+    task_id = 995_401
+    direct_task_id = 995_402
+    event_day = dt.date(2031, 12, 15)
+    create_event_id = "evt-php-retry-create"
+    move_event_id = "evt-php-retry-move"
+    direct_create_id = "evt-php-retry-direct-create"
+    direct_move_id = "evt-php-retry-direct-move"
+    event_ids = [create_event_id, move_event_id, direct_create_id, direct_move_id]
+
+    monkeypatch.setenv("MYSQL_DSN", MYSQL_DSN)
+    monkeypatch.setenv("DATABASE_URL", MYSQL_DSN)
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    seed_client = RedisClient(REDIS_URL, stream_name=stream, consumer_group=group)
+    worker_client_1 = RedisClient(REDIS_URL, stream_name=stream, consumer_group=group)
+    worker_client_2 = RedisClient(REDIS_URL, stream_name=stream, consumer_group=group)
+    cache_client = RedisClient(redis_url=REDIS_URL, default_cache_ttl=120)
+
+    php_available = False
+    failed_once = asyncio.Event()
+
+    async def get_board_columns_side_effect(
+        _board_id: int,
+        token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not php_available:
+            failed_once.set()
+            raise PHPClientError("PHP API temporarily unavailable")
+        return [
+            {"id": 10, "name": "To Do", "isFinal": False},
+            {"id": 99, "name": "Done", "isFinal": True},
+        ]
+
+    php_mock = AsyncMock()
+    php_mock.get_board_columns.side_effect = get_board_columns_side_effect
+
+    worker_1: AnalyticsWorker | None = None
+    worker_2: AnalyticsWorker | None = None
+    worker_task_1: asyncio.Task[None] | None = None
+    worker_task_2: asyncio.Task[None] | None = None
+
+    await seed_client.connect()
+    await cache_client.connect()
+
+    try:
+        await seed_client.ensure_consumer_group()
+        processor = build_default_event_processor(
+            engine,
+            php_client=php_mock,
+            redis_client=cache_client,
+        )
+
+        create_event = {
+            "event_id": create_event_id,
+            "event_type": "task_created",
+            "task_id": task_id,
+            "user_id": user_id,
+            "assignee_id": user_id,
+            "project_id": project_id,
+            "board_id": board_id,
+            "company_id": company_id,
+            "column_id": 10,
+            "occurred_at": "2031-12-15T09:00:00Z",
+        }
+        move_event = {
+            "event_id": move_event_id,
+            "event_type": "task_moved",
+            "task_id": task_id,
+            "user_id": user_id,
+            "assignee_id": user_id,
+            "project_id": project_id,
+            "board_id": board_id,
+            "company_id": company_id,
+            "old_column_id": 10,
+            "new_column_id": 99,
+            "occurred_at": "2031-12-15T10:00:00Z",
+        }
+
+        await seed_client.publish_event(create_event)
+
+        worker_1 = AnalyticsWorker(
+            redis_client=worker_client_1,
+            event_processor=processor,
+            consumer_name="php-retry-worker-1",
+            batch_size=10,
+            block_ms=50,
+            reclaim_idle_ms=60_000,
+            base_backoff=0.05,
+            max_backoff=0.05,
+        )
+        worker_task_1 = asyncio.create_task(worker_1.run())
+
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while asyncio.get_running_loop().time() < deadline:
+            groups = await seed_client._get_client().xinfo_groups(stream)
+            g = next((item for item in groups if item["name"] == group), None)
+            if g is not None and (g.get("entries-read") or 0) >= 1 and g["pending"] == 0:
+                break
+            await asyncio.sleep(0.05)
+
+        await seed_client.publish_event(move_event)
+        await asyncio.wait_for(failed_once.wait(), timeout=5.0)
+        await asyncio.sleep(0.05)
+
+        worker_1.request_shutdown()
+        await asyncio.wait_for(worker_task_1, timeout=5.0)
+        worker_task_1 = None
+
+        pending_before_recovery = await seed_client._get_client().xpending(stream, group)
+        assert pending_before_recovery["pending"] == 1
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                redis_client=cache_client,
+            )
+            proj_before = await calc.calculate_project_summary(project_id, use_cache=False)
+            assert proj_before.total_tasks == 1
+            assert proj_before.active_tasks == 1
+            assert proj_before.completed_tasks == 0
+            assert proj_before.conversion_rate == 0.0
+            assert proj_before.total_actions == 1
+
+            loads_before = await UserTaskLoadRepository(session).get_dynamics(
+                user_id=user_id,
+                project_id=project_id,
+                period_start=event_day,
+                period_end=event_day,
+            )
+            assert len(loads_before) == 1
+            assert (
+                loads_before[0].total_tasks,
+                loads_before[0].active_tasks,
+                loads_before[0].completed_tasks,
+            ) == (1, 1, 0)
+
+            move_summary_key, move_summary_bucket = _summary_dedup_key_and_bucket(move_event_id)
+            summary_markers = await AnalyticsSummaryRepository(session).get_summary(
+                scope_type="system",
+                scope_id=move_summary_bucket,
+                period_start=_SUMMARY_DEDUP_MARKER_DATE,
+                period_end=_SUMMARY_DEDUP_MARKER_DATE,
+            )
+            assert not any(row.metric_key == move_summary_key for row in summary_markers)
+
+            move_tl_key, move_tl_bucket = _dedup_key_and_bucket(move_event_id)
+            tl_markers = await AnalyticsSummaryRepository(session).get_summary(
+                scope_type="system",
+                scope_id=move_tl_bucket,
+                period_start=_DEDUP_MARKER_DATE,
+                period_end=_DEDUP_MARKER_DATE,
+            )
+            assert not any(row.metric_key == move_tl_key for row in tl_markers)
+
+        php_available = True
+        await asyncio.sleep(0.1)
+
+        worker_2 = AnalyticsWorker(
+            redis_client=worker_client_2,
+            event_processor=processor,
+            consumer_name="php-retry-worker-2",
+            batch_size=10,
+            block_ms=50,
+            reclaim_idle_ms=50,
+            base_backoff=0.05,
+            max_backoff=0.05,
+        )
+        worker_task_2 = asyncio.create_task(worker_2.run())
+
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while asyncio.get_running_loop().time() < deadline:
+            pending_info = await seed_client._get_client().xpending(stream, group)
+            if pending_info["pending"] == 0:
+                break
+            await asyncio.sleep(0.05)
+
+        worker_2.request_shutdown()
+        await asyncio.wait_for(worker_task_2, timeout=5.0)
+        worker_task_2 = None
+
+        pending_after_recovery = await seed_client._get_client().xpending(stream, group)
+        assert pending_after_recovery["pending"] == 0
+
+        await processor.process_event(move_event)
+
+        async with session_factory() as session:
+            calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                redis_client=cache_client,
+            )
+            proj_fresh = await calc.calculate_project_summary(project_id, use_cache=False)
+            proj_cached = await calc.calculate_project_summary(project_id, use_cache=True)
+            board_fresh = await calc.calculate_board_summary(board_id, use_cache=False)
+
+            assert (
+                proj_fresh.total_tasks,
+                proj_fresh.active_tasks,
+                proj_fresh.completed_tasks,
+                proj_fresh.conversion_rate,
+                proj_fresh.total_actions,
+                proj_fresh.avg_task_lifetime_seconds,
+            ) == (1, 0, 1, 100.0, 2, 3600.0)
+            assert proj_cached == proj_fresh
+            assert (
+                board_fresh.total_tasks,
+                board_fresh.active_tasks,
+                board_fresh.completed_tasks,
+                board_fresh.conversion_rate,
+                board_fresh.avg_task_lifetime_seconds,
+            ) == (1, 0, 1, 100.0, 3600.0)
+
+            loads_after = await UserTaskLoadRepository(session).get_dynamics(
+                user_id=user_id,
+                project_id=project_id,
+                period_start=event_day,
+                period_end=event_day,
+            )
+            assert len(loads_after) == 1
+            assert (
+                loads_after[0].total_tasks,
+                loads_after[0].active_tasks,
+                loads_after[0].completed_tasks,
+            ) == (1, 0, 1)
+
+        proj_api = await fetch_project_summary(project_id, None, None)
+        board_api = await fetch_board_summary(board_id, None, None)
+        assert (
+            proj_api.totalTasks,
+            proj_api.activeTasks,
+            proj_api.completedTasks,
+            proj_api.conversionRate,
+            proj_api.avgTaskLifetimeSeconds,
+        ) == (1, 0, 1, 100.0, 3600)
+        assert (
+            board_api.totalTasks,
+            board_api.activeTasks,
+            board_api.completedTasks,
+            board_api.conversionRate,
+            board_api.avgTaskLifetimeSeconds,
+        ) == (1, 0, 1, 100.0, 3600)
+
+        async with session_factory() as session:
+            direct_calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                php_client=php_mock,
+            )
+            await direct_calc.handle_event(
+                {
+                    "event_id": direct_create_id,
+                    "event_type": "task_created",
+                    "task_id": direct_task_id,
+                    "user_id": user_id,
+                    "project_id": project_id,
+                    "board_id": board_id,
+                    "column_id": 10,
+                    "occurred_at": "2031-12-15T11:00:00Z",
+                },
+                refresh_cache=False,
+            )
+
+        php_available = False
+        direct_move = {
+            "event_id": direct_move_id,
+            "event_type": "task_moved",
+            "task_id": direct_task_id,
+            "user_id": user_id,
+            "project_id": project_id,
+            "board_id": board_id,
+            "old_column_id": 10,
+            "new_column_id": 99,
+            "occurred_at": "2031-12-15T12:00:00Z",
+        }
+        async with session_factory() as session:
+            direct_calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                php_client=php_mock,
+            )
+            with pytest.raises(PHPClientError):
+                await direct_calc.handle_event(direct_move, refresh_cache=False)
+
+        php_available = True
+        async with session_factory() as session:
+            direct_calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                php_client=php_mock,
+            )
+            await direct_calc.handle_event(direct_move, refresh_cache=False)
+            await direct_calc.handle_event(direct_move, refresh_cache=False)
+            proj_final = await direct_calc.calculate_project_summary(project_id, use_cache=False)
+            assert (
+                proj_final.total_tasks,
+                proj_final.active_tasks,
+                proj_final.completed_tasks,
+                proj_final.conversion_rate,
+                proj_final.total_actions,
+            ) == (2, 0, 2, 100.0, 4)
+    finally:
+        for task, worker in ((worker_task_1, worker_1), (worker_task_2, worker_2)):
+            if task is not None and not task.done():
+                if worker is not None:
+                    worker.request_shutdown()
+                await asyncio.wait_for(task, timeout=5.0)
+
+        await seed_client._get_client().delete(stream)
+        await seed_client.close()
+        for scope_type, scope_id in (
+            ("user", user_id),
+            ("project", project_id),
+            ("board", board_id),
+            ("company", company_id),
+            ("system", 0),
+        ):
+            await cache_client.invalidate_by_pattern(f"analytics:summary:{scope_type}:{scope_id}:*")
+        await cache_client.close()
+
+        task_load_keys = [_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        summary_keys = [_summary_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(TaskDwellTimeModel).where(TaskDwellTimeModel.project_id == project_id)
+            )
+            await cleanup.execute(
+                delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id == user_id)
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(AnalyticsSummaryModel.period_start == event_day)
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    (
+                        (AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(task_load_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _SUMMARY_DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(summary_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _TASK_STATE_MARKER_DATE)
+                        & (AnalyticsSummaryModel.scope_id.in_([task_id, direct_task_id]))
                     )
                 )
             )

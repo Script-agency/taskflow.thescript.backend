@@ -271,14 +271,11 @@ async def _resolve_final_columns_for_payload(
 ) -> frozenset[int]:
     board_id = _get_int(payload, "board_id", "boardId")
     project_id = _get_int(payload, "project_id", "projectId")
-    try:
-        if board_id is not None:
-            columns = await php_client.get_board_columns(board_id)
-        elif project_id is not None:
-            columns = await php_client.get_project_columns(project_id)
-        else:
-            return frozenset()
-    except PHPClientError:
+    if board_id is not None:
+        columns = await php_client.get_board_columns(board_id)
+    elif project_id is not None:
+        columns = await php_client.get_project_columns(project_id)
+    else:
         return frozenset()
 
     final_ids: set[int] = set()
@@ -423,6 +420,8 @@ def build_default_event_processor(
                     "newColumnIsFinal",
                     "to_final",
                     "toFinal",
+                    "is_final_column",
+                    "isFinalColumn",
                 )
             )
             if not has_final_flag:
