@@ -58,7 +58,8 @@ async def fetch_board_summary(
                                 "WHERE scope_type = 'board' AND scope_id = :board_id "
                                 "AND period_start IS NOT NULL AND period_end IS NOT NULL "
                                 "AND period_start = period_end "
-                                "AND period_start NOT IN ('1970-01-01', '1970-01-02') "
+                                "AND period_start NOT IN "
+                                "('1970-01-01', '1970-01-02', '1970-01-03') "
                                 "GROUP BY metric_key"
                             ),
                             {"board_id": board_id},
@@ -98,7 +99,8 @@ async def fetch_board_summary(
                                 "WHERE scope_type = 'board' AND scope_id = :board_id "
                                 "AND period_start IS NOT NULL AND period_end IS NOT NULL "
                                 "AND period_start = period_end "
-                                "AND period_start NOT IN ('1970-01-01', '1970-01-02') "
+                                "AND period_start NOT IN "
+                                "('1970-01-01', '1970-01-02', '1970-01-03') "
                                 "AND (:start IS NULL OR period_start >= :start) "
                                 "AND (:end IS NULL OR period_end <= :end) "
                                 "GROUP BY metric_key"
@@ -169,6 +171,7 @@ async def fetch_board_summary(
 
     total_tasks = max(int(round(sum_metrics.get("total_tasks", 0.0))), 0)
     completed_tasks = max(int(round(sum_metrics.get("completed_tasks", 0.0))), 0)
+    deleted_tasks = max(int(round(sum_metrics.get("deleted_tasks", 0.0))), 0)
     raw_active = max(int(round(sum_metrics.get("active_tasks", 0.0))), 0)
     active_tasks = (
         max(min(raw_active, max(total_tasks - completed_tasks, 0)), 0)
@@ -182,12 +185,21 @@ async def fetch_board_summary(
     else:
         conversion_rate = round(min(max(avg_metrics.get("conversion_rate", 0.0), 0.0), 100.0), 2)
 
-    avg_lifetime = avg_metrics.get("avg_task_lifetime_seconds")
+    lifetime_count = sum_metrics.get("task_lifetime_tasks_count", 0.0)
+    avg_lifetime: float | None
+    if lifetime_count > 0.0:
+        avg_lifetime = max(sum_metrics.get("task_lifetime_seconds_sum", 0.0), 0.0) / lifetime_count
+    elif completed_tasks <= 0 or "task_lifetime_tasks_count" in sum_metrics:
+        avg_lifetime = None
+    else:
+        avg_lifetime = avg_metrics.get("avg_task_lifetime_seconds")
+
     return BoardSummaryItem(
         boardId=board_id,
         totalTasks=total_tasks,
         activeTasks=active_tasks,
         completedTasks=completed_tasks,
+        deletedTasks=deleted_tasks,
         conversionRate=conversion_rate,
         avgTaskLifetimeSeconds=int(round(avg_lifetime)) if avg_lifetime is not None else None,
         totalActions=sum(actions_by_type.values()),
