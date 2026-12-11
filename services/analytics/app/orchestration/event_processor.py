@@ -48,15 +48,15 @@ EVENT_CALCULATOR_ROUTES: dict[str, tuple[str, ...]] = {
 
 
 class EventProcessingError(RuntimeError):
-    """Base error raised when an event cannot be processed."""
+    pass
 
 
 class UnroutableEventError(EventProcessingError):
-    """Raised when an event has no valid event_type or configured route."""
+    pass
 
 
 class HandlerNotRegisteredError(EventProcessingError):
-    """Raised when one or more target calculators are not registered."""
+    pass
 
 
 class EventProcessor:
@@ -75,7 +75,12 @@ class EventProcessor:
     def registered_calculators(self) -> tuple[str, ...]:
         return tuple(self._calculators.keys())
 
-    async def process_event(self, payload: dict[str, Any]) -> list[str]:
+    async def process_event(
+        self,
+        payload: dict[str, Any],
+        *,
+        message_id: str | None = None,
+    ) -> list[str]:
         if payload.get("__invalid_json__"):
             logger.warning("Skipping invalid JSON event: %s", payload.get("raw"))
             return []
@@ -94,10 +99,18 @@ class EventProcessor:
                 f"Calculators {missing} are not registered for event_type={event_type}"
             )
 
+        effective_payload = dict(payload)
+        if (
+            message_id
+            and not effective_payload.get("event_id")
+            and not effective_payload.get("message_id")
+        ):
+            effective_payload["message_id"] = message_id
+
         executed: list[str] = []
         for calc_name in target_calculators:
             handler = self._calculators[calc_name]
-            await handler(payload)
+            await handler(effective_payload)
             executed.append(calc_name)
 
         return executed
@@ -184,7 +197,6 @@ def build_default_event_processor(
     db_engine: AsyncEngine,
     php_client: PHPClient | None = None,
 ) -> EventProcessor:
-    """Create EventProcessor wired with all 4 calculators using PY-06 repositories."""
     session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
         bind=db_engine,
         class_=AsyncSession,
@@ -288,6 +300,7 @@ def build_default_event_processor(
                 try:
                     await calculator.handle_event(payload)
                 except (ValueError, PHPClientError) as exc:
+                    await session.rollback()
                     raise EventProcessingError(str(exc)) from exc
                 await session.commit()
         finally:

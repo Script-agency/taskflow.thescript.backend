@@ -12,16 +12,20 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.calculators.task_load import (
+    _DEDUP_MARKER_DATE,
     TaskLoadCalculator,
+    _dedup_key_and_bucket,
 )
 from app.config import settings
 from app.infrastructure.db import AnalyticsSummaryModel, UserTaskLoadModel
+from app.infrastructure.redis_client import StreamEvent
 from app.infrastructure.repositories import (
     AnalyticsSummaryRepository,
     UserLoadAverage,
     UserTaskLoadRepository,
 )
 from app.orchestration.event_processor import build_default_event_processor
+from app.worker import AnalyticsWorker
 
 MYSQL_DSN = os.getenv("MYSQL_DSN", settings.mysql_dsn)
 
@@ -801,12 +805,146 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
         assert await _snapshot(user_b, project_id) == b_proj_after_restore
         assert await _snapshot(user_b, None) == b_all_after_restore
     finally:
-        from app.calculators.task_load import _DEDUP_MARKER_DATE, _dedup_key_and_bucket
-
         dedup_keys = [_dedup_key_and_bucket(eid)[0] for eid in event_ids]
         async with session_factory() as cleanup:
             await cleanup.execute(
                 delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id.in_([user_a, user_b]))
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    (
+                        (AnalyticsSummaryModel.period_start == event_date)
+                        & (AnalyticsSummaryModel.period_end == event_date)
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.period_end == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(dedup_keys))
+                    )
+                )
+            )
+            await cleanup.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_integration_interruption_before_marker_and_message_id_dedup_in_mysql() -> None:
+    user_interrupted = 982_050
+    user_stream = 982_051
+    project_id = 982_150
+    event_date = dt.date(2031, 9, 11)
+    interrupted_event_id = "evt-idemp-interrupted-1"
+    stream_message_id = "1700000000000-0"
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    async def _snapshot(uid: int, pid: int | None) -> tuple[int, int, int]:
+        async with session_factory() as session:
+            stmt = select(UserTaskLoadModel).where(
+                UserTaskLoadModel.user_id == uid,
+                UserTaskLoadModel.date == event_date,
+                UserTaskLoadModel.project_id.is_(None)
+                if pid is None
+                else UserTaskLoadModel.project_id == pid,
+            )
+            result = await session.execute(stmt)
+            matching = list(result.scalars().all())
+            assert len(matching) == 1
+            row = matching[0]
+            return (row.total_tasks, row.active_tasks, row.completed_tasks)
+
+    try:
+        interrupted_payload = {
+            "event_id": interrupted_event_id,
+            "event_type": "task_created",
+            "task_id": 7801,
+            "user_id": user_interrupted,
+            "assignee_id": user_interrupted,
+            "project_id": project_id,
+            "occurred_at": "2031-09-11T09:00:00Z",
+        }
+        async with session_factory() as session:
+            calc = TaskLoadCalculator(
+                repository=UserTaskLoadRepository(session),
+                summary_repository=AnalyticsSummaryRepository(session),
+            )
+            await calc._mark_event_processed(
+                interrupted_event_id,
+                dt.datetime(2031, 9, 11, 9, 0, 0),
+            )
+            await session.commit()
+
+        processor = build_default_event_processor(engine)
+        await processor.process_event(interrupted_payload)
+        await processor.process_event(interrupted_payload)
+
+        async with session_factory() as session:
+            stmt = select(UserTaskLoadModel).where(
+                UserTaskLoadModel.user_id == user_interrupted,
+                UserTaskLoadModel.date == event_date,
+            )
+            result = await session.execute(stmt)
+            assert list(result.scalars().all()) == []
+
+        payload_without_event_id = {
+            "event_type": "task_created",
+            "task_id": 7802,
+            "user_id": user_stream,
+            "assignee_id": user_stream,
+            "project_id": project_id,
+            "occurred_at": "2031-09-11T10:00:00Z",
+        }
+
+        class _StubRedis:
+            async def ack_event(self, message_id: str) -> None:
+                return None
+
+        worker = AnalyticsWorker(
+            redis_client=_StubRedis(),  # type: ignore[arg-type]
+            event_processor=processor,
+        )
+        stream_event = StreamEvent(
+            message_id=stream_message_id,
+            payload=payload_without_event_id,
+        )
+        await worker._process_and_ack(stream_event)
+        await worker._process_and_ack(stream_event)
+        assert await _snapshot(user_stream, project_id) == (1, 1, 0)
+        assert await _snapshot(user_stream, None) == (1, 1, 0)
+
+        stream_dedup_key = _dedup_key_and_bucket(stream_message_id)[0]
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id == user_stream)
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE,
+                    AnalyticsSummaryModel.period_end == _DEDUP_MARKER_DATE,
+                    AnalyticsSummaryModel.metric_key == stream_dedup_key,
+                )
+            )
+            await cleanup.commit()
+
+        await processor.process_event(payload_without_event_id, message_id=stream_message_id)
+        await processor.process_event(payload_without_event_id, message_id=stream_message_id)
+        assert await _snapshot(user_stream, project_id) == (1, 1, 0)
+        assert await _snapshot(user_stream, None) == (1, 1, 0)
+    finally:
+        dedup_keys = [
+            _dedup_key_and_bucket(interrupted_event_id)[0],
+            _dedup_key_and_bucket(stream_message_id)[0],
+        ]
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(UserTaskLoadModel).where(
+                    UserTaskLoadModel.user_id.in_([user_interrupted, user_stream])
+                )
             )
             await cleanup.execute(
                 delete(AnalyticsSummaryModel).where(
