@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import os
 import re
 from collections import defaultdict
@@ -429,6 +430,33 @@ def _extract_member_role(member: Mapping[str, Any]) -> tuple[str | None, int | N
     return role_name, role_id
 
 
+_DEDUP_MARKER_DATE = dt.date(1970, 1, 1)
+
+
+def _extract_event_id(
+    payload: Mapping[str, Any],
+    metadata: Mapping[str, Any] | None = None,
+) -> str | None:
+    payload_dict: dict[str, Any] = dict(payload)
+    meta_dict: dict[str, Any] | None = dict(metadata) if metadata is not None else None
+    return _extract_str(
+        payload_dict,
+        "event_id",
+        "eventId",
+        "message_id",
+        "messageId",
+        "dedup_key",
+        "dedupKey",
+        metadata=meta_dict,
+    )
+
+
+def _dedup_key_and_bucket(event_id: str) -> tuple[str, int]:
+    digest = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+    bucket_id = int(digest[:8], 16) & 0x7FFFFFFF
+    return f"task_load.event.{digest[:32]}", bucket_id
+
+
 class TaskLoadCalculator:
     """Калькулятор нагрузки пользователей по задачам, проектам и компаниям (PY-09)."""
 
@@ -444,6 +472,7 @@ class TaskLoadCalculator:
         self._repository = repository
         self._summary_repository = summary_repository
         self._php_client = php_client
+        self._processed_event_ids: set[str] = set()
         self._final_column_ids: frozenset[int] = (
             frozenset(final_column_ids) if final_column_ids is not None else frozenset()
         )
@@ -914,7 +943,60 @@ class TaskLoadCalculator:
             calculated_at=event_dt,
         )
 
+    async def _is_event_processed(self, event_id: str) -> bool:
+        if event_id in self._processed_event_ids:
+            return True
+        if self._summary_repository is None:
+            return False
+        metric_key, bucket_id = _dedup_key_and_bucket(event_id)
+        rows = await self._summary_repository.get_summary(
+            scope_type="system",
+            scope_id=bucket_id,
+            period_start=_DEDUP_MARKER_DATE,
+            period_end=_DEDUP_MARKER_DATE,
+        )
+        if any(row.metric_key == metric_key for row in rows):
+            self._processed_event_ids.add(event_id)
+            return True
+        return False
+
+    async def _mark_event_processed(
+        self,
+        event_id: str,
+        occurred_at: dt.datetime,
+    ) -> None:
+        self._processed_event_ids.add(event_id)
+        if self._summary_repository is None:
+            return
+        metric_key, bucket_id = _dedup_key_and_bucket(event_id)
+        await self._summary_repository.upsert_summary(
+            scope_type="system",
+            scope_id=bucket_id,
+            metric_key=metric_key,
+            metric_value=Decimal("1"),
+            period_start=_DEDUP_MARKER_DATE,
+            period_end=_DEDUP_MARKER_DATE,
+            calculated_at=occurred_at,
+        )
+
     async def handle_event(self, payload: Mapping[str, Any]) -> None:
+        raw_metadata = payload.get("metadata")
+        metadata: Mapping[str, Any] | None = (
+            raw_metadata if isinstance(raw_metadata, Mapping) else None
+        )
+        event_id = _extract_event_id(payload, metadata=metadata)
+        if event_id is not None and await self._is_event_processed(event_id):
+            return
+
+        await self._handle_event_body(payload)
+
+        if event_id is not None:
+            event_dt = _extract_event_timestamp(
+                dict(payload), metadata=dict(metadata) if metadata is not None else None
+            )
+            await self._mark_event_processed(event_id, event_dt)
+
+    async def _handle_event_body(self, payload: Mapping[str, Any]) -> None:
         """Маршрутизирует сырое событие (Redis Stream / EventProcessor / action_log)."""
         raw_event = payload.get("event_type") or payload.get("action_type") or payload.get("event")
         if not isinstance(raw_event, str) or not raw_event:
