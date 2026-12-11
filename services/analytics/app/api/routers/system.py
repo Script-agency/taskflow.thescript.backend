@@ -56,46 +56,57 @@ async def _load_system_summary_metrics(
     period_start: dt.date | None,
     period_end: dt.date | None,
 ) -> dict[str, float]:
-    """Загружает системные метрики из analytics_summary без задвоения all-time и дневных строк."""
+    """Загружает системные метрики по дневным строкам с fallback на точный снапшот."""
     base_filter = AnalyticsSummaryModel.scope_type == "system"
-
-    if period_start is None and period_end is None:
-        all_time_stmt = (
-            select(
-                AnalyticsSummaryModel.metric_key,
-                func.sum(AnalyticsSummaryModel.metric_value),
-            )
-            .where(
-                base_filter,
-                AnalyticsSummaryModel.period_start.is_(None),
-                AnalyticsSummaryModel.period_end.is_(None),
-            )
-            .group_by(AnalyticsSummaryModel.metric_key)
-        )
-        all_time_rows = (await session.execute(all_time_stmt)).all()
-        if all_time_rows:
-            return {str(key): float(val) for key, val in all_time_rows if val is not None}
-
-    dated_filters: list[ColumnElement[bool]] = [
+    daily_filters: list[ColumnElement[bool]] = [
         base_filter,
         AnalyticsSummaryModel.period_start.is_not(None),
         AnalyticsSummaryModel.period_end.is_not(None),
+        AnalyticsSummaryModel.period_start == AnalyticsSummaryModel.period_end,
+        AnalyticsSummaryModel.period_start != dt.date(1970, 1, 1),
+        AnalyticsSummaryModel.period_start != dt.date(1970, 1, 2),
+        AnalyticsSummaryModel.period_start != dt.date(1970, 1, 3),
     ]
     if period_start is not None:
-        dated_filters.append(AnalyticsSummaryModel.period_start >= period_start)
+        daily_filters.append(AnalyticsSummaryModel.period_start >= period_start)
     if period_end is not None:
-        dated_filters.append(AnalyticsSummaryModel.period_end <= period_end)
+        daily_filters.append(AnalyticsSummaryModel.period_end <= period_end)
 
-    dated_stmt = (
+    daily_stmt = (
         select(
             AnalyticsSummaryModel.metric_key,
             func.sum(AnalyticsSummaryModel.metric_value),
         )
-        .where(*dated_filters)
+        .where(*daily_filters)
         .group_by(AnalyticsSummaryModel.metric_key)
     )
-    dated_rows = (await session.execute(dated_stmt)).all()
-    return {str(key): float(val) for key, val in dated_rows if val is not None}
+    daily_rows = (await session.execute(daily_stmt)).all()
+    if daily_rows:
+        return {str(key): float(val) for key, val in daily_rows if val is not None}
+
+    exact_filters: list[ColumnElement[bool]] = [
+        base_filter,
+        (
+            AnalyticsSummaryModel.period_start.is_(None)
+            if period_start is None
+            else AnalyticsSummaryModel.period_start == period_start
+        ),
+        (
+            AnalyticsSummaryModel.period_end.is_(None)
+            if period_end is None
+            else AnalyticsSummaryModel.period_end == period_end
+        ),
+    ]
+    exact_stmt = (
+        select(
+            AnalyticsSummaryModel.metric_key,
+            func.sum(AnalyticsSummaryModel.metric_value),
+        )
+        .where(*exact_filters)
+        .group_by(AnalyticsSummaryModel.metric_key)
+    )
+    exact_rows = (await session.execute(exact_stmt)).all()
+    return {str(key): float(val) for key, val in exact_rows if val is not None}
 
 
 async def fetch_system_summary(
@@ -150,12 +161,23 @@ async def fetch_system_summary(
         else None
     )
 
+    total_tasks = max(int(round(metrics.get("total_tasks", 0.0))), 0)
+    completed_tasks = max(int(round(metrics.get("completed_tasks", 0.0))), 0)
+    deleted_tasks = max(int(round(metrics.get("deleted_tasks", 0.0))), 0)
+    raw_active = max(int(round(metrics.get("active_tasks", 0.0))), 0)
+    active_tasks = (
+        max(min(raw_active, max(total_tasks - completed_tasks, 0)), 0)
+        if total_tasks > 0
+        else raw_active
+    )
+
     return SystemSummaryItem(
         totalActions=sum(actions_by_type.values()),
         actionsByType=actions_by_type,
-        totalTasks=int(metrics.get("total_tasks", 0)),
-        activeTasks=int(metrics.get("active_tasks", 0)),
-        completedTasks=int(metrics.get("completed_tasks", 0)),
+        totalTasks=total_tasks,
+        activeTasks=active_tasks,
+        completedTasks=completed_tasks,
+        deletedTasks=deleted_tasks,
         activeUsers=int(active_users or 0),
         activeProjects=int(active_projects or 0),
         activeCompanies=int(active_companies or 0),
