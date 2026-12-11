@@ -20,7 +20,7 @@ from app.infrastructure.db import (
     TaskDwellTimeModel,
     UserTaskLoadModel,
 )
-from app.infrastructure.php_client import PHPClient, PHPClientError
+from app.infrastructure.php_client import PHPClient
 from app.infrastructure.redis_client import RedisClient, RedisUnavailableError
 from app.infrastructure.repositories import (
     ActionLogRepository,
@@ -1044,15 +1044,11 @@ class SummaryCalculator:
     ) -> frozenset[int] | None:
         if self._php_client is None:
             return None
-        columns: list[dict[str, Any]] = []
-        try:
-            if board_id is not None:
-                columns = await self._php_client.get_board_columns(board_id)
-            elif project_id is not None:
-                columns = await self._php_client.get_project_columns(project_id)
-            else:
-                return None
-        except PHPClientError:
+        if board_id is not None:
+            columns = await self._php_client.get_board_columns(board_id)
+        elif project_id is not None:
+            columns = await self._php_client.get_project_columns(project_id)
+        else:
             return None
 
         final_ids: set[int] = set()
@@ -1120,7 +1116,10 @@ class SummaryCalculator:
         )
 
         effective_final_ids: frozenset[int] = self._final_column_ids
-        if (was_final is None or is_final is None) and not effective_final_ids:
+        needs_php_lookup = is_final is None or (
+            was_final is None and old_col is not None and not state.exists
+        )
+        if needs_php_lookup and not effective_final_ids:
             fetched = await self._fetch_final_column_ids_from_php(
                 board_id=board_id,
                 project_id=project_id,
