@@ -184,7 +184,11 @@ async def main() -> None:
     redis_client = RedisClient(redis_url=redis_url)
     php_client = PHPClient(base_url=php_api_url, verify_ssl=php_verify_ssl)
     await php_client.connect()
-    processor = build_default_event_processor(engine, php_client=php_client)
+    processor = build_default_event_processor(
+        engine,
+        php_client=php_client,
+        redis_client=redis_client,
+    )
     worker = AnalyticsWorker(redis_client=redis_client, event_processor=processor)
     try:
         await worker.run()
