@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.calculators.task_load import (
@@ -60,7 +60,6 @@ async def test_unit_handle_task_events_validation_and_transitions() -> None:
 
     calc = TaskLoadCalculator(repo, final_column_ids={99})
 
-    # task_created обновляет проектный и общий (project_id=None) срезы
     await calc.handle_event(
         {
             "event_type": "TaskCreatedEvent",
@@ -83,7 +82,6 @@ async def test_unit_handle_task_events_validation_and_transitions() -> None:
         1,
     )
 
-    # Перемещение между нефинальными колонками ничего не меняет
     repo.upsert_daily_load.reset_mock()
     await calc.handle_event(
         {
@@ -97,7 +95,6 @@ async def test_unit_handle_task_events_validation_and_transitions() -> None:
     )
     repo.upsert_daily_load.assert_not_awaited()
 
-    # Перемещение в финальную колонку (через final_column_ids) переводит задачу в completed
     repo.get_dynamics.return_value = [
         _make_load_row(
             user_id=10,
@@ -125,12 +122,10 @@ async def test_unit_handle_task_events_validation_and_transitions() -> None:
         moved_final_kw["completed_tasks"],
     ) == (1, 0, 1)
 
-    # Смена исполнителя на того же самого — no-op
     repo.upsert_daily_load.reset_mock()
     await calc.handle_task_assigned(old_user_id=10, new_user_id=10, project_id=5)
     repo.upsert_daily_load.assert_not_awaited()
 
-    # Ошибки валидации
     with pytest.raises(ValueError, match="Missing required field: event_type"):
         await calc.handle_event({"user_id": 10})
     with pytest.raises(ValueError, match="Unsupported task_load event"):
@@ -144,7 +139,6 @@ async def test_unit_handle_task_events_validation_and_transitions() -> None:
 @pytest.mark.asyncio
 async def test_unit_daily_weekly_dynamics_and_average_load() -> None:
     repo = AsyncMock()
-    # 2031-08-04 (пн), 2031-08-06 (ср) — неделя 32; 2031-08-11 (пн) — неделя 33
     repo.get_dynamics.return_value = [
         _make_load_row(
             user_id=7, project_id=1, date=dt.date(2031, 8, 4), total=4, active=3, completed=1
@@ -205,7 +199,6 @@ async def test_unit_daily_weekly_dynamics_and_average_load() -> None:
 
 @pytest.mark.asyncio
 async def test_unit_membership_helpers_and_php_client_aggregation() -> None:
-    # Чистые расчётные методы
     project_dto = TaskLoadCalculator.compute_project_load(
         user_id=42,
         projects=[
@@ -231,7 +224,6 @@ async def test_unit_membership_helpers_and_php_client_aggregation() -> None:
     assert company_dto.companies_count == 3
     assert company_dto.role_distribution == {"owner": 2, "project_manager": 1}
 
-    # Агрегация через PHPClient
     php_client = AsyncMock()
     php_client.get_project.side_effect = [
         {"id": 10, "is_active": True},
@@ -281,7 +273,6 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
                 final_column_ids={50},
             )
 
-            # День 1 (2031-08-04, пн): user_a получает 2 задачи в project_1 и 1 в project_2
             await calc.handle_event(
                 {
                     "event_type": "task_created",
@@ -308,7 +299,6 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
             )
             await session.commit()
 
-            # День 2 (2031-08-05, вт): перенос в финальную колонку + смена исполнителя
             await calc.handle_event(
                 {
                     "event_type": "task_moved",
@@ -330,7 +320,6 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
             )
             await session.commit()
 
-            # День 3 (2031-08-11, след. неделя): мягкое удаление и восстановление задачи у user_b
             await calc.handle_event(
                 {
                     "event_type": "task_deleted",
@@ -360,8 +349,6 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
             )
             await session.commit()
 
-            # Проверяем проектный срез user_a по дням:
-            # 08-04: (2, 2, 0); 08-05: 1 завершена + 1 передана user_b -> (1, 0, 1)
             a_proj1 = await calc.calculate_daily_dynamics(
                 user_a,
                 project_id=project_1,
@@ -375,8 +362,6 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
                 (dt.date(2031, 8, 5), 1, 0, 1),
             ]
 
-            # Проверяем общий срез user_a (project_id=None):
-            # 08-04: (3, 3, 0); 08-05: (2, 1, 1)
             a_global = await calc.calculate_daily_dynamics(
                 user_a,
                 project_id=None,
@@ -390,7 +375,6 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
                 (dt.date(2031, 8, 5), 2, 1, 1),
             ]
 
-            # Проверяем динамику по неделям и среднее у user_b
             b_report = await calc.calculate_dynamics(
                 user_b,
                 project_id=project_1,
@@ -430,7 +414,6 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
                 summary_repository=AnalyticsSummaryRepository(session),
             )
 
-            # Добавляем участника в 2 проекта + проверяем идемпотентность повтора
             await calc.handle_event(
                 {
                     "event_type": "project_member_added",
@@ -464,7 +447,6 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
             assert proj_load.accessible_boards_count == 5
             assert proj_load.project_ids == (101, 102)
 
-            # Удаляем из проекта 101 (без boards_count в событии)
             await calc.handle_event(
                 {
                     "event_type": "project_member_removed",
@@ -478,7 +460,6 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
             assert proj_load_after.accessible_boards_count == 2
             assert proj_load_after.project_ids == (102,)
 
-            # Добавляем участника в 3 компании, проверяем повтор, смену роли и удаление
             await calc.handle_event(
                 {
                     "event_type": "company_member_added",
@@ -520,7 +501,6 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
             assert comp.companies_count == 3
             assert comp.role_distribution == {"admin": 2, "member": 1}
 
-            # Меняем роль в компании 202 с member на owner
             await calc.handle_event(
                 {
                     "event_type": "company_member_role_updated",
@@ -534,7 +514,6 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
             assert comp_reassigned.companies_count == 3
             assert comp_reassigned.role_distribution == {"admin": 2, "owner": 1}
 
-            # Удаляем из компании 201
             await calc.handle_event(
                 {
                     "event_type": "company_member_removed",
@@ -617,7 +596,6 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
     try:
         processor = build_default_event_processor(engine)
 
-        # Event without boards_count or board_ids: boards must be fetched via PHPClient
         executed = await processor.process_event(
             {
                 "event_type": "project_member_added",
@@ -639,7 +617,6 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
             assert load.accessible_boards_count == 2
             assert load.boards_by_project == {project_1: 2}
 
-        # Second project without boards_count adds 3 active boards -> total 5
         await processor.process_event(
             {
                 "event_type": "project_member_added",
@@ -663,7 +640,6 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
             assert load.accessible_boards_count == 5
             assert load.boards_by_project == {project_1: 2, project_2: 3}
 
-        # Removing first project leaves only second project's 3 boards
         await processor.process_event(
             {
                 "event_type": "project_member_removed",
@@ -742,7 +718,6 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
     try:
         processor = build_default_event_processor(engine)
 
-        # 1. Duplicate task_created -> stays (1, 1, 0) in project and overall slices
         create_event = {
             "event_id": event_ids[0],
             "event_type": "task_created",
@@ -757,7 +732,6 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
         assert await _snapshot(user_a, project_id) == (1, 1, 0)
         assert await _snapshot(user_a, None) == (1, 1, 0)
 
-        # 2. Duplicate task_reassigned (user_a -> user_b) -> applied once
         reassign_event = {
             "event_id": event_ids[1],
             "event_type": "task_reassigned",
@@ -781,7 +755,6 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
         assert await _snapshot(user_b, project_id) == b_proj_after_reassign
         assert await _snapshot(user_b, None) == b_all_after_reassign
 
-        # 3. Duplicate task_completed -> applied once for user_b
         complete_event = {
             "event_id": event_ids[2],
             "event_type": "task_completed",
@@ -797,7 +770,6 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
         assert await _snapshot(user_b, project_id) == (1, 0, 1)
         assert await _snapshot(user_b, None) == (1, 0, 1)
 
-        # 4. Duplicate task_deleted -> applied once for user_b
         delete_event = {
             "event_id": event_ids[3],
             "event_type": "task_deleted",
@@ -814,7 +786,6 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
         assert await _snapshot(user_b, project_id) == b_proj_after_delete
         assert await _snapshot(user_b, None) == b_all_after_delete
 
-        # 5. Duplicate task_restored -> applied once for user_b
         restore_event = {
             "event_id": event_ids[4],
             "event_type": "task_restored",
