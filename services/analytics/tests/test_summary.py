@@ -11,6 +11,10 @@ import pytest
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.api.routers.boards import fetch_board_summary
+from app.api.routers.companies import fetch_company_summary
+from app.api.routers.projects import fetch_project_summary
+from app.api.routers.system import fetch_system_summary
 from app.calculators.summary import (
     _SUMMARY_DEDUP_MARKER_DATE,
     BoardSummaryDto,
@@ -1100,6 +1104,239 @@ async def test_integration_summary_cross_day_transitions_and_redis_cache() -> No
             )
             await cleanup.execute(
                 delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id == user_1)
+            )
+            await cleanup.execute(
+                delete(KtuRecordModel).where(KtuRecordModel.project_id.in_([project_1, project_2]))
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.period_start.in_([day_1, day_2, day_3])
+                    | (
+                        (AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.period_end == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(task_load_keys))
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _SUMMARY_DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.period_end == _SUMMARY_DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(summary_keys))
+                    )
+                )
+            )
+            await cleanup.commit()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_integration_api_summary_readers_consistent_with_signed_daily_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = 986_001
+    project_1 = 986_101
+    board_1 = 986_201
+    company_1 = 986_301
+    project_2 = 986_102
+    board_2 = 986_202
+    company_2 = 986_302
+    day_1 = dt.date(2031, 12, 8)
+    day_2 = dt.date(2031, 12, 9)
+    day_3 = dt.date(2031, 12, 10)
+    event_ids = [
+        "evt-api-sync-1-create",
+        "evt-api-sync-1-delete",
+        "evt-api-sync-2-create",
+        "evt-api-sync-2-complete",
+        "evt-api-sync-2-reopen",
+    ]
+
+    monkeypatch.setenv("MYSQL_DSN", MYSQL_DSN)
+    monkeypatch.setenv("DATABASE_URL", MYSQL_DSN)
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    try:
+        processor = build_default_event_processor(engine)
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[0],
+                "event_type": "task_created",
+                "task_id": 986_501,
+                "user_id": user_id,
+                "assignee_id": user_id,
+                "project_id": project_1,
+                "board_id": board_1,
+                "company_id": company_1,
+                "occurred_at": "2031-12-08T10:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[1],
+                "event_type": "task_deleted",
+                "task_id": 986_501,
+                "user_id": user_id,
+                "assignee_id": user_id,
+                "project_id": project_1,
+                "board_id": board_1,
+                "company_id": company_1,
+                "occurred_at": "2031-12-09T10:00:00Z",
+            }
+        )
+
+        proj_1_day2 = await fetch_project_summary(project_1, day_2, day_2)
+        board_1_day2 = await fetch_board_summary(board_1, day_2, day_2)
+        proj_1_all = await fetch_project_summary(project_1, None, None)
+        board_1_all = await fetch_board_summary(board_1, None, None)
+
+        assert (proj_1_day2.totalTasks, proj_1_day2.activeTasks, proj_1_day2.completedTasks) == (
+            0,
+            0,
+            0,
+        )
+        assert (
+            board_1_day2.totalTasks,
+            board_1_day2.activeTasks,
+            board_1_day2.completedTasks,
+        ) == (0, 0, 0)
+        assert (proj_1_all.totalTasks, proj_1_all.activeTasks, proj_1_all.conversionRate) == (
+            0,
+            0,
+            0.0,
+        )
+        assert (board_1_all.totalTasks, board_1_all.activeTasks, board_1_all.conversionRate) == (
+            0,
+            0,
+            0.0,
+        )
+
+        async with session_factory() as session:
+            comp_1_day2 = await fetch_company_summary(
+                session,
+                company_id=company_1,
+                company_name="CrossDayCo",
+                members=[],
+                period_start=day_2,
+                period_end=day_2,
+            )
+            comp_1_all = await fetch_company_summary(
+                session,
+                company_id=company_1,
+                company_name="CrossDayCo",
+                members=[],
+                period_start=None,
+                period_end=None,
+            )
+            sys_day2 = await fetch_system_summary(
+                session,
+                period_start=day_2,
+                period_end=day_2,
+            )
+            sys_all = await fetch_system_summary(
+                session,
+                period_start=None,
+                period_end=None,
+            )
+
+        assert (comp_1_day2.totalTasks, comp_1_day2.activeTasks, comp_1_day2.completedTasks) == (
+            0,
+            0,
+            0,
+        )
+        assert (comp_1_all.totalTasks, comp_1_all.activeTasks, comp_1_all.completedTasks) == (
+            0,
+            0,
+            0,
+        )
+        assert (sys_day2.totalTasks, sys_day2.activeTasks, sys_day2.completedTasks) == (0, 0, 0)
+        assert sys_all.totalTasks >= 0
+        assert sys_all.activeTasks >= 0
+        assert sys_all.completedTasks >= 0
+
+        await processor.process_event(
+            {
+                "event_id": event_ids[2],
+                "event_type": "task_created",
+                "task_id": 986_502,
+                "user_id": user_id,
+                "assignee_id": user_id,
+                "project_id": project_2,
+                "board_id": board_2,
+                "company_id": company_2,
+                "occurred_at": "2031-12-08T11:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[3],
+                "event_type": "task_completed",
+                "task_id": 986_502,
+                "user_id": user_id,
+                "assignee_id": user_id,
+                "project_id": project_2,
+                "board_id": board_2,
+                "company_id": company_2,
+                "occurred_at": "2031-12-09T11:00:00Z",
+            }
+        )
+        await processor.process_event(
+            {
+                "event_id": event_ids[4],
+                "event_type": "task_reopened",
+                "task_id": 986_502,
+                "user_id": user_id,
+                "assignee_id": user_id,
+                "project_id": project_2,
+                "board_id": board_2,
+                "company_id": company_2,
+                "column_id": 10,
+                "occurred_at": "2031-12-10T11:00:00Z",
+            }
+        )
+
+        proj_2_all = await fetch_project_summary(project_2, None, None)
+        board_2_all = await fetch_board_summary(board_2, None, None)
+        proj_2_day2 = await fetch_project_summary(project_2, day_2, day_2)
+        proj_2_day3 = await fetch_project_summary(project_2, day_3, day_3)
+
+        assert (
+            proj_2_all.totalTasks,
+            proj_2_all.activeTasks,
+            proj_2_all.completedTasks,
+            proj_2_all.conversionRate,
+        ) == (1, 1, 0, 0.0)
+        assert (
+            board_2_all.totalTasks,
+            board_2_all.activeTasks,
+            board_2_all.completedTasks,
+            board_2_all.conversionRate,
+        ) == (1, 1, 0, 0.0)
+        assert (proj_2_day2.totalTasks, proj_2_day2.activeTasks, proj_2_day2.completedTasks) == (
+            0,
+            0,
+            1,
+        )
+        assert (proj_2_day3.totalTasks, proj_2_day3.activeTasks, proj_2_day3.completedTasks) == (
+            0,
+            1,
+            0,
+        )
+    finally:
+        task_load_keys = [_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        summary_keys = [_summary_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(TaskDwellTimeModel).where(
+                    TaskDwellTimeModel.project_id.in_([project_1, project_2])
+                )
+            )
+            await cleanup.execute(
+                delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id == user_id)
             )
             await cleanup.execute(
                 delete(KtuRecordModel).where(KtuRecordModel.project_id.in_([project_1, project_2]))

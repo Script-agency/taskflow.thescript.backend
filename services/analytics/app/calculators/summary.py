@@ -77,6 +77,9 @@ _ACTION_PREFIX = "actions."
 _SIGNED_TASK_COUNTER_KEYS: frozenset[str] = frozenset(
     {"total_tasks", "active_tasks", "completed_tasks"},
 )
+_AVG_SUMMARY_METRIC_KEYS: frozenset[str] = frozenset(
+    {"avg_task_lifetime_seconds", "avg_dwell_seconds"},
+)
 _METRIC_ACTIVE_PROJECTS = "active_projects_count"
 _METRIC_ACCESSIBLE_BOARDS = "accessible_boards_count"
 _METRIC_COMPANIES_COUNT = "companies_count"
@@ -757,11 +760,21 @@ class SummaryCalculator:
             )
             return {row.metric_key: float(row.metric_value) for row in rows}
 
+        def _rows_to_metrics(rows: Sequence[Any]) -> dict[str, float]:
+            result: dict[str, float] = {}
+            for key, sum_val, avg_val in rows:
+                metric_key = str(key)
+                chosen = avg_val if metric_key in _AVG_SUMMARY_METRIC_KEYS else sum_val
+                if chosen is not None:
+                    result[metric_key] = float(chosen)
+            return result
+
         if period_start is None and period_end is None:
             dated_stmt = (
                 select(
                     AnalyticsSummaryModel.metric_key,
                     func.sum(AnalyticsSummaryModel.metric_value),
+                    func.avg(AnalyticsSummaryModel.metric_value),
                 )
                 .where(
                     *base_filters,
@@ -772,14 +785,15 @@ class SummaryCalculator:
                 )
                 .group_by(AnalyticsSummaryModel.metric_key)
             )
-            dated_rows = (await session.execute(dated_stmt)).all()
+            dated_rows: Sequence[Any] = (await session.execute(dated_stmt)).all()
             if dated_rows:
-                return {str(key): float(val) for key, val in dated_rows if val is not None}
+                return _rows_to_metrics(dated_rows)
 
             all_time_stmt = (
                 select(
                     AnalyticsSummaryModel.metric_key,
                     func.sum(AnalyticsSummaryModel.metric_value),
+                    func.avg(AnalyticsSummaryModel.metric_value),
                 )
                 .where(
                     *base_filters,
@@ -788,8 +802,8 @@ class SummaryCalculator:
                 )
                 .group_by(AnalyticsSummaryModel.metric_key)
             )
-            all_time_rows = (await session.execute(all_time_stmt)).all()
-            return {str(key): float(val) for key, val in all_time_rows if val is not None}
+            all_time_rows: Sequence[Any] = (await session.execute(all_time_stmt)).all()
+            return _rows_to_metrics(all_time_rows)
 
         dated_filters: list[ColumnElement[bool]] = [
             *base_filters,
@@ -807,12 +821,13 @@ class SummaryCalculator:
             select(
                 AnalyticsSummaryModel.metric_key,
                 func.sum(AnalyticsSummaryModel.metric_value),
+                func.avg(AnalyticsSummaryModel.metric_value),
             )
             .where(*dated_filters)
             .group_by(AnalyticsSummaryModel.metric_key)
         )
-        ranged_rows = (await session.execute(ranged_stmt)).all()
-        return {str(key): float(val) for key, val in ranged_rows if val is not None}
+        ranged_rows: Sequence[Any] = (await session.execute(ranged_stmt)).all()
+        return _rows_to_metrics(ranged_rows)
 
     async def _compute_avg_task_lifetime_seconds(
         self,
