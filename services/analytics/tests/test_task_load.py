@@ -701,3 +701,154 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
             )
             await cleanup.commit()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_integration_event_processor_task_load_idempotency_in_mysql() -> None:
+    user_a = 982_001
+    user_b = 982_002
+    project_id = 982_101
+    event_date = dt.date(2031, 9, 10)
+    event_ids = [
+        "evt-idemp-create-1",
+        "evt-idemp-reassign-1",
+        "evt-idemp-complete-1",
+        "evt-idemp-delete-1",
+        "evt-idemp-restore-1",
+    ]
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    async def _snapshot(uid: int, pid: int | None) -> tuple[int, int, int]:
+        async with session_factory() as session:
+            stmt = select(UserTaskLoadModel).where(
+                UserTaskLoadModel.user_id == uid,
+                UserTaskLoadModel.date == event_date,
+                UserTaskLoadModel.project_id.is_(None)
+                if pid is None
+                else UserTaskLoadModel.project_id == pid,
+            )
+            result = await session.execute(stmt)
+            matching = list(result.scalars().all())
+            assert len(matching) == 1
+            row = matching[0]
+            return (row.total_tasks, row.active_tasks, row.completed_tasks)
+
+    try:
+        processor = build_default_event_processor(engine)
+
+        # 1. Duplicate task_created -> stays (1, 1, 0) in project and overall slices
+        create_event = {
+            "event_id": event_ids[0],
+            "event_type": "task_created",
+            "task_id": 7701,
+            "user_id": user_a,
+            "assignee_id": user_a,
+            "project_id": project_id,
+            "occurred_at": "2031-09-10T09:00:00Z",
+        }
+        await processor.process_event(create_event)
+        await processor.process_event(create_event)
+        assert await _snapshot(user_a, project_id) == (1, 1, 0)
+        assert await _snapshot(user_a, None) == (1, 1, 0)
+
+        # 2. Duplicate task_reassigned (user_a -> user_b) -> applied once
+        reassign_event = {
+            "event_id": event_ids[1],
+            "event_type": "task_reassigned",
+            "task_id": 7701,
+            "old_assignee_id": user_a,
+            "new_assignee_id": user_b,
+            "project_id": project_id,
+            "occurred_at": "2031-09-10T10:00:00Z",
+        }
+        await processor.process_event(reassign_event)
+        a_proj_after_reassign = await _snapshot(user_a, project_id)
+        a_all_after_reassign = await _snapshot(user_a, None)
+        b_proj_after_reassign = await _snapshot(user_b, project_id)
+        b_all_after_reassign = await _snapshot(user_b, None)
+        assert b_proj_after_reassign == (1, 1, 0)
+        assert b_all_after_reassign == (1, 1, 0)
+
+        await processor.process_event(reassign_event)
+        assert await _snapshot(user_a, project_id) == a_proj_after_reassign
+        assert await _snapshot(user_a, None) == a_all_after_reassign
+        assert await _snapshot(user_b, project_id) == b_proj_after_reassign
+        assert await _snapshot(user_b, None) == b_all_after_reassign
+
+        # 3. Duplicate task_completed -> applied once for user_b
+        complete_event = {
+            "event_id": event_ids[2],
+            "event_type": "task_completed",
+            "task_id": 7701,
+            "assignee_id": user_b,
+            "project_id": project_id,
+            "occurred_at": "2031-09-10T11:00:00Z",
+        }
+        await processor.process_event(complete_event)
+        assert await _snapshot(user_b, project_id) == (1, 0, 1)
+        assert await _snapshot(user_b, None) == (1, 0, 1)
+        await processor.process_event(complete_event)
+        assert await _snapshot(user_b, project_id) == (1, 0, 1)
+        assert await _snapshot(user_b, None) == (1, 0, 1)
+
+        # 4. Duplicate task_deleted -> applied once for user_b
+        delete_event = {
+            "event_id": event_ids[3],
+            "event_type": "task_deleted",
+            "task_id": 7701,
+            "assignee_id": user_b,
+            "project_id": project_id,
+            "was_completed": True,
+            "occurred_at": "2031-09-10T12:00:00Z",
+        }
+        await processor.process_event(delete_event)
+        b_proj_after_delete = await _snapshot(user_b, project_id)
+        b_all_after_delete = await _snapshot(user_b, None)
+        await processor.process_event(delete_event)
+        assert await _snapshot(user_b, project_id) == b_proj_after_delete
+        assert await _snapshot(user_b, None) == b_all_after_delete
+
+        # 5. Duplicate task_restored -> applied once for user_b
+        restore_event = {
+            "event_id": event_ids[4],
+            "event_type": "task_restored",
+            "task_id": 7701,
+            "assignee_id": user_b,
+            "project_id": project_id,
+            "occurred_at": "2031-09-10T13:00:00Z",
+        }
+        await processor.process_event(restore_event)
+        b_proj_after_restore = await _snapshot(user_b, project_id)
+        b_all_after_restore = await _snapshot(user_b, None)
+        await processor.process_event(restore_event)
+        assert await _snapshot(user_b, project_id) == b_proj_after_restore
+        assert await _snapshot(user_b, None) == b_all_after_restore
+    finally:
+        from app.calculators.task_load import _DEDUP_MARKER_DATE, _dedup_key_and_bucket
+
+        dedup_keys = [_dedup_key_and_bucket(eid)[0] for eid in event_ids]
+        async with session_factory() as cleanup:
+            await cleanup.execute(
+                delete(UserTaskLoadModel).where(UserTaskLoadModel.user_id.in_([user_a, user_b]))
+            )
+            await cleanup.execute(
+                delete(AnalyticsSummaryModel).where(
+                    (
+                        (AnalyticsSummaryModel.period_start == event_date)
+                        & (AnalyticsSummaryModel.period_end == event_date)
+                    )
+                    | (
+                        (AnalyticsSummaryModel.period_start == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.period_end == _DEDUP_MARKER_DATE)
+                        & (AnalyticsSummaryModel.metric_key.in_(dedup_keys))
+                    )
+                )
+            )
+            await cleanup.commit()
+        await engine.dispose()
