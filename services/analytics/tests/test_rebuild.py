@@ -1600,10 +1600,20 @@ async def test_concurrent_rebuilds_do_not_exhaust_connection_pool(clean_db: None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("project_id", "board_id", "task_id", "user_id", "event_day"),
+    (
+        "project_id",
+        "board_id",
+        "task_id",
+        "user_id",
+        "event_day",
+        "old_column_id",
+        "new_column_id",
+        "is_final",
+    ),
     [
-        (81201, 81202, 81203, 81204, dt.date(2026, 8, 17)),
-        (91211, 91212, 91213, 91214, dt.date(2026, 9, 23)),
+        (81201, 81202, 81203, 81204, dt.date(2026, 8, 17), None, 81220, False),
+        (91211, 91212, 91213, 91214, dt.date(2026, 9, 23), None, 91220, False),
+        (207121, 207122, 207123, 207124, dt.date(2026, 4, 19), 207125, 207126, True),
     ],
 )
 async def test_two_workers_replaying_one_move_do_not_duplicate_rows(
@@ -1613,6 +1623,9 @@ async def test_two_workers_replaying_one_move_do_not_duplicate_rows(
     task_id: int,
     user_id: int,
     event_day: dt.date,
+    old_column_id: int | None,
+    new_column_id: int,
+    is_final: bool,
 ) -> None:
     """Два воркера одновременно получают одно событие и не дублируют производные строки."""
 
@@ -1638,19 +1651,32 @@ async def test_two_workers_replaying_one_move_do_not_duplicate_rows(
         }
     )
 
+    if old_column_id is not None:
+        async with async_session_factory() as session:
+            await TaskDwellTimeRepository(session).open_interval(
+                task_id=task_id,
+                column_id=old_column_id,
+                project_id=project_id,
+                board_id=board_id,
+                entered_at=created_at,
+                user_id=user_id,
+            )
+
     payload = {
         "event_id": f"qa-112-moved-{task_id}",
         "event_type": "task_moved",
         "task_id": task_id,
         "project_id": project_id,
         "board_id": board_id,
-        "new_column_id": 81220,
+        "new_column_id": new_column_id,
         "user_id": user_id,
         "assignee_id": user_id,
         "was_final": False,
-        "is_final": False,
+        "is_final": is_final,
         "occurred_at": moved_at.isoformat(),
     }
+    if old_column_id is not None:
+        payload["old_column_id"] = old_column_id
     acknowledged: list[str] = []
     redis_stub = AckOnlyRedis()
     workers = [
@@ -1683,7 +1709,7 @@ async def test_two_workers_replaying_one_move_do_not_duplicate_rows(
                     await session.scalars(
                         select(TaskDwellTimeModel).where(
                             TaskDwellTimeModel.task_id == task_id,
-                            TaskDwellTimeModel.column_id == 81220,
+                            TaskDwellTimeModel.column_id == new_column_id,
                         )
                     )
                 ).all()
@@ -1702,10 +1728,28 @@ async def test_two_workers_replaying_one_move_do_not_duplicate_rows(
         assert len(dwell_rows) == 1
         assert dwell_rows[0].entered_at == moved_at
         assert dwell_rows[0].left_at is None
+        if old_column_id is not None:
+            async with async_session_factory() as session:
+                old_rows = list(
+                    (
+                        await session.scalars(
+                            select(TaskDwellTimeModel).where(
+                                TaskDwellTimeModel.task_id == task_id,
+                                TaskDwellTimeModel.column_id == old_column_id,
+                            )
+                        )
+                    ).all()
+                )
+            assert len(old_rows) == 1
+            assert old_rows[0].left_at == moved_at
+            assert old_rows[0].dwell_seconds == 75 * 60
         assert {
             (row.project_id, row.total_tasks, row.active_tasks, row.completed_tasks)
             for row in load_rows
-        } == {(project_id, 1, 1, 0), (None, 1, 1, 0)}
+        } == {
+            (project_id, 1, 0 if is_final else 1, 1 if is_final else 0),
+            (None, 1, 0 if is_final else 1, 1 if is_final else 0),
+        }
         assert len(load_rows) == 2
 
     assert sorted(acknowledged) == sorted([deliveries[0].message_id, deliveries[1].message_id] * 2)
