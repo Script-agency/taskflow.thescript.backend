@@ -7,6 +7,7 @@ from app.orchestration.event_processor import (
     build_default_event_processor,
 )
 from app.orchestration.rebuild_service import (
+    RebuildLockError,
     RebuildResult,
     RebuildService,
     action_log_to_payload,
@@ -17,6 +18,7 @@ __all__ = [
     "EventProcessingError",
     "EventProcessor",
     "HandlerNotRegisteredError",
+    "RebuildLockError",
     "RebuildResult",
     "RebuildService",
     "UnroutableEventError",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 from collections.abc import AsyncIterator
 from decimal import Decimal
@@ -8,7 +9,9 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.calculators.summary import SummaryCalculator
 from app.config import settings
@@ -30,7 +33,7 @@ from app.infrastructure.repositories import (
     TaskDwellTimeRepository,
     UserTaskLoadRepository,
 )
-from app.orchestration.rebuild_service import RebuildService
+from app.orchestration.rebuild_service import RebuildLockError, RebuildService
 
 PROJECT_A = 9951
 PROJECT_B = 9952
@@ -1073,3 +1076,521 @@ async def test_project_rebuild_reconciles_sparse_dates_with_intermediate_other_p
     await service.rebuild(project_id=PROJECT_A)
     snap_after = await _snapshot_derived_tables()
     assert snap_after == baseline
+
+
+@pytest.mark.asyncio
+async def test_period_rebuild_closes_post_period_dwell_interval_without_duplicate_open(
+    clean_db: None,
+) -> None:
+    """Периодный rebuild закрывает интервал событием после period_end без двух открытых строк."""
+    t_jan01 = dt.datetime(2026, 1, 1, 10, 0, 0)
+    t_jan05 = dt.datetime(2026, 1, 5, 10, 0, 0)
+    t_jan08 = dt.datetime(2026, 1, 8, 10, 0, 0)
+    t_jan10 = dt.datetime(2026, 1, 10, 10, 0, 0)
+
+    task_revisit = 995103
+    task_completed_after = 995104
+
+    async with async_session_factory() as session:
+        session.add_all(
+            [
+                # Сценарий из ревью: Jan 1 -> Jan 5 (col 11) -> Jan 10 (col 12), + no-op на Jan 8.
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1},
+                    created_at=t_jan01,
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.moved",
+                    entity_type="task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_PROGRESS},
+                    created_at=t_jan05,
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.moved",
+                    entity_type="task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"oldColumnId": COL_PROGRESS, "newColumnId": COL_PROGRESS},
+                    created_at=t_jan08,
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.moved",
+                    entity_type="task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={
+                        "oldColumnId": COL_PROGRESS,
+                        "newColumnId": COL_DONE,
+                        "isFinal": True,
+                    },
+                    created_at=t_jan10,
+                ),
+                # Сценарий возврата в ту же колонку 10 после period_end (остаётся открытой).
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=task_revisit,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1},
+                    created_at=t_jan01,
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.moved",
+                    entity_type="task",
+                    entity_id=task_revisit,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_PROGRESS},
+                    created_at=t_jan05,
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.moved",
+                    entity_type="task",
+                    entity_id=task_revisit,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"oldColumnId": COL_PROGRESS, "newColumnId": COL_TODO},
+                    created_at=t_jan10,
+                ),
+                # Сценарий закрытия через task.completed после period_end.
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=task_completed_after,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1},
+                    created_at=t_jan01,
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.moved",
+                    entity_type="task",
+                    entity_id=task_completed_after,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_PROGRESS},
+                    created_at=t_jan05,
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.completed",
+                    entity_type="task",
+                    entity_id=task_completed_after,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"assigneeId": USER_1},
+                    created_at=t_jan10,
+                ),
+            ],
+        )
+        await session.commit()
+
+    service = RebuildService(engine, batch_size=2)
+    await service.rebuild()
+    baseline = await _snapshot_derived_tables()
+
+    dwell_a1_base = [r for r in baseline["dwell_time"] if r[0] == TASK_A1]
+    col11_base = [r for r in dwell_a1_base if r[1] == COL_PROGRESS]
+    assert len(col11_base) == 1
+    assert col11_base[0][5] == t_jan10
+    assert col11_base[0][6] == 432000
+
+    p_start = dt.date(2026, 1, 1)
+    p_end = dt.date(2026, 1, 7)
+
+    await service.rebuild(period_start=p_start, period_end=p_end)
+    snap_after_1 = await _snapshot_derived_tables()
+    await service.rebuild(period_start=p_start, period_end=p_end)
+    snap_after_2 = await _snapshot_derived_tables()
+
+    assert snap_after_1 == baseline
+    assert snap_after_2 == baseline
+
+    for tid in (TASK_A1, task_revisit, task_completed_after):
+        open_intervals = [r for r in snap_after_1["dwell_time"] if r[0] == tid and r[5] is None]
+        assert len(open_intervals) <= 1
+
+    # Проверяем также запуск периодного rebuild на пустой таблице dwell_time.
+    async with async_session_factory() as session:
+        await session.execute(delete(TaskDwellTimeModel))
+        await session.commit()
+
+    await service.rebuild(period_start=p_start, period_end=p_end)
+    snap_from_empty = await _snapshot_derived_tables()
+    col11_from_empty = [
+        r for r in snap_from_empty["dwell_time"] if r[0] == TASK_A1 and r[1] == COL_PROGRESS
+    ]
+    assert len(col11_from_empty) == 1
+    assert col11_from_empty[0][5] == t_jan10
+    assert col11_from_empty[0][6] == 432000
+    assert [r for r in snap_from_empty["dwell_time"] if r[0] == TASK_A1 and r[5] is None] == []
+
+
+@pytest.mark.asyncio
+async def test_project_rebuild_matches_full_rebuild_for_reassigned_projectless_task(
+    clean_db: None,
+) -> None:
+    """rebuild(project_id) точно восстанавливает общий task-load при переназначении без проекта."""
+    project_id = 701
+    board_id = 711
+    user_55 = 55
+    user_66 = 66
+    actor_99 = 99
+    projectless_task_1 = 701001
+    projectless_task_2 = 701002
+    proj_task_1 = 701101
+    proj_task_2 = 701102
+    proj_task_3 = 701103
+
+    jan_1 = dt.date(2026, 1, 1)
+    jan_2 = dt.date(2026, 1, 2)
+
+    async with async_session_factory() as session:
+        session.add_all(
+            [
+                # Задача без проекта 1: создана для 55, переназначена на 66 актором 99.
+                ActionLogModel(
+                    user_id=user_55,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=projectless_task_1,
+                    project_id=None,
+                    board_id=None,
+                    company_id=COMPANY_ID,
+                    metadata_={"assigneeId": user_55},
+                    created_at=dt.datetime.combine(jan_1, dt.time(9, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=actor_99,
+                    action_type="task.assigned",
+                    entity_type="task",
+                    entity_id=projectless_task_1,
+                    project_id=None,
+                    board_id=None,
+                    company_id=COMPANY_ID,
+                    metadata_={"oldAssigneeId": user_55, "newAssigneeId": user_66},
+                    created_at=dt.datetime.combine(jan_2, dt.time(9, 0, 0)),
+                ),
+                # Задача без проекта 2: создана актором 99 на 55, переназначена без oldAssigneeId
+                # и завершена актором 99 (проверяет восстановление по полной истории задачи).
+                ActionLogModel(
+                    user_id=actor_99,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=projectless_task_2,
+                    project_id=None,
+                    board_id=None,
+                    company_id=COMPANY_ID,
+                    metadata_={"assigneeId": user_55},
+                    created_at=dt.datetime.combine(jan_1, dt.time(10, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=actor_99,
+                    action_type="task.assigned",
+                    entity_type="task",
+                    entity_id=projectless_task_2,
+                    project_id=None,
+                    board_id=None,
+                    company_id=COMPANY_ID,
+                    metadata_={"newAssigneeId": user_66},
+                    created_at=dt.datetime.combine(jan_2, dt.time(9, 30, 0)),
+                ),
+                ActionLogModel(
+                    user_id=actor_99,
+                    action_type="task.completed",
+                    entity_type="task",
+                    entity_id=projectless_task_2,
+                    project_id=None,
+                    board_id=None,
+                    company_id=COMPANY_ID,
+                    metadata_={},
+                    created_at=dt.datetime.combine(jan_2, dt.time(10, 0, 0)),
+                ),
+                # Проектные задачи в project_id=701 в тот же день.
+                ActionLogModel(
+                    user_id=user_55,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=proj_task_1,
+                    project_id=project_id,
+                    board_id=board_id,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assigneeId": user_55},
+                    created_at=dt.datetime.combine(jan_2, dt.time(11, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=user_55,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=proj_task_2,
+                    project_id=project_id,
+                    board_id=board_id,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assigneeId": user_55},
+                    created_at=dt.datetime.combine(jan_2, dt.time(12, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=user_66,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=proj_task_3,
+                    project_id=project_id,
+                    board_id=board_id,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assigneeId": user_66},
+                    created_at=dt.datetime.combine(jan_2, dt.time(13, 0, 0)),
+                ),
+            ],
+        )
+        await session.commit()
+
+    service = RebuildService(engine, batch_size=2)
+    await service.rebuild()
+    full_snap = await _snapshot_derived_tables()
+
+    user55_jan2_full = [
+        r for r in full_snap["user_task_load"] if r[0] == user_55 and r[1] is None and r[2] == jan_2
+    ]
+    user66_jan2_full = [
+        r for r in full_snap["user_task_load"] if r[0] == user_66 and r[1] is None and r[2] == jan_2
+    ]
+    assert user55_jan2_full == [(user_55, None, jan_2, 2, 2, 0)]
+    assert user66_jan2_full == [(user_66, None, jan_2, 3, 2, 1)]
+
+    await service.rebuild(project_id=project_id)
+    proj_snap_1 = await _snapshot_derived_tables()
+
+    await service.rebuild(project_id=project_id)
+    proj_snap_2 = await _snapshot_derived_tables()
+
+    assert proj_snap_1 == full_snap
+    assert proj_snap_2 == full_snap
+
+
+@pytest.mark.asyncio
+async def test_project_rebuild_invalidates_redis_cache_for_all_reassigned_users(
+    clean_db: None,
+) -> None:
+    """Project-only rebuild сбрасывает кэш Redis для инициатора, старого и нового исполнителей."""
+    project_id = 701
+    board_id = 711
+    user_55 = 55
+    user_66 = 66
+    user_77 = 77
+    actor_99 = 99
+    unrelated_user = 888
+    task_1 = 702001
+    task_2 = 702002
+
+    day = dt.date(2026, 1, 2)
+    async with async_session_factory() as session:
+        session.add_all(
+            [
+                ActionLogModel(
+                    user_id=user_55,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=task_1,
+                    project_id=project_id,
+                    board_id=board_id,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assigneeId": user_55},
+                    created_at=dt.datetime.combine(day, dt.time(9, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=actor_99,
+                    action_type="task.assigned",
+                    entity_type="task",
+                    entity_id=task_1,
+                    project_id=project_id,
+                    board_id=board_id,
+                    company_id=COMPANY_ID,
+                    metadata_={"oldAssigneeId": user_55, "newAssigneeId": user_66},
+                    created_at=dt.datetime.combine(day, dt.time(10, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=actor_99,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=task_2,
+                    project_id=project_id,
+                    board_id=board_id,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assignedTo": user_77},
+                    created_at=dt.datetime.combine(day, dt.time(11, 0, 0)),
+                ),
+            ],
+        )
+        await session.commit()
+
+    redis_client = RedisClient(redis_url=settings.redis_url)
+    await redis_client.connect()
+    keys_to_invalidate = [
+        f"analytics:summary:user:{user_55}:all:all",
+        f"analytics:summary:user:{user_66}:all:all",
+        f"analytics:summary:user:{user_77}:all:all",
+        f"analytics:summary:user:{actor_99}:all:all",
+        f"analytics:summary:project:{project_id}:all:all",
+    ]
+    unrelated_key = f"analytics:summary:user:{unrelated_user}:all:all"
+    try:
+        for key in (*keys_to_invalidate, unrelated_key):
+            await redis_client.set_cache(key, {"stale": True}, ttl=120)
+
+        service = RebuildService(engine, redis_client=redis_client, batch_size=2)
+        result = await service.rebuild(project_id=project_id)
+
+        assert result.status == "completed"
+        assert result.cache_keys_invalidated >= len(keys_to_invalidate)
+        for key in keys_to_invalidate:
+            assert await redis_client.get_cache(key) is None
+        assert await redis_client.get_cache(unrelated_key) == {"stale": True}
+    finally:
+        await redis_client.invalidate_cache(*keys_to_invalidate, unrelated_key)
+        await redis_client.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_rebuilds_do_not_exhaust_connection_pool(clean_db: None) -> None:
+    """15 одновременных rebuild не исчерпывают пул и не падают с QueuePool TimeoutError."""
+    day = dt.date(2026, 11, 10)
+    async with async_session_factory() as session:
+        session.add_all(
+            [
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1, "storyPoints": 5},
+                    created_at=dt.datetime.combine(day, dt.time(9, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.moved",
+                    entity_type="task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={
+                        "oldColumnId": COL_TODO,
+                        "newColumnId": COL_DONE,
+                        "isFinal": True,
+                    },
+                    created_at=dt.datetime.combine(day, dt.time(11, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="comment.added",
+                    entity_type="task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"commentId": 42},
+                    created_at=dt.datetime.combine(day, dt.time(12, 0, 0)),
+                ),
+            ],
+        )
+        await session.commit()
+
+    pool_engine = create_async_engine(
+        settings.mysql_dsn,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=10,
+        pool_timeout=2,
+    )
+    small_engine = create_async_engine(
+        settings.mysql_dsn,
+        pool_pre_ping=True,
+        pool_size=2,
+        max_overflow=0,
+        pool_timeout=1,
+    )
+    try:
+        # 1. 15 параллельных вызовов на независимых экземплярах RebuildService завершаются штатно.
+        results = await asyncio.gather(
+            *(
+                RebuildService(pool_engine, batch_size=2, lock_timeout_seconds=60).rebuild()
+                for _ in range(15)
+            ),
+        )
+        assert len(results) == 15
+        assert all(res.status == "completed" and res.processed_events == 3 for res in results)
+
+        snap_concurrent = await _snapshot_derived_tables()
+        await RebuildService(pool_engine, batch_size=2).rebuild()
+        snap_single = await _snapshot_derived_tables()
+        assert snap_concurrent == snap_single
+
+        # 2. Если внешний процесс удерживает rb:global, конкурентные вызовы возвращают
+        #    явный RebuildLockError, а не случайный SQLAlchemy QueuePool TimeoutError.
+        async with pool_engine.connect() as external_conn:
+            ac_conn = await external_conn.execution_options(isolation_level="AUTOCOMMIT")
+            acquired = (await ac_conn.execute(text("SELECT GET_LOCK('rb:global', 0)"))).scalar_one()
+            assert acquired == 1
+            try:
+                outcomes = await asyncio.gather(
+                    *(
+                        RebuildService(
+                            small_engine,
+                            batch_size=2,
+                            lock_timeout_seconds=0.3,
+                        ).rebuild()
+                        for _ in range(15)
+                    ),
+                    return_exceptions=True,
+                )
+            finally:
+                await ac_conn.execute(text("SELECT RELEASE_LOCK('rb:global')"))
+
+        assert len(outcomes) == 15
+        assert all(isinstance(exc, RebuildLockError) for exc in outcomes)
+        assert not any(isinstance(exc, SQLAlchemyTimeoutError) for exc in outcomes)
+
+        # После снятия внешнего лока сервис сразу продолжает работать штатно.
+        recovered = await RebuildService(
+            pool_engine,
+            batch_size=2,
+            lock_timeout_seconds=5,
+        ).rebuild()
+        assert recovered.status == "completed"
+        assert recovered.processed_events == 3
+    finally:
+        await small_engine.dispose()
+        await pool_engine.dispose()

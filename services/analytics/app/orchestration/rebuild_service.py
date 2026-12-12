@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import calendar
 import datetime as dt
 import hashlib
 import logging
+import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, cast
+from weakref import WeakKeyDictionary
 
 from redis.exceptions import RedisError
 from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text
@@ -37,6 +40,7 @@ from app.infrastructure.repositories import (
 )
 
 __all__ = [
+    "RebuildLockError",
     "RebuildResult",
     "RebuildService",
     "action_log_to_payload",
@@ -159,6 +163,47 @@ _PROJECT_CACHE_PATTERNS: tuple[str, ...] = (
     "analytics:task_load:*",
     "analytics:cache:*",
 )
+_AFFECTED_USER_KEYS: tuple[str, ...] = (
+    "user_id",
+    "userId",
+    "assignee_id",
+    "assigneeId",
+    "assigned_to",
+    "assignedTo",
+    "old_assignee_id",
+    "oldAssigneeId",
+    "previous_assignee_id",
+    "previousAssigneeId",
+    "new_assignee_id",
+    "newAssigneeId",
+    "executor_id",
+    "executorId",
+    "old_executor_id",
+    "oldExecutorId",
+    "new_executor_id",
+    "newExecutorId",
+    "old_user_id",
+    "oldUserId",
+    "member_user_id",
+    "memberUserId",
+    "target_user_id",
+    "targetUserId",
+    "author_id",
+    "authorId",
+    "created_by",
+    "createdBy",
+    "moved_by",
+    "movedBy",
+)
+_LOCK_POLL_INTERVAL_SECONDS = 0.05
+_IN_PROCESS_REBUILD_LOCKS: WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    dict[tuple[str, str], asyncio.Lock],
+] = WeakKeyDictionary()
+
+
+class RebuildLockError(TimeoutError):
+    """Выбрасывается, если блокировка пересчёта не получена за отведённый таймаут."""
 
 
 @dataclass(frozen=True)
@@ -249,10 +294,18 @@ class _SummarySnapshotRow:
 @dataclass(frozen=True)
 class _FilteredScanInfo:
     board_ids: set[int]
+    company_ids: set[int]
     task_ids: set[int]
-    event_ids: list[str]
     dates: set[dt.date]
     user_ids: set[int]
+
+
+@dataclass
+class _ProjectlessTaskState:
+    exists: bool = False
+    assignee_id: int | None = None
+    is_completed: bool = False
+    is_deleted: bool = False
 
 
 def _utc_now_naive() -> dt.datetime:
@@ -283,6 +336,29 @@ def _extract_int(
                     return int(value.strip())
                 except ValueError:
                     continue
+    return None
+
+
+def _extract_strict_int(
+    payload: Mapping[str, Any],
+    *keys: str,
+    metadata: Mapping[str, Any] | None = None,
+) -> int | None:
+    sources: tuple[Mapping[str, Any], ...] = (
+        (payload, metadata) if metadata is not None else (payload,)
+    )
+    for key in keys:
+        for source in sources:
+            value = source.get(key)
+            if value is None or isinstance(value, bool):
+                continue
+            if isinstance(value, int):
+                return value
+            if isinstance(value, str) and value.strip():
+                try:
+                    return int(value.strip())
+                except ValueError as exc:
+                    raise ValueError(f"Invalid integer field {key}={value!r}") from exc
     return None
 
 
@@ -370,30 +446,75 @@ def action_log_to_payload(row: ActionLogModel) -> dict[str, Any]:
     return payload
 
 
+def _get_in_process_rebuild_lock(db_engine: AsyncEngine, lock_name: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    loop_locks = _IN_PROCESS_REBUILD_LOCKS.setdefault(loop, {})
+    key = (str(db_engine.url), lock_name)
+    lock = loop_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        loop_locks[key] = lock
+    return lock
+
+
 @asynccontextmanager
 async def _rebuild_advisory_lock(
     db_engine: AsyncEngine,
     *,
-    timeout_seconds: int,
+    timeout_seconds: float,
 ) -> AsyncIterator[None]:
     lock_name = "rb:global"
-    async with db_engine.connect() as lock_conn:
-        ac_conn = await lock_conn.execution_options(isolation_level="AUTOCOMMIT")
-        acquired: Any = (
-            await ac_conn.execute(
-                text("SELECT GET_LOCK(:name, :timeout)"),
-                {"name": lock_name, "timeout": timeout_seconds},
-            )
-        ).scalar_one()
-        if acquired != 1:
-            raise TimeoutError(f"Could not acquire rebuild advisory lock: {lock_name}")
-        try:
-            yield
-        finally:
-            await ac_conn.execute(
-                text("SELECT RELEASE_LOCK(:name)"),
-                {"name": lock_name},
-            )
+    deadline = time.monotonic() + timeout_seconds
+    local_lock = _get_in_process_rebuild_lock(db_engine, lock_name)
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RebuildLockError(f"Could not acquire rebuild advisory lock: {lock_name}")
+    try:
+        await asyncio.wait_for(local_lock.acquire(), timeout=remaining)
+    except TimeoutError as exc:
+        raise RebuildLockError(
+            f"Could not acquire rebuild advisory lock: {lock_name}",
+        ) from exc
+
+    try:
+        while True:
+            async with db_engine.connect() as lock_conn:
+                ac_conn = await lock_conn.execution_options(isolation_level="AUTOCOMMIT")
+                acquired: Any = (
+                    await ac_conn.execute(
+                        text("SELECT GET_LOCK(:name, 0)"),
+                        {"name": lock_name},
+                    )
+                ).scalar_one()
+                if acquired == 1:
+                    try:
+                        yield
+                    finally:
+                        released = False
+                        try:
+                            await ac_conn.execute(
+                                text("SELECT RELEASE_LOCK(:name)"),
+                                {"name": lock_name},
+                            )
+                            released = True
+                        finally:
+                            if not released:
+                                await lock_conn.invalidate()
+                    return
+                if acquired is None:
+                    raise RebuildLockError(
+                        f"MySQL failed while acquiring rebuild advisory lock: {lock_name}",
+                    )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RebuildLockError(
+                    f"Could not acquire rebuild advisory lock: {lock_name}",
+                )
+            await asyncio.sleep(min(_LOCK_POLL_INTERVAL_SECONDS, remaining))
+    finally:
+        local_lock.release()
 
 
 class RebuildService:
@@ -406,13 +527,13 @@ class RebuildService:
         redis_client: RedisClient | None = None,
         php_client: PHPClient | None = None,
         batch_size: int = 500,
-        lock_timeout_seconds: int = 60,
+        lock_timeout_seconds: float = 60,
     ) -> None:
         """Инициализирует сервис пулом MySQL и опциональными клиентами Redis и PHP."""
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
-        if lock_timeout_seconds < 1:
-            raise ValueError("lock_timeout_seconds must be >= 1")
+        if lock_timeout_seconds <= 0:
+            raise ValueError("lock_timeout_seconds must be > 0")
         self._db_engine = db_engine
         self._session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
             bind=db_engine,
@@ -478,15 +599,15 @@ class RebuildService:
                             batch_size=effective_batch_size,
                         )
                         affected_boards.update(scan_info.board_ids)
+                        affected_companies.update(scan_info.company_ids)
                         affected_dates.update(scan_info.dates)
                         affected_load_users.update(scan_info.user_ids)
+                        affected_users.update(scan_info.user_ids)
 
                         cleared_scopes = await self._clear_filtered_derived_tables(
                             session,
                             project_id=project_id,
                             board_ids=scan_info.board_ids,
-                            task_ids=scan_info.task_ids,
-                            event_ids=scan_info.event_ids,
                             affected_dates=scan_info.dates,
                             period_start=period_start,
                             period_end=period_end,
@@ -588,11 +709,35 @@ class RebuildService:
                         last_created_at = last_row.created_at
                         last_id = last_row.id
 
+                    if period_end is not None:
+                        await self._close_post_period_dwell_intervals(
+                            session,
+                            project_id=project_id,
+                            period_start=period_start,
+                            period_end=period_end,
+                            dwell_repo=dwell_repo,
+                            batch_size=effective_batch_size,
+                        )
+                        if scan_info is not None and scan_info.task_ids:
+                            await self._fast_forward_post_period_task_states(
+                                session,
+                                task_ids=scan_info.task_ids,
+                                period_end=period_end,
+                                final_columns_cache=final_columns_cache,
+                                project_final_columns=project_final_columns,
+                                token=token,
+                                batch_size=effective_batch_size,
+                            )
+
                     if project_id is not None:
                         await self._recompute_user_total_load_slices(
                             session,
                             task_load_repo=task_load_repo,
                             user_ids=affected_load_users,
+                            final_columns_cache=final_columns_cache,
+                            project_final_columns=project_final_columns,
+                            batch_size=effective_batch_size,
+                            token=token,
                         )
                         await self._reconcile_cross_project_summaries_on_dates(
                             session,
@@ -647,6 +792,15 @@ class RebuildService:
                         period_start=period_start,
                         period_end=period_end,
                     )
+
+        affected_users.update(affected_load_users)
+        for scope_type, scope_id in affected_summary_scopes:
+            if scope_type == "user":
+                affected_users.add(scope_id)
+            elif scope_type == "company":
+                affected_companies.add(scope_id)
+            elif scope_type == "board":
+                affected_boards.add(scope_id)
 
         invalidated_keys = await self._invalidate_redis_cache(
             is_full_rebuild=is_full_rebuild,
@@ -755,8 +909,8 @@ class RebuildService:
         batch_size: int,
     ) -> _FilteredScanInfo:
         board_ids: set[int] = set()
+        company_ids: set[int] = set()
         task_ids: set[int] = set()
-        event_ids: list[str] = []
         dates: set[dt.date] = set()
         user_ids: set[int] = set()
 
@@ -776,28 +930,35 @@ class RebuildService:
             if not batch:
                 break
 
+            batch_event_ids: list[str] = []
+            batch_task_ids: set[int] = set()
+
             for row in batch:
-                event_ids.append(f"action_log:{row.id}")
+                batch_event_ids.append(f"action_log:{row.id}")
                 dates.add(row.created_at.date())
                 user_ids.add(row.user_id)
                 if row.board_id is not None:
                     board_ids.add(row.board_id)
+                if row.company_id is not None:
+                    company_ids.add(row.company_id)
                 if row.entity_type.strip().lower() == "task":
-                    task_ids.add(row.entity_id)
+                    batch_task_ids.add(row.entity_id)
                 if isinstance(row.metadata_, Mapping):
-                    for key in (
-                        "assignee_id",
-                        "assigneeId",
-                        "assigned_to",
-                        "assignedTo",
-                        "old_assignee_id",
-                        "oldAssigneeId",
-                        "new_assignee_id",
-                        "newAssigneeId",
-                    ):
+                    for key in _AFFECTED_USER_KEYS:
                         uid = _extract_int(row.metadata_, key)
                         if uid is not None:
                             user_ids.add(uid)
+
+            await self._delete_dedup_markers(
+                session,
+                event_ids=batch_event_ids,
+                delete_task_load=True,
+                delete_summary=True,
+            )
+            if batch_task_ids:
+                await self._delete_task_state_markers(session, task_ids=batch_task_ids)
+                if period_start is not None or period_end is not None:
+                    task_ids.update(batch_task_ids)
 
             last_row = batch[-1]
             last_created_at = last_row.created_at
@@ -822,6 +983,15 @@ class RebuildService:
                 if uid is not None:
                     user_ids.add(int(uid))
 
+            ktu_users_stmt = (
+                select(KtuRecordModel.user_id)
+                .where(KtuRecordModel.project_id == project_id)
+                .distinct()
+            )
+            for uid in (await session.scalars(ktu_users_stmt)).all():
+                if uid is not None:
+                    user_ids.add(int(uid))
+
             existing_dates_filters: list[ColumnElement[bool]] = [
                 AnalyticsSummaryModel.scope_type == "project",
                 AnalyticsSummaryModel.scope_id == project_id,
@@ -841,11 +1011,29 @@ class RebuildService:
 
         return _FilteredScanInfo(
             board_ids=board_ids,
+            company_ids=company_ids,
             task_ids=task_ids,
-            event_ids=event_ids,
             dates=dates,
             user_ids=user_ids,
         )
+
+    @staticmethod
+    async def _delete_task_state_markers(
+        session: AsyncSession,
+        *,
+        task_ids: set[int],
+    ) -> None:
+        sorted_tasks = sorted(task_ids)
+        for idx in range(0, len(sorted_tasks), _SQL_CHUNK_SIZE):
+            task_chunk = sorted_tasks[idx : idx + _SQL_CHUNK_SIZE]
+            await session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.scope_type == "system",
+                    AnalyticsSummaryModel.scope_id.in_(task_chunk),
+                    AnalyticsSummaryModel.period_start == _TASK_STATE_MARKER_DATE,
+                    AnalyticsSummaryModel.period_end == _TASK_STATE_MARKER_DATE,
+                ),
+            )
 
     async def _clear_filtered_derived_tables(
         self,
@@ -853,8 +1041,6 @@ class RebuildService:
         *,
         project_id: int | None,
         board_ids: set[int],
-        task_ids: set[int],
-        event_ids: Sequence[str],
         affected_dates: set[dt.date],
         period_start: dt.date | None,
         period_end: dt.date | None,
@@ -970,24 +1156,6 @@ class RebuildService:
                 ),
             )
 
-        sorted_tasks = sorted(task_ids)
-        for idx in range(0, len(sorted_tasks), _SQL_CHUNK_SIZE):
-            task_chunk = sorted_tasks[idx : idx + _SQL_CHUNK_SIZE]
-            await session.execute(
-                delete(AnalyticsSummaryModel).where(
-                    AnalyticsSummaryModel.scope_type == "system",
-                    AnalyticsSummaryModel.scope_id.in_(task_chunk),
-                    AnalyticsSummaryModel.period_start == _TASK_STATE_MARKER_DATE,
-                    AnalyticsSummaryModel.period_end == _TASK_STATE_MARKER_DATE,
-                ),
-            )
-
-        await self._delete_dedup_markers(
-            session,
-            event_ids=event_ids,
-            delete_task_load=True,
-            delete_summary=True,
-        )
         return cleared_scopes
 
     async def _delete_dedup_markers(
@@ -1107,30 +1275,138 @@ class RebuildService:
         for task_id, state in sorted(states.items()):
             if not state.exists:
                 continue
-            calc_dt = state.last_dt or cutoff_dt
-            state_values: dict[str, Decimal] = {
-                "task_state.is_completed": Decimal("1" if state.is_completed else "0"),
-                "task_state.is_deleted": Decimal("1" if state.is_deleted else "0"),
-                "task_state.lifetime_counted": Decimal("1" if state.lifetime_counted else "0"),
-                "task_state.lifetime_seconds": Decimal(state.lifetime_seconds),
-            }
-            if state.assignee_id is not None:
-                state_values["task_state.assignee_id"] = Decimal(state.assignee_id)
-            if state.created_ts is not None:
-                state_values["task_state.created_ts"] = Decimal(state.created_ts)
-            if state.completed_ts is not None:
-                state_values["task_state.completed_ts"] = Decimal(state.completed_ts)
+            await self._persist_task_state(
+                summary_repo=summary_repo,
+                task_id=task_id,
+                state=state,
+                fallback_dt=cutoff_dt,
+            )
 
-            for metric_key, metric_value in state_values.items():
-                await summary_repo.upsert_summary(
-                    scope_type="system",
-                    scope_id=task_id,
-                    metric_key=metric_key,
-                    metric_value=metric_value,
-                    period_start=_TASK_STATE_MARKER_DATE,
-                    period_end=_TASK_STATE_MARKER_DATE,
-                    calculated_at=calc_dt,
-                    commit=False,
+    @staticmethod
+    async def _persist_task_state(
+        *,
+        summary_repo: AnalyticsSummaryRepository,
+        task_id: int,
+        state: _PrePeriodTaskState,
+        fallback_dt: dt.datetime,
+    ) -> None:
+        calc_dt = state.last_dt or fallback_dt
+        state_values: dict[str, Decimal] = {
+            "task_state.is_completed": Decimal("1" if state.is_completed else "0"),
+            "task_state.is_deleted": Decimal("1" if state.is_deleted else "0"),
+            "task_state.lifetime_counted": Decimal("1" if state.lifetime_counted else "0"),
+            "task_state.lifetime_seconds": Decimal(state.lifetime_seconds),
+        }
+        if state.assignee_id is not None:
+            state_values["task_state.assignee_id"] = Decimal(state.assignee_id)
+        if state.created_ts is not None:
+            state_values["task_state.created_ts"] = Decimal(state.created_ts)
+        if state.completed_ts is not None:
+            state_values["task_state.completed_ts"] = Decimal(state.completed_ts)
+
+        for metric_key, metric_value in state_values.items():
+            await summary_repo.upsert_summary(
+                scope_type="system",
+                scope_id=task_id,
+                metric_key=metric_key,
+                metric_value=metric_value,
+                period_start=_TASK_STATE_MARKER_DATE,
+                period_end=_TASK_STATE_MARKER_DATE,
+                calculated_at=calc_dt,
+                commit=False,
+            )
+
+    async def _load_task_state_as_pre_period(
+        self,
+        session: AsyncSession,
+        task_id: int,
+    ) -> _PrePeriodTaskState:
+        state_map = await self._load_task_state_map(session, task_id)
+        if not state_map:
+            return _PrePeriodTaskState()
+        return _PrePeriodTaskState(
+            exists=True,
+            is_completed=bool(state_map.get("task_state.is_completed", 0)),
+            is_deleted=bool(state_map.get("task_state.is_deleted", 0)),
+            assignee_id=state_map.get("task_state.assignee_id"),
+            created_ts=state_map.get("task_state.created_ts"),
+            completed_ts=state_map.get("task_state.completed_ts"),
+            lifetime_counted=bool(state_map.get("task_state.lifetime_counted", 0)),
+            lifetime_seconds=max(state_map.get("task_state.lifetime_seconds", 0), 0),
+        )
+
+    async def _fast_forward_post_period_task_states(
+        self,
+        session: AsyncSession,
+        *,
+        task_ids: set[int],
+        period_end: dt.date,
+        final_columns_cache: dict[tuple[str, int], frozenset[int]],
+        project_final_columns: dict[int, set[int]],
+        token: str | None,
+        batch_size: int,
+    ) -> None:
+        next_day = dt.datetime.combine(period_end + dt.timedelta(days=1), dt.time.min)
+        summary_repo = AnalyticsSummaryRepository(session)
+        sorted_tasks = sorted(task_ids)
+
+        for idx in range(0, len(sorted_tasks), _SQL_CHUNK_SIZE):
+            task_chunk = sorted_tasks[idx : idx + _SQL_CHUNK_SIZE]
+            states: dict[int, _PrePeriodTaskState] = {}
+            last_dt: dt.datetime | None = None
+            last_id: int | None = None
+
+            while True:
+                filters: list[ColumnElement[bool]] = [
+                    ActionLogModel.entity_type == "task",
+                    ActionLogModel.entity_id.in_(task_chunk),
+                    ActionLogModel.created_at >= next_day,
+                ]
+                if last_dt is not None and last_id is not None:
+                    filters.append(
+                        or_(
+                            ActionLogModel.created_at > last_dt,
+                            and_(
+                                ActionLogModel.created_at == last_dt,
+                                ActionLogModel.id > last_id,
+                            ),
+                        ),
+                    )
+                stmt = (
+                    select(ActionLogModel)
+                    .where(*filters)
+                    .order_by(ActionLogModel.created_at.asc(), ActionLogModel.id.asc())
+                    .limit(batch_size)
+                )
+                post_rows = list((await session.scalars(stmt)).all())
+                if not post_rows:
+                    break
+
+                for row in post_rows:
+                    tid = row.entity_id
+                    state = states.get(tid)
+                    if state is None:
+                        state = await self._load_task_state_as_pre_period(session, tid)
+                        states[tid] = state
+                    await self._apply_row_to_pre_period_state(
+                        row=row,
+                        state=state,
+                        final_columns_cache=final_columns_cache,
+                        project_final_columns=project_final_columns,
+                        token=token,
+                    )
+
+                last_dt = post_rows[-1].created_at
+                last_id = post_rows[-1].id
+
+            for task_id, state in sorted(states.items()):
+                if not state.exists:
+                    continue
+                await self._persist_task_state(
+                    summary_repo=summary_repo,
+                    task_id=task_id,
+                    state=state,
+                    fallback_dt=next_day,
                 )
 
     async def _apply_row_to_pre_period_state(
@@ -1465,12 +1741,49 @@ class RebuildService:
                     ):
                         tl_payload["token"] = token
 
+                    if action_type in _DWELL_CREATED_EVENTS and not any(
+                        k in tl_payload or k in metadata
+                        for k in ("assignee_id", "assigneeId", "executor_id", "executorId")
+                    ):
+                        assigned_to_val = _extract_int(
+                            tl_payload,
+                            "assigned_to",
+                            "assignedTo",
+                            metadata=metadata,
+                        )
+                        if assigned_to_val is not None:
+                            tl_payload["assignee_id"] = assigned_to_val
+
+                    if action_type in _TASK_ASSIGNED_EVENTS and not any(
+                        k in tl_payload or k in metadata
+                        for k in (
+                            "new_assignee_id",
+                            "newAssigneeId",
+                            "assignee_id",
+                            "assigneeId",
+                            "new_executor_id",
+                            "newExecutorId",
+                            "executor_id",
+                            "executorId",
+                        )
+                    ):
+                        assigned_to_val = _extract_int(
+                            tl_payload,
+                            "assigned_to",
+                            "assignedTo",
+                            metadata=metadata,
+                        )
+                        if assigned_to_val is not None:
+                            tl_payload["new_assignee_id"] = assigned_to_val
+
                     if task_id is not None and action_type in (
                         _TASK_DELETED_EVENTS
                         | _TASK_RESTORED_EVENTS
                         | _DWELL_COMPLETED_EVENTS
                         | _TASK_REOPENED_EVENTS
                         | _DWELL_MOVED_EVENTS
+                        | _TASK_ASSIGNED_EVENTS
+                        | _TASK_UPDATED_EVENTS
                     ):
                         state_map = await self._load_task_state_map(session, task_id)
                         if state_map:
@@ -1488,6 +1801,78 @@ class RebuildService:
                                 tl_payload["is_completed"] = bool(
                                     state_map.get("task_state.is_completed", 0),
                                 )
+                            if action_type in _TASK_ASSIGNED_EVENTS:
+                                if (
+                                    not any(
+                                        k in tl_payload or k in metadata
+                                        for k in (
+                                            "old_assignee_id",
+                                            "oldAssigneeId",
+                                            "previous_assignee_id",
+                                            "previousAssigneeId",
+                                            "old_executor_id",
+                                            "oldExecutorId",
+                                            "old_user_id",
+                                            "oldUserId",
+                                        )
+                                    )
+                                    and "task_state.assignee_id" in state_map
+                                ):
+                                    tl_payload["old_assignee_id"] = state_map[
+                                        "task_state.assignee_id"
+                                    ]
+                                if not any(
+                                    k in tl_payload or k in metadata
+                                    for k in (
+                                        "is_completed",
+                                        "isCompleted",
+                                        "was_completed",
+                                        "wasCompleted",
+                                        "is_final",
+                                        "isFinal",
+                                    )
+                                ):
+                                    tl_payload["is_completed"] = bool(
+                                        state_map.get("task_state.is_completed", 0),
+                                    )
+                            if action_type in _TASK_UPDATED_EVENTS and any(
+                                k in tl_payload or k in metadata
+                                for k in (
+                                    "new_assignee_id",
+                                    "newAssigneeId",
+                                    "assignee_id",
+                                    "assigneeId",
+                                )
+                            ):
+                                if (
+                                    not any(
+                                        k in tl_payload or k in metadata
+                                        for k in (
+                                            "old_assignee_id",
+                                            "oldAssigneeId",
+                                            "previous_assignee_id",
+                                            "previousAssigneeId",
+                                        )
+                                    )
+                                    and "task_state.assignee_id" in state_map
+                                ):
+                                    tl_payload["old_assignee_id"] = state_map[
+                                        "task_state.assignee_id"
+                                    ]
+                                if not any(
+                                    k in tl_payload or k in metadata
+                                    for k in (
+                                        "is_completed",
+                                        "isCompleted",
+                                        "was_completed",
+                                        "wasCompleted",
+                                        "is_final",
+                                        "isFinal",
+                                    )
+                                ):
+                                    tl_payload["is_completed"] = bool(
+                                        state_map.get("task_state.is_completed", 0),
+                                    )
                             if (
                                 action_type in _DWELL_MOVED_EVENTS
                                 and "task_state.is_completed" in state_map
@@ -1507,7 +1892,8 @@ class RebuildService:
                                     state_map["task_state.is_completed"],
                                 )
                             if (
-                                "assignee_id" not in tl_payload
+                                action_type not in (_TASK_ASSIGNED_EVENTS | _TASK_UPDATED_EVENTS)
+                                and "assignee_id" not in tl_payload
                                 and "assigneeId" not in tl_payload
                                 and "assignee_id" not in metadata
                                 and "assigneeId" not in metadata
@@ -1538,6 +1924,7 @@ class RebuildService:
         event_date = row.created_at.date()
         affected_dates.add(event_date)
         affected_users.add(row.user_id)
+        affected_users.update(local_load_users)
         affected_load_users.update(local_load_users)
         if row.board_id is not None:
             affected_boards.add(row.board_id)
@@ -1649,6 +2036,7 @@ class RebuildService:
             .where(
                 TaskDwellTimeModel.task_id == task_id,
                 TaskDwellTimeModel.left_at.is_(None),
+                TaskDwellTimeModel.entered_at <= left_at,
             )
             .order_by(TaskDwellTimeModel.entered_at.desc(), TaskDwellTimeModel.id.desc())
             .limit(1)
@@ -1663,24 +2051,163 @@ class RebuildService:
             )
 
     @staticmethod
+    def _match_post_period_closing_interval(
+        *,
+        ev: ActionLogModel,
+        task_open_rows: Sequence[TaskDwellTimeModel],
+    ) -> TaskDwellTimeModel | None:
+        if not task_open_rows:
+            return None
+        action_type = ev.action_type
+        if action_type in _DWELL_COMPLETED_EVENTS:
+            return task_open_rows[-1]
+        if action_type not in _DWELL_MOVED_EVENTS:
+            return None
+        if ev.project_id is None or ev.board_id is None:
+            return None
+
+        payload = action_log_to_payload(ev)
+        raw_meta = payload.get("metadata")
+        metadata: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+        old_col = _extract_int(
+            payload,
+            "old_column_id",
+            "oldColumnId",
+            "from_column_id",
+            "fromColumnId",
+            metadata=metadata,
+        )
+        new_col = _extract_int(
+            payload,
+            "new_column_id",
+            "newColumnId",
+            "to_column_id",
+            "toColumnId",
+            "column_id",
+            "columnId",
+            metadata=metadata,
+        )
+        if old_col is not None and new_col is not None:
+            if old_col == new_col:
+                return None
+            for open_row in reversed(task_open_rows):
+                if open_row.column_id == old_col:
+                    return open_row
+            return None
+        if new_col is not None:
+            return task_open_rows[-1]
+        return None
+
+    async def _close_post_period_dwell_intervals(
+        self,
+        session: AsyncSession,
+        *,
+        project_id: int | None,
+        period_start: dt.date | None,
+        period_end: dt.date,
+        dwell_repo: TaskDwellTimeRepository,
+        batch_size: int,
+    ) -> None:
+        next_day = dt.datetime.combine(period_end + dt.timedelta(days=1), dt.time.min)
+        dwell_filters: list[ColumnElement[bool]] = [
+            TaskDwellTimeModel.left_at.is_(None),
+            TaskDwellTimeModel.entered_at < next_day,
+        ]
+        if project_id is not None:
+            dwell_filters.append(TaskDwellTimeModel.project_id == project_id)
+        if period_start is not None:
+            dwell_filters.append(
+                TaskDwellTimeModel.entered_at >= dt.datetime.combine(period_start, dt.time.min),
+            )
+
+        closing_action_types = tuple(sorted(_DWELL_MOVED_EVENTS | _DWELL_COMPLETED_EVENTS))
+        last_open_id = 0
+
+        while True:
+            open_stmt = (
+                select(TaskDwellTimeModel)
+                .where(*dwell_filters, TaskDwellTimeModel.id > last_open_id)
+                .order_by(TaskDwellTimeModel.id.asc())
+                .limit(batch_size)
+            )
+            open_rows = list((await session.scalars(open_stmt)).all())
+            if not open_rows:
+                break
+            last_open_id = open_rows[-1].id
+
+            open_by_task: dict[int, list[TaskDwellTimeModel]] = {}
+            for open_row in open_rows:
+                open_by_task.setdefault(open_row.task_id, []).append(open_row)
+            for rows_list in open_by_task.values():
+                rows_list.sort(key=lambda r: (r.entered_at, r.id))
+
+            all_open_task_ids = sorted(open_by_task.keys())
+            for chunk_idx in range(0, len(all_open_task_ids), _SQL_CHUNK_SIZE):
+                chunk_open_by_task: dict[int, list[TaskDwellTimeModel]] = {
+                    tid: open_by_task[tid]
+                    for tid in all_open_task_ids[chunk_idx : chunk_idx + _SQL_CHUNK_SIZE]
+                }
+                last_dt: dt.datetime | None = None
+                last_ev_id: int | None = None
+
+                while chunk_open_by_task:
+                    ev_filters: list[ColumnElement[bool]] = [
+                        ActionLogModel.entity_type == "task",
+                        ActionLogModel.entity_id.in_(sorted(chunk_open_by_task.keys())),
+                        ActionLogModel.action_type.in_(closing_action_types),
+                        ActionLogModel.created_at >= next_day,
+                    ]
+                    if last_dt is not None and last_ev_id is not None:
+                        ev_filters.append(
+                            or_(
+                                ActionLogModel.created_at > last_dt,
+                                and_(
+                                    ActionLogModel.created_at == last_dt,
+                                    ActionLogModel.id > last_ev_id,
+                                ),
+                            ),
+                        )
+                    ev_stmt = (
+                        select(ActionLogModel)
+                        .where(*ev_filters)
+                        .order_by(ActionLogModel.created_at.asc(), ActionLogModel.id.asc())
+                        .limit(batch_size)
+                    )
+                    ev_batch = list((await session.scalars(ev_stmt)).all())
+                    if not ev_batch:
+                        break
+
+                    for ev in ev_batch:
+                        task_open_rows = chunk_open_by_task.get(ev.entity_id)
+                        if not task_open_rows:
+                            continue
+                        target_row = self._match_post_period_closing_interval(
+                            ev=ev,
+                            task_open_rows=task_open_rows,
+                        )
+                        if target_row is None:
+                            continue
+                        await dwell_repo.close_interval(
+                            task_id=target_row.task_id,
+                            column_id=target_row.column_id,
+                            left_at=ev.created_at,
+                            interval_id=target_row.id,
+                        )
+                        task_open_rows.remove(target_row)
+                        if not task_open_rows:
+                            del chunk_open_by_task[ev.entity_id]
+
+                    last_dt = ev_batch[-1].created_at
+                    last_ev_id = ev_batch[-1].id
+
+    @staticmethod
     def _collect_affected_users(
         payload: Mapping[str, Any],
         *,
         metadata: Mapping[str, Any],
         target: set[int],
     ) -> None:
-        for key in (
-            "user_id",
-            "userId",
-            "assignee_id",
-            "assigneeId",
-            "assigned_to",
-            "assignedTo",
-            "old_assignee_id",
-            "oldAssigneeId",
-            "new_assignee_id",
-            "newAssigneeId",
-        ):
+        for key in _AFFECTED_USER_KEYS:
             uid = _extract_int(payload, key, metadata=metadata)
             if uid is not None:
                 target.add(uid)
@@ -1813,61 +2340,371 @@ class RebuildService:
         elif action_type in _TASK_RESTORED_EVENTS:
             tracked.is_deleted = False
 
-    async def _compute_projectless_user_load(
+    async def _compute_projectless_users_load(
         self,
         session: AsyncSession,
         *,
-        user_id: int,
-    ) -> dict[dt.date, tuple[int, int, int]]:
-        stmt = (
-            select(ActionLogModel)
-            .where(
-                ActionLogModel.project_id.is_(None),
-                ActionLogModel.entity_type == "task",
-                ActionLogModel.user_id == user_id,
-            )
-            .order_by(ActionLogModel.created_at.asc(), ActionLogModel.id.asc())
-        )
-        rows = list((await session.scalars(stmt)).all())
-        if not rows:
+        user_ids: set[int],
+        final_columns_cache: dict[tuple[str, int], frozenset[int]],
+        project_final_columns: dict[int, set[int]],
+        batch_size: int,
+        token: str | None,
+    ) -> dict[int, dict[dt.date, tuple[int, int, int]]]:
+        if not user_ids:
             return {}
 
-        task_completed: dict[int, bool] = {}
-        task_active: dict[int, bool] = {}
-        by_date: dict[dt.date, tuple[int, int, int]] = {}
+        task_states: dict[int, _ProjectlessTaskState] = {}
+        user_counts: dict[int, tuple[int, int, int]] = {}
+        by_user_date: dict[int, dict[dt.date, tuple[int, int, int]]] = {}
 
-        for row in rows:
-            action = row.action_type
-            tid = row.entity_id
-            meta: Mapping[str, Any] = row.metadata_ if isinstance(row.metadata_, Mapping) else {}
-            if action in _DWELL_CREATED_EVENTS:
-                is_comp = bool(
-                    _extract_bool(meta, "is_completed", "isCompleted", "is_final", "isFinal"),
+        def _apply_delta(
+            uid: int | None,
+            day: dt.date,
+            total_delta: int,
+            active_delta: int,
+            completed_delta: int,
+        ) -> None:
+            if uid is None or uid not in user_ids:
+                return
+            base_total, base_active, base_completed = user_counts.get(uid, (0, 0, 0))
+            new_active = max(base_active + active_delta, 0)
+            new_completed = max(base_completed + completed_delta, 0)
+            raw_total = max(base_total + total_delta, 0)
+            new_total = max(raw_total, new_active + new_completed)
+            updated = (new_total, new_active, new_completed)
+            user_counts[uid] = updated
+            by_user_date.setdefault(uid, {})[day] = updated
+
+        last_dt: dt.datetime | None = None
+        last_id: int | None = None
+
+        while True:
+            filters: list[ColumnElement[bool]] = [
+                ActionLogModel.project_id.is_(None),
+                ActionLogModel.entity_type == "task",
+            ]
+            if last_dt is not None and last_id is not None:
+                filters.append(
+                    or_(
+                        ActionLogModel.created_at > last_dt,
+                        and_(
+                            ActionLogModel.created_at == last_dt,
+                            ActionLogModel.id > last_id,
+                        ),
+                    ),
                 )
-                task_active[tid] = True
-                task_completed[tid] = is_comp
-            elif action in _DWELL_COMPLETED_EVENTS:
-                task_active[tid] = True
-                task_completed[tid] = True
-            elif action in _TASK_REOPENED_EVENTS:
-                task_active[tid] = True
-                task_completed[tid] = False
-            elif action in _TASK_DELETED_EVENTS:
-                task_active[tid] = False
-            elif action in _TASK_RESTORED_EVENTS:
-                task_active[tid] = True
-            elif action in _DWELL_MOVED_EVENTS:
-                is_final = _extract_bool(meta, "is_final", "isFinal", "to_final", "toFinal")
-                if is_final is not None:
-                    task_active[tid] = True
-                    task_completed[tid] = is_final
+            stmt = (
+                select(ActionLogModel)
+                .where(*filters)
+                .order_by(ActionLogModel.created_at.asc(), ActionLogModel.id.asc())
+                .limit(batch_size)
+            )
+            batch = list((await session.scalars(stmt)).all())
+            if not batch:
+                break
 
-            present = [t for t, is_present in task_active.items() if is_present]
-            completed_cnt = sum(1 for t in present if task_completed.get(t, False))
-            total_cnt = len(present)
-            by_date[row.created_at.date()] = (total_cnt, total_cnt - completed_cnt, completed_cnt)
+            for row in batch:
+                action = row.action_type
+                if action not in _TASK_LOAD_SUPPORTED_EVENTS:
+                    continue
+                payload = action_log_to_payload(row)
+                raw_meta = payload.get("metadata")
+                meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+                tid = row.entity_id
+                day = row.created_at.date()
+                state = task_states.setdefault(tid, _ProjectlessTaskState())
 
-        return by_date
+                try:
+                    explicit_completed = _extract_bool(
+                        payload,
+                        "is_completed",
+                        "isCompleted",
+                        "was_completed",
+                        "wasCompleted",
+                        "is_final",
+                        "isFinal",
+                        metadata=meta,
+                    )
+
+                    if action in _DWELL_CREATED_EVENTS:
+                        uid = _extract_strict_int(
+                            payload,
+                            "assignee_id",
+                            "assigneeId",
+                            "executor_id",
+                            "executorId",
+                            "assigned_to",
+                            "assignedTo",
+                            "user_id",
+                            "userId",
+                            metadata=meta,
+                        )
+                        is_comp = bool(explicit_completed)
+                        state.exists = True
+                        state.assignee_id = uid
+                        state.is_completed = is_comp
+                        state.is_deleted = False
+                        _apply_delta(
+                            uid,
+                            day,
+                            1,
+                            0 if is_comp else 1,
+                            1 if is_comp else 0,
+                        )
+                    elif action in _TASK_ASSIGNED_EVENTS:
+                        old_uid = _extract_strict_int(
+                            payload,
+                            "old_assignee_id",
+                            "oldAssigneeId",
+                            "previous_assignee_id",
+                            "previousAssigneeId",
+                            "old_executor_id",
+                            "oldExecutorId",
+                            "old_user_id",
+                            "oldUserId",
+                            metadata=meta,
+                        )
+                        new_uid = _extract_strict_int(
+                            payload,
+                            "new_assignee_id",
+                            "newAssigneeId",
+                            "assignee_id",
+                            "assigneeId",
+                            "new_executor_id",
+                            "newExecutorId",
+                            "executor_id",
+                            "executorId",
+                            "assigned_to",
+                            "assignedTo",
+                            metadata=meta,
+                        )
+                        if old_uid is None and state.exists:
+                            old_uid = state.assignee_id
+                        if new_uid is None and old_uid is None:
+                            new_uid = row.user_id
+                        is_comp = (
+                            explicit_completed
+                            if explicit_completed is not None
+                            else state.is_completed
+                        )
+                        if old_uid != new_uid:
+                            if old_uid is not None:
+                                _apply_delta(
+                                    old_uid,
+                                    day,
+                                    -1,
+                                    0 if is_comp else -1,
+                                    -1 if is_comp else 0,
+                                )
+                            if new_uid is not None:
+                                _apply_delta(
+                                    new_uid,
+                                    day,
+                                    1,
+                                    0 if is_comp else 1,
+                                    1 if is_comp else 0,
+                                )
+                        if new_uid is not None:
+                            state.exists = True
+                            state.assignee_id = new_uid
+                    elif action in _TASK_UPDATED_EVENTS:
+                        old_uid = _extract_strict_int(
+                            payload,
+                            "old_assignee_id",
+                            "oldAssigneeId",
+                            "previous_assignee_id",
+                            "previousAssigneeId",
+                            metadata=meta,
+                        )
+                        new_uid = _extract_strict_int(
+                            payload,
+                            "new_assignee_id",
+                            "newAssigneeId",
+                            "assignee_id",
+                            "assigneeId",
+                            metadata=meta,
+                        )
+                        if old_uid is None and new_uid is not None and state.exists:
+                            old_uid = state.assignee_id
+                        if (old_uid is not None or new_uid is not None) and old_uid != new_uid:
+                            is_comp = (
+                                explicit_completed
+                                if explicit_completed is not None
+                                else state.is_completed
+                            )
+                            if old_uid is not None:
+                                _apply_delta(
+                                    old_uid,
+                                    day,
+                                    -1,
+                                    0 if is_comp else -1,
+                                    -1 if is_comp else 0,
+                                )
+                            if new_uid is not None:
+                                _apply_delta(
+                                    new_uid,
+                                    day,
+                                    1,
+                                    0 if is_comp else 1,
+                                    1 if is_comp else 0,
+                                )
+                            if new_uid is not None:
+                                state.exists = True
+                                state.assignee_id = new_uid
+                    elif action in _DWELL_COMPLETED_EVENTS:
+                        uid = _extract_strict_int(
+                            payload,
+                            "assignee_id",
+                            "assigneeId",
+                            "executor_id",
+                            "executorId",
+                            metadata=meta,
+                        )
+                        if uid is None:
+                            uid = (
+                                state.assignee_id if state.assignee_id is not None else row.user_id
+                            )
+                        state.exists = True
+                        state.is_completed = True
+                        _apply_delta(uid, day, 0, -1, 1)
+                    elif action in _TASK_REOPENED_EVENTS:
+                        uid = _extract_strict_int(
+                            payload,
+                            "assignee_id",
+                            "assigneeId",
+                            "executor_id",
+                            "executorId",
+                            metadata=meta,
+                        )
+                        if uid is None:
+                            uid = (
+                                state.assignee_id if state.assignee_id is not None else row.user_id
+                            )
+                        state.exists = True
+                        state.is_completed = False
+                        _apply_delta(uid, day, 0, 1, -1)
+                    elif action in _TASK_DELETED_EVENTS:
+                        uid = _extract_strict_int(
+                            payload,
+                            "assignee_id",
+                            "assigneeId",
+                            "executor_id",
+                            "executorId",
+                            metadata=meta,
+                        )
+                        if uid is None:
+                            uid = (
+                                state.assignee_id if state.assignee_id is not None else row.user_id
+                            )
+                        is_comp = (
+                            explicit_completed
+                            if explicit_completed is not None
+                            else state.is_completed
+                        )
+                        state.exists = True
+                        state.is_completed = is_comp
+                        state.is_deleted = True
+                        _apply_delta(
+                            uid,
+                            day,
+                            -1,
+                            0 if is_comp else -1,
+                            -1 if is_comp else 0,
+                        )
+                    elif action in _TASK_RESTORED_EVENTS:
+                        uid = _extract_strict_int(
+                            payload,
+                            "assignee_id",
+                            "assigneeId",
+                            "executor_id",
+                            "executorId",
+                            metadata=meta,
+                        )
+                        if uid is None:
+                            uid = (
+                                state.assignee_id if state.assignee_id is not None else row.user_id
+                            )
+                        is_comp = (
+                            explicit_completed
+                            if explicit_completed is not None
+                            else state.is_completed
+                        )
+                        state.exists = True
+                        state.is_completed = is_comp
+                        state.is_deleted = False
+                        _apply_delta(
+                            uid,
+                            day,
+                            1,
+                            0 if is_comp else 1,
+                            1 if is_comp else 0,
+                        )
+                    elif action in _DWELL_MOVED_EVENTS:
+                        uid = _extract_strict_int(
+                            payload,
+                            "assignee_id",
+                            "assigneeId",
+                            "executor_id",
+                            "executorId",
+                            metadata=meta,
+                        )
+                        if uid is None:
+                            uid = (
+                                state.assignee_id if state.assignee_id is not None else row.user_id
+                            )
+                        move_payload = dict(payload)
+                        await self._enrich_move_final_flags(
+                            payload=move_payload,
+                            metadata=meta,
+                            row=row,
+                            final_columns_cache=final_columns_cache,
+                            project_final_columns=project_final_columns,
+                            token=token,
+                        )
+                        was_final = _extract_bool(
+                            move_payload,
+                            "was_final",
+                            "wasFinal",
+                            "old_column_is_final",
+                            "oldColumnIsFinal",
+                            "from_final",
+                            "fromFinal",
+                            metadata=meta,
+                        )
+                        is_final = _extract_bool(
+                            move_payload,
+                            "is_final",
+                            "isFinal",
+                            "new_column_is_final",
+                            "newColumnIsFinal",
+                            "to_final",
+                            "toFinal",
+                            "is_final_column",
+                            "isFinalColumn",
+                            metadata=meta,
+                        )
+                        resolved_was_final = (
+                            was_final if was_final is not None else state.is_completed
+                        )
+                        resolved_is_final = is_final if is_final is not None else False
+                        if resolved_was_final != resolved_is_final:
+                            state.exists = True
+                            state.is_completed = resolved_is_final
+                            if resolved_is_final:
+                                _apply_delta(uid, day, 0, -1, 1)
+                            else:
+                                _apply_delta(uid, day, 0, 1, -1)
+                except ValueError as exc:
+                    logger.warning(
+                        "Skipping malformed projectless task_load event id=%d during rebuild: %s",
+                        row.id,
+                        exc,
+                    )
+
+            last_dt = batch[-1].created_at
+            last_id = batch[-1].id
+
+        return by_user_date
 
     async def _recompute_user_total_load_slices(
         self,
@@ -1875,7 +2712,23 @@ class RebuildService:
         *,
         task_load_repo: UserTaskLoadRepository,
         user_ids: set[int],
+        final_columns_cache: dict[tuple[str, int], frozenset[int]],
+        project_final_columns: dict[int, set[int]],
+        batch_size: int,
+        token: str | None,
     ) -> None:
+        if not user_ids:
+            return
+
+        projectless_by_user = await self._compute_projectless_users_load(
+            session,
+            user_ids=user_ids,
+            final_columns_cache=final_columns_cache,
+            project_final_columns=project_final_columns,
+            batch_size=batch_size,
+            token=token,
+        )
+
         for user_id in sorted(user_ids):
             stmt = (
                 select(UserTaskLoadModel)
@@ -1896,10 +2749,7 @@ class RebuildService:
                         row.completed_tasks,
                     )
 
-            projectless_by_date = await self._compute_projectless_user_load(
-                session,
-                user_id=user_id,
-            )
+            projectless_by_date = projectless_by_user.get(user_id, {})
             for p_day, counts in projectless_by_date.items():
                 by_date_projects.setdefault(p_day, {})[0] = counts
 
@@ -1959,97 +2809,89 @@ class RebuildService:
         if not dates:
             return
 
-        min_date = min(dates)
-        max_date = max(dates)
-        start_dt = dt.datetime.combine(min_date, dt.time.min)
-        end_exclusive = dt.datetime.combine(max_date + dt.timedelta(days=1), dt.time.min)
+        for day in sorted(dates):
+            day_start = dt.datetime.combine(day, dt.time.min)
+            day_end = dt.datetime.combine(day + dt.timedelta(days=1), dt.time.min)
 
-        events_by_date: dict[dt.date, list[ActionLogModel]] = {}
-        last_dt: dt.datetime | None = None
-        last_id: int | None = None
+            day_other_project_ids: set[int] = set()
+            day_other_board_ids: set[int] = set()
+            day_other_task_ids: set[int] = set()
+            has_events = False
 
-        while True:
-            filters: list[ColumnElement[bool]] = [
-                or_(ActionLogModel.project_id.is_(None), ActionLogModel.project_id != project_id),
-                ActionLogModel.created_at >= start_dt,
-                ActionLogModel.created_at < end_exclusive,
-            ]
-            if last_dt is not None and last_id is not None:
-                filters.append(
+            last_dt: dt.datetime | None = None
+            last_id: int | None = None
+            while True:
+                scan_filters: list[ColumnElement[bool]] = [
                     or_(
-                        ActionLogModel.created_at > last_dt,
-                        and_(ActionLogModel.created_at == last_dt, ActionLogModel.id > last_id),
+                        ActionLogModel.project_id.is_(None),
+                        ActionLogModel.project_id != project_id,
                     ),
-                )
-            stmt = (
-                select(ActionLogModel)
-                .where(*filters)
-                .order_by(ActionLogModel.created_at.asc(), ActionLogModel.id.asc())
-                .limit(batch_size)
-            )
-            batch = list((await session.scalars(stmt)).all())
-            if not batch:
-                break
-            for row in batch:
-                row_day = row.created_at.date()
-                if row_day in dates:
-                    events_by_date.setdefault(row_day, []).append(row)
-            last_dt = batch[-1].created_at
-            last_id = batch[-1].id
-
-        if not events_by_date:
-            return
-
-        all_other_events = [row for day_rows in events_by_date.values() for row in day_rows]
-        sorted_dates = sorted(events_by_date.keys())
-        other_project_ids = {
-            row.project_id for row in all_other_events if row.project_id is not None
-        }
-        other_board_ids = {
-            row.board_id
-            for row in all_other_events
-            if row.board_id is not None and row.board_id not in project_boards
-        }
-        other_task_ids = {
-            row.entity_id for row in all_other_events if row.entity_type.strip().lower() == "task"
-        }
-
-        saved_other_rows = await self._snapshot_scoped_summary_rows(
-            session,
-            project_ids=other_project_ids,
-            board_ids=other_board_ids,
-            dates=sorted_dates,
-            task_ids=other_task_ids,
-        )
-
-        other_event_ids = [f"action_log:{row.id}" for row in all_other_events]
-        await self._delete_dedup_markers(
-            session,
-            event_ids=other_event_ids,
-            delete_task_load=False,
-            delete_summary=True,
-        )
-
-        for day in sorted_dates:
-            day_events = events_by_date[day]
-            day_task_ids = {
-                row.entity_id for row in day_events if row.entity_type.strip().lower() == "task"
-            }
-            if day_task_ids:
-                sorted_day_tasks = sorted(day_task_ids)
-                for idx in range(0, len(sorted_day_tasks), _SQL_CHUNK_SIZE):
-                    chunk = sorted_day_tasks[idx : idx + _SQL_CHUNK_SIZE]
-                    await session.execute(
-                        delete(AnalyticsSummaryModel).where(
-                            AnalyticsSummaryModel.scope_type == "system",
-                            AnalyticsSummaryModel.scope_id.in_(chunk),
-                            AnalyticsSummaryModel.period_start == _TASK_STATE_MARKER_DATE,
-                            AnalyticsSummaryModel.period_end == _TASK_STATE_MARKER_DATE,
+                    ActionLogModel.created_at >= day_start,
+                    ActionLogModel.created_at < day_end,
+                ]
+                if last_dt is not None and last_id is not None:
+                    scan_filters.append(
+                        or_(
+                            ActionLogModel.created_at > last_dt,
+                            and_(
+                                ActionLogModel.created_at == last_dt,
+                                ActionLogModel.id > last_id,
+                            ),
                         ),
                     )
+                scan_stmt = (
+                    select(
+                        ActionLogModel.id,
+                        ActionLogModel.created_at,
+                        ActionLogModel.project_id,
+                        ActionLogModel.board_id,
+                        ActionLogModel.entity_type,
+                        ActionLogModel.entity_id,
+                    )
+                    .where(*scan_filters)
+                    .order_by(ActionLogModel.created_at.asc(), ActionLogModel.id.asc())
+                    .limit(batch_size)
+                )
+                scan_batch = (await session.execute(scan_stmt)).all()
+                if not scan_batch:
+                    break
+
+                has_events = True
+                batch_event_ids: list[str] = []
+                for row_id, _row_dt, row_pid, row_bid, row_etype, row_eid in scan_batch:
+                    batch_event_ids.append(f"action_log:{row_id}")
+                    if row_pid is not None:
+                        day_other_project_ids.add(int(row_pid))
+                    if row_bid is not None and int(row_bid) not in project_boards:
+                        day_other_board_ids.add(int(row_bid))
+                    if str(row_etype).strip().lower() == "task":
+                        day_other_task_ids.add(int(row_eid))
+
+                await self._delete_dedup_markers(
+                    session,
+                    event_ids=batch_event_ids,
+                    delete_task_load=False,
+                    delete_summary=True,
+                )
+                last_id = int(scan_batch[-1][0])
+                last_dt = scan_batch[-1][1]
+
+            if not has_events:
+                continue
+
+            saved_day_rows = await self._snapshot_scoped_summary_rows(
+                session,
+                project_ids=day_other_project_ids,
+                board_ids=day_other_board_ids,
+                dates=[day],
+                task_ids=day_other_task_ids,
+            )
+
+            if day_other_task_ids:
+                await self._delete_task_state_markers(session, task_ids=day_other_task_ids)
                 await self._restore_pre_period_task_states(
                     session,
-                    task_ids=day_task_ids,
+                    task_ids=day_other_task_ids,
                     period_start=day,
                     final_columns_cache=final_columns_cache,
                     project_final_columns=project_final_columns,
@@ -2057,43 +2899,77 @@ class RebuildService:
                     batch_size=batch_size,
                 )
 
-            for row in day_events:
-                payload = action_log_to_payload(row)
-                raw_meta = payload.get("metadata")
-                metadata: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
-                if row.action_type in _DWELL_MOVED_EVENTS:
-                    await self._enrich_move_final_flags(
-                        payload=payload,
-                        metadata=metadata,
-                        row=row,
-                        final_columns_cache=final_columns_cache,
-                        project_final_columns=project_final_columns,
-                        token=token,
+            replay_dt: dt.datetime | None = None
+            replay_id: int | None = None
+            while True:
+                replay_filters: list[ColumnElement[bool]] = [
+                    or_(
+                        ActionLogModel.project_id.is_(None),
+                        ActionLogModel.project_id != project_id,
+                    ),
+                    ActionLogModel.created_at >= day_start,
+                    ActionLogModel.created_at < day_end,
+                ]
+                if replay_dt is not None and replay_id is not None:
+                    replay_filters.append(
+                        or_(
+                            ActionLogModel.created_at > replay_dt,
+                            and_(
+                                ActionLogModel.created_at == replay_dt,
+                                ActionLogModel.id > replay_id,
+                            ),
+                        ),
                     )
-                try:
-                    async with session.begin_nested():
-                        replayed_scopes = await summary_calc.handle_event(
-                            payload,
-                            refresh_cache=False,
-                        )
-                    for st, sid, _ev_date in replayed_scopes:
-                        if st in ("system", "company", "user"):
-                            affected_summary_scopes.add((st, sid))
-                except ValueError as exc:
-                    logger.warning(
-                        "Skipping cross-project summary event id=%d during rebuild: %s",
-                        row.id,
-                        exc,
-                    )
+                replay_stmt = (
+                    select(ActionLogModel)
+                    .where(*replay_filters)
+                    .order_by(ActionLogModel.created_at.asc(), ActionLogModel.id.asc())
+                    .limit(batch_size)
+                )
+                replay_batch = list((await session.scalars(replay_stmt)).all())
+                if not replay_batch:
+                    break
 
-        await self._restore_scoped_summary_rows(
-            session,
-            project_ids=other_project_ids,
-            board_ids=other_board_ids,
-            dates=sorted_dates,
-            task_ids=other_task_ids,
-            saved_rows=saved_other_rows,
-        )
+                for row in replay_batch:
+                    payload = action_log_to_payload(row)
+                    raw_meta = payload.get("metadata")
+                    metadata: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+                    if row.action_type in _DWELL_MOVED_EVENTS:
+                        await self._enrich_move_final_flags(
+                            payload=payload,
+                            metadata=metadata,
+                            row=row,
+                            final_columns_cache=final_columns_cache,
+                            project_final_columns=project_final_columns,
+                            token=token,
+                        )
+                    try:
+                        async with session.begin_nested():
+                            replayed_scopes = await summary_calc.handle_event(
+                                payload,
+                                refresh_cache=False,
+                            )
+                        for st, sid, _ev_date in replayed_scopes:
+                            if st in ("system", "company", "user"):
+                                affected_summary_scopes.add((st, sid))
+                    except ValueError as exc:
+                        logger.warning(
+                            "Skipping cross-project summary event id=%d during rebuild: %s",
+                            row.id,
+                            exc,
+                        )
+
+                replay_dt = replay_batch[-1].created_at
+                replay_id = replay_batch[-1].id
+
+            await self._restore_scoped_summary_rows(
+                session,
+                project_ids=day_other_project_ids,
+                board_ids=day_other_board_ids,
+                dates=[day],
+                task_ids=day_other_task_ids,
+                saved_rows=saved_day_rows,
+            )
 
     async def _snapshot_scoped_summary_rows(
         self,
@@ -2104,43 +2980,45 @@ class RebuildService:
         dates: Sequence[dt.date],
         task_ids: set[int],
     ) -> list[_SummarySnapshotRow]:
-        conditions: list[ColumnElement[bool]] = []
+        rows: list[AnalyticsSummaryModel] = []
         if project_ids:
-            conditions.append(
-                and_(
+            sorted_pids = sorted(project_ids)
+            for idx in range(0, len(sorted_pids), _SQL_CHUNK_SIZE):
+                pid_chunk = sorted_pids[idx : idx + _SQL_CHUNK_SIZE]
+                stmt = select(AnalyticsSummaryModel).where(
                     AnalyticsSummaryModel.scope_type == "project",
-                    AnalyticsSummaryModel.scope_id.in_(sorted(project_ids)),
+                    AnalyticsSummaryModel.scope_id.in_(pid_chunk),
                     or_(
                         AnalyticsSummaryModel.period_start.is_(None),
                         AnalyticsSummaryModel.period_start.in_(dates),
                     ),
-                ),
-            )
+                )
+                rows.extend((await session.scalars(stmt)).all())
         if board_ids:
-            conditions.append(
-                and_(
+            sorted_bids = sorted(board_ids)
+            for idx in range(0, len(sorted_bids), _SQL_CHUNK_SIZE):
+                bid_chunk = sorted_bids[idx : idx + _SQL_CHUNK_SIZE]
+                stmt = select(AnalyticsSummaryModel).where(
                     AnalyticsSummaryModel.scope_type == "board",
-                    AnalyticsSummaryModel.scope_id.in_(sorted(board_ids)),
+                    AnalyticsSummaryModel.scope_id.in_(bid_chunk),
                     or_(
                         AnalyticsSummaryModel.period_start.is_(None),
                         AnalyticsSummaryModel.period_start.in_(dates),
                     ),
-                ),
-            )
+                )
+                rows.extend((await session.scalars(stmt)).all())
         if task_ids:
-            conditions.append(
-                and_(
+            sorted_tids = sorted(task_ids)
+            for idx in range(0, len(sorted_tids), _SQL_CHUNK_SIZE):
+                tid_chunk = sorted_tids[idx : idx + _SQL_CHUNK_SIZE]
+                stmt = select(AnalyticsSummaryModel).where(
                     AnalyticsSummaryModel.scope_type == "system",
-                    AnalyticsSummaryModel.scope_id.in_(sorted(task_ids)),
+                    AnalyticsSummaryModel.scope_id.in_(tid_chunk),
                     AnalyticsSummaryModel.period_start == _TASK_STATE_MARKER_DATE,
                     AnalyticsSummaryModel.period_end == _TASK_STATE_MARKER_DATE,
-                ),
-            )
-        if not conditions:
-            return []
+                )
+                rows.extend((await session.scalars(stmt)).all())
 
-        stmt = select(AnalyticsSummaryModel).where(or_(*conditions))
-        rows = list((await session.scalars(stmt)).all())
         return [
             _SummarySnapshotRow(
                 scope_type=row.scope_type,
