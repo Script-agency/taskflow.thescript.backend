@@ -3,10 +3,14 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+import httpx
+import jwt
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -15,7 +19,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api.dependencies import CurrentUser, get_period_params, require_admin
+from app.api.dependencies import CurrentUser, get_period_params, get_php_client, require_admin
 from app.api.exception_handlers import (
     BadRequestError,
     EntityNotFoundError,
@@ -23,6 +27,7 @@ from app.api.exception_handlers import (
     register_exception_handlers,
 )
 from app.infrastructure.db import get_db_session
+from app.infrastructure.php_client import PHPClient
 from app.infrastructure.redis_client import RedisUnavailableError
 from app.main import app as real_app
 from app.schemas import (
@@ -436,6 +441,122 @@ def test_redis_unavailable_graceful_degradation_and_critical_503() -> None:
     resp_503 = isolated_client.get("/redis-down")
     assert resp_503.status_code == 503
     assert resp_503.json() == {"error": {"code": 503, "message": "Redis service unavailable"}}
+
+
+def test_auth_missing_user_returns_404_while_invalid_jwt_401_and_php_down_503(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Отсутствующий пользователь -> 404; невалидный/просроченный JWT -> 401; сбой PHP -> 503."""
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("utf-8")
+    pub_pem = (
+        private_key.public_key()
+        .public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("utf-8")
+    )
+
+    monkeypatch.setenv("JWT_ALGORITHM", "RS256")
+    monkeypatch.setenv("JWT_PUBLIC_KEY", pub_pem)
+    monkeypatch.setenv("OAUTH2_CLIENT_ID", "taskflow")
+
+    async def php_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users":
+            pid = request.url.params.get("passportId")
+            if pid == "998":
+                return httpx.Response(404, json={"error": "Not found"})
+            if pid == "503":
+                return httpx.Response(500, json={"error": "PHP backend error"})
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(404, json={"error": "Not found"})
+
+    async def override_php_client() -> AsyncIterator[PHPClient]:
+        php_client = PHPClient(
+            base_url="https://webserver",
+            retry_backoff=0.01,
+            verify_ssl=False,
+            transport=httpx.MockTransport(php_handler),
+        )
+        await php_client.connect()
+        try:
+            yield php_client
+        finally:
+            await php_client.close()
+
+    now = datetime.now(UTC)
+
+    def make_headers(sub: str, *, exp_minutes: int = 10) -> dict[str, str]:
+        token = jwt.encode(
+            {
+                "sub": sub,
+                "aud": "taskflow",
+                "client_id": "taskflow",
+                "exp": now + timedelta(minutes=exp_minutes),
+            },
+            priv_pem,
+            algorithm="RS256",
+        )
+        return {"Authorization": f"Bearer {token}"}
+
+    real_app.dependency_overrides[get_php_client] = override_php_client
+    try:
+        client = TestClient(real_app)
+
+        resp_invalid_jwt = client.get(
+            "/api/analytics/system/summary",
+            headers={"Authorization": "Bearer not-a-valid-jwt"},
+        )
+        assert resp_invalid_jwt.status_code == 401
+        assert resp_invalid_jwt.json() == {
+            "error": {"code": 401, "message": "Invalid authentication token"},
+        }
+
+        resp_expired = client.get(
+            "/api/analytics/system/summary",
+            headers=make_headers("999", exp_minutes=-5),
+        )
+        assert resp_expired.status_code == 401
+        assert resp_expired.json() == {
+            "error": {"code": 401, "message": "Token has expired"},
+        }
+
+        with caplog.at_level(logging.INFO):
+            resp_empty_users = client.get(
+                "/api/analytics/system/summary",
+                headers=make_headers("999"),
+            )
+        assert resp_empty_users.status_code == 404
+        assert resp_empty_users.json() == {
+            "error": {"code": 404, "message": "User 999 not found"},
+        }
+        assert not any(rec.levelno >= logging.ERROR for rec in caplog.records)
+
+        resp_php_404 = client.get(
+            "/api/analytics/system/summary",
+            headers=make_headers("998"),
+        )
+        assert resp_php_404.status_code == 404
+        assert resp_php_404.json() == {
+            "error": {"code": 404, "message": "User 998 not found"},
+        }
+
+        resp_php_503 = client.get(
+            "/api/analytics/system/summary",
+            headers=make_headers("503"),
+        )
+        assert resp_php_503.status_code == 503
+        assert resp_php_503.json() == {
+            "error": {"code": 503, "message": "Unable to resolve local user from PHP backend"},
+        }
+    finally:
+        real_app.dependency_overrides.clear()
 
 
 def test_real_app_openapi_schemas_and_error_responses() -> None:
