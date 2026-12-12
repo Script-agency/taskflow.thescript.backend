@@ -359,7 +359,12 @@ def build_default_event_processor(
                             .limit(1)
                         )
                         open_row = await session.scalar(open_stmt)
-                        if open_row is not None:
+                        # При повторной доставке task.moved новый интервал уже открыт.
+                        # Закрывать его как «предыдущий» нельзя: это портит dwell time.
+                        if open_row is not None and not (
+                            open_row.column_id == new_column_id
+                            and open_row.entered_at == event_dt.replace(microsecond=0)
+                        ):
                             await repo.close_interval(
                                 task_id=task_id,
                                 column_id=open_row.column_id,
