@@ -410,6 +410,7 @@ class TaskDwellTimeRepository:
                     TaskDwellTimeModel.task_id == task_id,
                     TaskDwellTimeModel.column_id == column_id,
                     TaskDwellTimeModel.left_at.is_(None),
+                    TaskDwellTimeModel.entered_at <= normalized_entered,
                 )
                 .order_by(TaskDwellTimeModel.entered_at.desc(), TaskDwellTimeModel.id.desc())
                 .limit(1)
