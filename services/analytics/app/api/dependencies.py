@@ -278,13 +278,38 @@ async def require_admin(
 async def verify_user_access(
     userId: int,
     current_user: CurrentUser = Depends(get_current_user),
+    php_client: PHPClient = Depends(get_php_client),
 ) -> CurrentUser:
-    """Verify user analytics access: self or system admin (403 otherwise)."""
+    """Verify user analytics access (self or admin) and ensure target user exists."""
     if not current_user.is_admin and str(current_user.user_id) != str(userId):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied to user analytics",
         )
+
+    try:
+        target_user = await php_client.get_user(userId, token=current_user.raw_token)
+    except PHPUnauthorizedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication token",
+        ) from exc
+    except PHPForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied while resolving target user",
+        ) from exc
+    except PHPNotFoundError as exc:
+        raise EntityNotFoundError("User", userId) from exc
+    except PHPClientError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Unable to verify target user in PHP backend",
+        ) from exc
+
+    if not target_user or target_user.get("id") is None:
+        raise EntityNotFoundError("User", userId)
+
     return current_user
 
 
@@ -388,7 +413,7 @@ async def verify_board_access(
 
 @dataclass(slots=True)
 class CompanyAccessContext:
-    """Контекст доступа к компании с предзагруженными метаданными и участниками."""
+    """Company access context with preloaded metadata and members."""
 
     user: CurrentUser
     company: dict[str, Any]
@@ -445,7 +470,7 @@ def get_period_params(
     period_start: date | None = Query(default=None, include_in_schema=False),
     period_end: date | None = Query(default=None, include_in_schema=False),
 ) -> PeriodParams:
-    """Извлекает и валидирует параметры периода (camelCase и snake_case)."""
+    """Extract and validate period query parameters (camelCase and snake_case)."""
     if periodStart is not None and period_start is not None and periodStart != period_start:
         raise BadRequestError("Conflicting periodStart and period_start values")
     if periodEnd is not None and period_end is not None and periodEnd != period_end:

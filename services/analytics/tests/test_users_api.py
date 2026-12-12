@@ -28,6 +28,8 @@ from app.main import app
 TEST_USER_ID = 998501
 TEST_OTHER_USER_ID = 998502
 TEST_ADMIN_ID = 998503
+TEST_EMPTY_USER_ID = 998504
+TEST_MISSING_USER_ID = 998999
 TEST_PROJECT_1 = 9981
 TEST_PROJECT_2 = 9982
 TEST_BOARD_1 = 9983
@@ -71,24 +73,54 @@ def _make_headers(priv_pem: str, sub: str, *, role: str = "user") -> dict[str, s
     return {"Authorization": f"Bearer {token}"}
 
 
-def _install_php_mock(*, fail_entity_lookups: bool = False) -> None:
+def _install_php_mock(
+    *,
+    fail_entity_lookups: bool = False,
+    fail_board_lookups: bool = False,
+) -> None:
+    users_by_id: dict[int, dict[str, object]] = {
+        TEST_USER_ID: {"id": TEST_USER_ID, "passport_id": 801, "roles": []},
+        TEST_OTHER_USER_ID: {"id": TEST_OTHER_USER_ID, "passport_id": 802, "roles": []},
+        TEST_ADMIN_ID: {
+            "id": TEST_ADMIN_ID,
+            "passport_id": 803,
+            "roles": [{"name": "admin"}],
+        },
+        TEST_EMPTY_USER_ID: {"id": TEST_EMPTY_USER_ID, "passport_id": 804, "roles": []},
+    }
+
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/users":
             pid = request.url.params.get("passportId")
-            users_map = {
-                "801": {"id": TEST_USER_ID, "passport_id": 801, "roles": []},
-                "802": {"id": TEST_OTHER_USER_ID, "passport_id": 802, "roles": []},
-                "803": {
-                    "id": TEST_ADMIN_ID,
-                    "passport_id": 803,
-                    "roles": [{"name": "admin"}],
-                },
+            users_by_passport = {
+                "801": users_by_id[TEST_USER_ID],
+                "802": users_by_id[TEST_OTHER_USER_ID],
+                "803": users_by_id[TEST_ADMIN_ID],
+                "804": users_by_id[TEST_EMPTY_USER_ID],
             }
-            user = users_map.get(str(pid))
+            user = users_by_passport.get(str(pid))
             return httpx.Response(200, json={"items": [user] if user else []})
+
+        if request.url.path.startswith("/users/"):
+            raw_uid = request.url.path.removeprefix("/users/")
+            if raw_uid.isdigit() and int(raw_uid) in users_by_id:
+                return httpx.Response(200, json={"item": users_by_id[int(raw_uid)]})
+            return httpx.Response(404, json={"error": "User not found"})
 
         if fail_entity_lookups:
             return httpx.Response(503, json={"error": "PHP backend unavailable"})
+
+        if request.url.path == f"/project/{TEST_PROJECT_1}/board":
+            if fail_board_lookups:
+                return httpx.Response(503, json={"error": "Boards service unavailable"})
+            return httpx.Response(
+                200,
+                json={"items": [{"id": TEST_BOARD_1, "projectId": TEST_PROJECT_1}]},
+            )
+        if request.url.path == f"/project/{TEST_PROJECT_2}/board":
+            if fail_board_lookups:
+                return httpx.Response(503, json={"error": "Boards service unavailable"})
+            return httpx.Response(200, json={"items": []})
 
         if request.url.path == f"/project/{TEST_PROJECT_1}":
             return httpx.Response(200, json={"item": {"id": TEST_PROJECT_1, "name": "Core CRM"}})
@@ -104,6 +136,7 @@ def _install_php_mock(*, fail_entity_lookups: bool = False) -> None:
     async def override_client() -> AsyncIterator[PHPClient]:
         client = PHPClient(
             base_url="http://webserver",
+            retry_backoff=0.01,
             transport=httpx.MockTransport(handler),
         )
         await client.connect()
@@ -116,7 +149,13 @@ def _install_php_mock(*, fail_entity_lookups: bool = False) -> None:
 
 
 async def _cleanup_user_api_rows() -> None:
-    user_ids = [TEST_USER_ID, TEST_OTHER_USER_ID, TEST_ADMIN_ID]
+    user_ids = [
+        TEST_USER_ID,
+        TEST_OTHER_USER_ID,
+        TEST_ADMIN_ID,
+        TEST_EMPTY_USER_ID,
+        TEST_MISSING_USER_ID,
+    ]
     project_ids = [TEST_PROJECT_1, TEST_PROJECT_2]
     async with async_session_factory() as session:
         await session.execute(delete(ActionLogModel).where(ActionLogModel.user_id.in_(user_ids)))
@@ -232,17 +271,46 @@ async def test_users_endpoints_auth_rbac_and_validation(
 
 
 @pytest.mark.asyncio
+async def test_users_endpoints_return_404_for_missing_user_and_200_for_empty_existing_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return 404 ErrorDto for unknown userId across all 5 routes, 200 for existing empty user."""
+    priv_pem = _setup_jwt_keys(monkeypatch)
+    _install_php_mock()
+    admin_headers = _make_headers(priv_pem, sub="803", role="admin")
+    empty_user_headers = _make_headers(priv_pem, sub="804")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for suffix in ("summary", "actions", "task-load", "projects", "companies"):
+            missing_resp = await client.get(
+                f"/api/analytics/users/{TEST_MISSING_USER_ID}/{suffix}",
+                headers=admin_headers,
+            )
+            assert missing_resp.status_code == 404
+            err = missing_resp.json()["error"]
+            assert err["code"] == 404
+            assert str(TEST_MISSING_USER_ID) in err["message"]
+
+            existing_empty_resp = await client.get(
+                f"/api/analytics/users/{TEST_EMPTY_USER_ID}/{suffix}",
+                headers=empty_user_headers,
+            )
+            assert existing_empty_resp.status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_users_all_five_endpoints_end_to_end_and_period_filters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify all 5 user endpoints end-to-end with MySQL data and period filtering."""
+    """Verify all 5 user endpoints end-to-end with MySQL data and consistent period filtering."""
     priv_pem = _setup_jwt_keys(monkeypatch)
     _install_php_mock()
     headers = _make_headers(priv_pem, sub="801")
 
-    oct_day = dt.date(2026, 10, 15)
-    nov_day_1 = dt.date(2026, 11, 10)
-    nov_day_2 = dt.date(2026, 11, 20)
+    oct_day = dt.date(2026, 8, 1)
+    aug_day_1 = dt.date(2026, 8, 3)
+    aug_day_2 = dt.date(2026, 8, 4)
 
     async with async_session_factory() as session:
         session.add_all(
@@ -255,8 +323,8 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                     project_id=TEST_PROJECT_2,
                     board_id=TEST_BOARD_1,
                     company_id=TEST_COMPANY_2,
-                    metadata_={"source": "oct"},
-                    created_at=dt.datetime(2026, 10, 15, 11, 0, 0),
+                    metadata_={"source": "before"},
+                    created_at=dt.datetime(2026, 8, 1, 11, 0, 0),
                 ),
                 ActionLogModel(
                     user_id=TEST_USER_ID,
@@ -266,8 +334,8 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                     project_id=TEST_PROJECT_1,
                     board_id=TEST_BOARD_1,
                     company_id=TEST_COMPANY_1,
-                    metadata_={"source": "nov1"},
-                    created_at=dt.datetime(2026, 11, 10, 9, 0, 0),
+                    metadata_={"source": "in1"},
+                    created_at=dt.datetime(2026, 8, 3, 9, 0, 0),
                 ),
                 ActionLogModel(
                     user_id=TEST_USER_ID,
@@ -277,8 +345,8 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                     project_id=TEST_PROJECT_1,
                     board_id=TEST_BOARD_1,
                     company_id=TEST_COMPANY_1,
-                    metadata_={"source": "nov2"},
-                    created_at=dt.datetime(2026, 11, 20, 14, 30, 0),
+                    metadata_={"source": "in2"},
+                    created_at=dt.datetime(2026, 8, 4, 14, 30, 0),
                 ),
                 UserTaskLoadModel(
                     user_id=TEST_USER_ID,
@@ -291,7 +359,7 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                 UserTaskLoadModel(
                     user_id=TEST_USER_ID,
                     project_id=None,
-                    date=nov_day_1,
+                    date=aug_day_1,
                     total_tasks=6,
                     active_tasks=4,
                     completed_tasks=2,
@@ -299,7 +367,7 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                 UserTaskLoadModel(
                     user_id=TEST_USER_ID,
                     project_id=None,
-                    date=nov_day_2,
+                    date=aug_day_2,
                     total_tasks=8,
                     active_tasks=2,
                     completed_tasks=6,
@@ -307,22 +375,22 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                 KtuRecordModel(
                     user_id=TEST_USER_ID,
                     project_id=TEST_PROJECT_1,
-                    period_start=dt.date(2026, 11, 1),
-                    period_end=dt.date(2026, 11, 30),
+                    period_start=dt.date(2026, 8, 3),
+                    period_end=dt.date(2026, 8, 4),
                     user_sp_sum=Decimal("15.00"),
                     total_sp_sum=Decimal("40.00"),
                     ktu_value=Decimal("37.50"),
-                    calculated_at=dt.datetime(2026, 11, 25, 12, 0, 0),
+                    calculated_at=dt.datetime(2026, 8, 4, 12, 0, 0),
                 ),
                 KtuRecordModel(
                     user_id=TEST_USER_ID,
                     project_id=TEST_PROJECT_2,
-                    period_start=dt.date(2026, 10, 1),
-                    period_end=dt.date(2026, 10, 31),
+                    period_start=dt.date(2026, 8, 1),
+                    period_end=dt.date(2026, 8, 1),
                     user_sp_sum=Decimal("10.00"),
                     total_sp_sum=Decimal("50.00"),
                     ktu_value=Decimal("20.00"),
-                    calculated_at=dt.datetime(2026, 10, 25, 12, 0, 0),
+                    calculated_at=dt.datetime(2026, 8, 1, 12, 0, 0),
                 ),
                 AnalyticsSummaryModel(
                     scope_type="user",
@@ -331,7 +399,7 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                     metric_value=Decimal("1"),
                     period_start=None,
                     period_end=None,
-                    calculated_at=dt.datetime(2026, 11, 1, 10, 0, 0),
+                    calculated_at=dt.datetime(2026, 8, 3, 10, 0, 0),
                 ),
                 AnalyticsSummaryModel(
                     scope_type="user",
@@ -340,7 +408,7 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                     metric_value=Decimal("3"),
                     period_start=None,
                     period_end=None,
-                    calculated_at=dt.datetime(2026, 11, 1, 10, 0, 0),
+                    calculated_at=dt.datetime(2026, 8, 3, 10, 0, 0),
                 ),
                 AnalyticsSummaryModel(
                     scope_type="user",
@@ -349,7 +417,7 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                     metric_value=Decimal("1"),
                     period_start=None,
                     period_end=None,
-                    calculated_at=dt.datetime(2026, 10, 1, 10, 0, 0),
+                    calculated_at=dt.datetime(2026, 8, 1, 10, 0, 0),
                 ),
                 AnalyticsSummaryModel(
                     scope_type="user",
@@ -358,7 +426,7 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                     metric_value=Decimal("2"),
                     period_start=None,
                     period_end=None,
-                    calculated_at=dt.datetime(2026, 10, 1, 10, 0, 0),
+                    calculated_at=dt.datetime(2026, 8, 1, 10, 0, 0),
                 ),
                 AnalyticsSummaryModel(
                     scope_type="user",
@@ -367,7 +435,7 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                     metric_value=Decimal("1"),
                     period_start=None,
                     period_end=None,
-                    calculated_at=dt.datetime(2026, 11, 1, 10, 0, 0),
+                    calculated_at=dt.datetime(2026, 8, 3, 10, 0, 0),
                 ),
                 AnalyticsSummaryModel(
                     scope_type="user",
@@ -376,19 +444,19 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
                     metric_value=Decimal("1"),
                     period_start=None,
                     period_end=None,
-                    calculated_at=dt.datetime(2026, 10, 1, 10, 0, 0),
+                    calculated_at=dt.datetime(2026, 8, 1, 10, 0, 0),
                 ),
             ],
         )
         await session.commit()
 
-    nov_params = {"periodStart": "2026-11-01", "periodEnd": "2026-11-30"}
+    window_params = {"periodStart": "2026-08-03", "periodEnd": "2026-08-04"}
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Summary (November period)
+        # 1. Summary with period filter must match /projects and /companies counts (1 each)
         summary_resp = await client.get(
             f"/api/analytics/users/{TEST_USER_ID}/summary",
-            params=nov_params,
+            params=window_params,
             headers=headers,
         )
         assert summary_resp.status_code == 200
@@ -397,18 +465,18 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
         assert summary_item["totalActions"] == 2
         assert summary_item["actionsByType"] == {"task.created": 1, "task.moved": 1}
         assert summary_item["taskLoad"] == {"total": 8, "active": 2, "completed": 6}
-        assert summary_item["activeProjects"] == 2
-        assert summary_item["companies"] == 2
+        assert summary_item["activeProjects"] == 1
+        assert summary_item["companies"] == 1
         assert summary_item["ktuSummary"] == [
             {"projectId": TEST_PROJECT_1, "projectName": "Core CRM", "ktu": 37.5},
         ]
-        assert summary_item["periodStart"] == "2026-11-01"
-        assert summary_item["periodEnd"] == "2026-11-30"
+        assert summary_item["periodStart"] == "2026-08-03"
+        assert summary_item["periodEnd"] == "2026-08-04"
 
         # 2. Actions with pagination (page, perPage) & period filter
         actions_p1 = await client.get(
             f"/api/analytics/users/{TEST_USER_ID}/actions",
-            params={**nov_params, "page": 1, "perPage": 1},
+            params={**window_params, "page": 1, "perPage": 1},
             headers=headers,
         )
         assert actions_p1.status_code == 200
@@ -417,10 +485,10 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
         assert actions_body["items"][0]["actionType"] == "task.moved"
         assert actions_body["_meta"] == {"total": 2, "page": 1, "limit": 1, "pages": 2}
 
-        # 3. Task load (November period)
+        # 3. Task load
         load_resp = await client.get(
             f"/api/analytics/users/{TEST_USER_ID}/task-load",
-            params=nov_params,
+            params=window_params,
             headers=headers,
         )
         assert load_resp.status_code == 200
@@ -431,10 +499,10 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
         assert load_item["avgActiveTasks"] == 3.0
         assert load_item["avgCompletedTasks"] == 4.0
         assert len(load_item["history"]) == 2
-        assert load_item["periodStart"] == "2026-11-01"
-        assert load_item["periodEnd"] == "2026-11-30"
+        assert load_item["periodStart"] == "2026-08-03"
+        assert load_item["periodEnd"] == "2026-08-04"
 
-        # 4. Projects (all-time vs November period)
+        # 4. Projects (all-time vs period window)
         projects_all = await client.get(
             f"/api/analytics/users/{TEST_USER_ID}/projects",
             headers=headers,
@@ -447,20 +515,20 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
             "projectIds": [TEST_PROJECT_1, TEST_PROJECT_2],
         }
 
-        projects_nov = await client.get(
+        projects_win = await client.get(
             f"/api/analytics/users/{TEST_USER_ID}/projects",
-            params=nov_params,
+            params=window_params,
             headers=headers,
         )
-        assert projects_nov.status_code == 200
-        assert projects_nov.json()["item"] == {
+        assert projects_win.status_code == 200
+        assert projects_win.json()["item"] == {
             "userId": TEST_USER_ID,
             "activeProjects": 1,
             "accessibleBoards": 3,
             "projectIds": [TEST_PROJECT_1],
         }
 
-        # 5. Companies (all-time vs November period)
+        # 5. Companies (all-time vs period window)
         companies_all = await client.get(
             f"/api/analytics/users/{TEST_USER_ID}/companies",
             headers=headers,
@@ -476,13 +544,13 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
             ],
         }
 
-        companies_nov = await client.get(
+        companies_win = await client.get(
             f"/api/analytics/users/{TEST_USER_ID}/companies",
-            params=nov_params,
+            params=window_params,
             headers=headers,
         )
-        assert companies_nov.status_code == 200
-        assert companies_nov.json()["item"] == {
+        assert companies_win.status_code == 200
+        assert companies_win.json()["item"] == {
             "userId": TEST_USER_ID,
             "companiesCount": 1,
             "rolesDistribution": {"owner": 1},
@@ -493,10 +561,43 @@ async def test_users_all_five_endpoints_end_to_end_and_period_filters(
 
 
 @pytest.mark.asyncio
+async def test_user_projects_returns_503_when_php_boards_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return 503 ErrorDto when project_boards metric is absent and PHP API fails."""
+    priv_pem = _setup_jwt_keys(monkeypatch)
+    _install_php_mock(fail_board_lookups=True)
+    headers = _make_headers(priv_pem, sub="801")
+
+    async with async_session_factory() as session:
+        session.add(
+            AnalyticsSummaryModel(
+                scope_type="user",
+                scope_id=TEST_USER_ID,
+                metric_key=f"project_membership.{TEST_PROJECT_1}",
+                metric_value=Decimal("1"),
+                period_start=None,
+                period_end=None,
+                calculated_at=dt.datetime(2026, 8, 3, 10, 0, 0),
+            ),
+        )
+        await session.commit()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get(
+            f"/api/analytics/users/{TEST_USER_ID}/projects",
+            headers=headers,
+        )
+        assert resp.status_code == 503
+        assert resp.json()["error"]["code"] == 503
+
+
+@pytest.mark.asyncio
 async def test_users_endpoints_return_503_when_mysql_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """??? ????????????? MySQL ????????? ???????????? ?????????? 503 Service Unavailable."""
+    """Return 503 Service Unavailable across all 5 user routes when MySQL fails."""
     priv_pem = _setup_jwt_keys(monkeypatch)
     _install_php_mock()
     headers = _make_headers(priv_pem, sub="801")
