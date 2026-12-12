@@ -7,7 +7,7 @@ from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import CurrentUser, require_admin
+from app.api.dependencies import CurrentUser, get_period_params, require_admin
 from app.infrastructure.db import (
     ActionLogModel,
     AnalyticsSummaryModel,
@@ -17,21 +17,22 @@ from app.infrastructure.db import (
 from app.infrastructure.repositories import ActionLogRepository
 from app.schemas import (
     ActionLogItem,
+    ErrorDto,
     PaginationMeta,
+    PeriodParams,
     SystemActionsResponse,
     SystemSummaryItem,
     SystemSummaryResponse,
     format_dwell_human,
-    validate_period,
 )
 
 router = APIRouter(prefix="/api/analytics/system", tags=["System Analytics"])
 
 _SYSTEM_RESPONSES: dict[int | str, dict[str, Any]] = {
-    400: {"description": "Invalid period parameters"},
-    401: {"description": "Missing or invalid authentication token"},
-    403: {"description": "Admin privileges required"},
-    503: {"description": "MySQL unavailable"},
+    400: {"model": ErrorDto, "description": "Invalid period parameters"},
+    401: {"model": ErrorDto, "description": "Missing or invalid authentication token"},
+    403: {"model": ErrorDto, "description": "Admin privileges required"},
+    503: {"model": ErrorDto, "description": "MySQL unavailable"},
 }
 
 
@@ -194,17 +195,15 @@ async def fetch_system_summary(
     responses=_SYSTEM_RESPONSES,
 )
 async def get_system_summary(
-    periodStart: dt.date | None = Query(default=None),
-    periodEnd: dt.date | None = Query(default=None),
     _admin: CurrentUser = Depends(require_admin),
+    period: PeriodParams = Depends(get_period_params),
     session: AsyncSession = Depends(get_db_session),
 ) -> SystemSummaryResponse:
     """Возвращает глобальную аналитическую сводку по системе (только для админов)."""
-    validate_period(periodStart, periodEnd)
     item = await fetch_system_summary(
         session,
-        period_start=periodStart,
-        period_end=periodEnd,
+        period_start=period.periodStart,
+        period_end=period.periodEnd,
     )
     return SystemSummaryResponse(item=item)
 
@@ -212,9 +211,13 @@ async def get_system_summary(
 @router.get(
     "/actions",
     response_model=SystemActionsResponse,
-    responses={**_SYSTEM_RESPONSES, 422: {"description": "Invalid pagination parameters"}},
+    responses={
+        **_SYSTEM_RESPONSES,
+        422: {"model": ErrorDto, "description": "Invalid pagination parameters"},
+    },
 )
 async def get_system_actions(
+    _admin: CurrentUser = Depends(require_admin),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=50, ge=1, le=100),
     userId: int | None = Query(default=None),
@@ -222,13 +225,10 @@ async def get_system_actions(
     projectId: int | None = Query(default=None),
     boardId: int | None = Query(default=None),
     actionType: str | None = Query(default=None),
-    periodStart: dt.date | None = Query(default=None),
-    periodEnd: dt.date | None = Query(default=None),
-    _admin: CurrentUser = Depends(require_admin),
+    period: PeriodParams = Depends(get_period_params),
     session: AsyncSession = Depends(get_db_session),
 ) -> SystemActionsResponse:
     """Возвращает журнал действий по всей системе с фильтрацией и пагинацией (только админы)."""
-    validate_period(periodStart, periodEnd)
     try:
         page_data = await ActionLogRepository(session).list_actions(
             user_id=userId,
@@ -236,8 +236,8 @@ async def get_system_actions(
             project_id=projectId,
             board_id=boardId,
             action_type=actionType,
-            period_start=periodStart,
-            period_end=periodEnd,
+            period_start=period.periodStart,
+            period_end=period.periodEnd,
             page=page,
             limit=limit,
         )

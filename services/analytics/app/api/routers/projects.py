@@ -4,23 +4,28 @@ import os
 from datetime import date
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from app.api.dependencies import CurrentUser, get_php_client, verify_project_access
+from app.api.dependencies import (
+    CurrentUser,
+    get_period_params,
+    get_php_client,
+    verify_project_access,
+)
 from app.config import settings
 from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
 from app.schemas import (
     DwellTimeItem,
     DwellTimeResponse,
+    PeriodParams,
     ProjectKtuItem,
     ProjectKtuResponse,
     ProjectSummaryItem,
     ProjectSummaryResponse,
     format_dwell_human,
-    validate_period,
 )
 
 router = APIRouter(prefix="/api/analytics/projects", tags=["Projects Analytics"])
@@ -375,24 +380,20 @@ async def fetch_project_ktu(
 @router.get("/{projectId}/summary", response_model=ProjectSummaryResponse)
 async def get_project_summary(
     projectId: int,
-    periodStart: date | None = Query(default=None),
-    periodEnd: date | None = Query(default=None),
     _user: CurrentUser = Depends(verify_project_access),
+    period: PeriodParams = Depends(get_period_params),
 ) -> ProjectSummaryResponse:
-    validate_period(periodStart, periodEnd)
-    item = await fetch_project_summary(projectId, periodStart, periodEnd)
+    item = await fetch_project_summary(projectId, period.periodStart, period.periodEnd)
     return ProjectSummaryResponse(item=item)
 
 
 @router.get("/{projectId}/dwell-time", response_model=DwellTimeResponse)
 async def get_project_dwell_time(
     projectId: int,
-    periodStart: date | None = Query(default=None),
-    periodEnd: date | None = Query(default=None),
     user: CurrentUser = Depends(verify_project_access),
+    period: PeriodParams = Depends(get_period_params),
     php_client: PHPClient = Depends(get_php_client),
 ) -> DwellTimeResponse:
-    validate_period(periodStart, periodEnd)
     try:
         columns_meta = await php_client.get_project_columns(projectId, token=user.raw_token)
     except PHPNotFoundError as exc:
@@ -406,18 +407,21 @@ async def get_project_dwell_time(
             detail="Unable to load project columns from PHP backend",
         ) from exc
 
-    items = await fetch_project_dwell_time(projectId, periodStart, periodEnd, columns_meta)
+    items = await fetch_project_dwell_time(
+        projectId,
+        period.periodStart,
+        period.periodEnd,
+        columns_meta,
+    )
     return DwellTimeResponse(items=items)
 
 
 @router.get("/{projectId}/ktu", response_model=ProjectKtuResponse)
 async def get_project_ktu(
     projectId: int,
-    periodStart: date | None = Query(default=None),
-    periodEnd: date | None = Query(default=None),
     _user: CurrentUser = Depends(verify_project_access),
+    period: PeriodParams = Depends(get_period_params),
 ) -> ProjectKtuResponse:
-    validate_period(periodStart, periodEnd)
-    effective_start, effective_end = _resolve_ktu_period(periodStart, periodEnd)
+    effective_start, effective_end = _resolve_ktu_period(period.periodStart, period.periodEnd)
     items = await fetch_project_ktu(projectId, effective_start, effective_end)
     return ProjectKtuResponse(items=items)

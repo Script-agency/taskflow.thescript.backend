@@ -249,6 +249,10 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
                 return httpx.Response(200, json={"items": [{"id": 10, "passport_id": 501}]})
             if pid == "502":
                 return httpx.Response(200, json={"items": [{"id": 99, "passport_id": 502}]})
+            if pid == "998":
+                return httpx.Response(404, json={"error": "Not found"})
+            if pid == "503":
+                return httpx.Response(500, json={"error": "PHP internal error"})
             return httpx.Response(200, json={"items": []})
         if request.url.path == "/project/10":
             return httpx.Response(200, json={"id": 10})
@@ -261,6 +265,7 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
     async def override_php_client():
         c = PHPClient(
             base_url="https://webserver",
+            retry_backoff=0.01,
             verify_ssl=False,
             transport=httpx.MockTransport(fake_php_handler),
         )
@@ -356,7 +361,21 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
         == 403
     )
 
-    # 5. Valid RS256 token whose sub is absent in local users table -> 401
+    # 5. Expired RS256 token -> 401
+    token_expired = jwt.encode(
+        {
+            "sub": "501",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": now - timedelta(minutes=1),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
+    resp_expired = client.get("/me", headers={"Authorization": f"Bearer {token_expired}"})
+    assert resp_expired.status_code == 401
+
+    # 6. Valid RS256 token whose sub is absent in local users table -> 404
     token_unknown_user = jwt.encode(
         {
             "sub": "999",
@@ -367,10 +386,36 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
         priv_pem,
         algorithm="RS256",
     )
-    assert (
-        client.get("/me", headers={"Authorization": f"Bearer {token_unknown_user}"}).status_code
-        == 401
+    resp_unknown = client.get("/me", headers={"Authorization": f"Bearer {token_unknown_user}"})
+    assert resp_unknown.status_code == 404
+
+    # 7. Valid RS256 token when PHP /users returns 404 -> 404
+    token_php_404_user = jwt.encode(
+        {
+            "sub": "998",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
     )
+    resp_php_404 = client.get("/me", headers={"Authorization": f"Bearer {token_php_404_user}"})
+    assert resp_php_404.status_code == 404
+
+    # 8. Valid RS256 token when PHP backend is unavailable -> 503
+    token_php_down = jwt.encode(
+        {
+            "sub": "503",
+            "aud": "taskflow",
+            "client_id": "taskflow",
+            "exp": now + timedelta(minutes=10),
+        },
+        priv_pem,
+        algorithm="RS256",
+    )
+    resp_php_503 = client.get("/me", headers={"Authorization": f"Bearer {token_php_down}"})
+    assert resp_php_503.status_code == 503
 
 
 def test_require_admin_resolves_system_role_via_php_api(monkeypatch):
@@ -464,6 +509,7 @@ def test_require_admin_resolves_system_role_via_php_api(monkeypatch):
     async def override_php_client():
         c = PHPClient(
             base_url="https://webserver",
+            retry_backoff=0.01,
             verify_ssl=False,
             transport=httpx.MockTransport(fake_php_handler),
         )
