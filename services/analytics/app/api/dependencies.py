@@ -275,6 +275,19 @@ async def require_admin(
     return current_user
 
 
+async def verify_user_access(
+    userId: int,
+    current_user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    """Verify user analytics access: self or system admin (403 otherwise)."""
+    if not current_user.is_admin and str(current_user.user_id) != str(userId):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied to user analytics",
+        )
+    return current_user
+
+
 def _is_member_of(user_id: int | str, members: list[dict[str, Any]]) -> bool:
     target = str(user_id)
     for member in members:

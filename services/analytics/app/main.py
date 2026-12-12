@@ -13,7 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.api.exception_handlers import DEFAULT_ERROR_RESPONSES, register_exception_handlers
-from app.api.routers import boards, companies, projects, system
+from app.api.routers import boards, companies, projects, system, users
 from app.config import settings
 
 logging.basicConfig(level=settings.log_level.upper())
@@ -54,6 +54,7 @@ app = FastAPI(
 
 register_exception_handlers(app)
 
+app.include_router(users.router)
 app.include_router(projects.router)
 app.include_router(boards.router)
 app.include_router(companies.router)
