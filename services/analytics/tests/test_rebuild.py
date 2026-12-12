@@ -25,7 +25,7 @@ from app.infrastructure.db import (
     engine,
 )
 from app.infrastructure.php_client import PHPClient
-from app.infrastructure.redis_client import RedisClient, RedisUnavailableError
+from app.infrastructure.redis_client import RedisClient, RedisUnavailableError, StreamEvent
 from app.infrastructure.repositories import (
     ActionLogRepository,
     AnalyticsSummaryRepository,
@@ -33,7 +33,9 @@ from app.infrastructure.repositories import (
     TaskDwellTimeRepository,
     UserTaskLoadRepository,
 )
+from app.orchestration.event_processor import build_default_event_processor
 from app.orchestration.rebuild_service import RebuildLockError, RebuildService
+from app.worker import AnalyticsWorker
 
 PROJECT_A = 9951
 PROJECT_B = 9952
@@ -1594,3 +1596,116 @@ async def test_concurrent_rebuilds_do_not_exhaust_connection_pool(clean_db: None
     finally:
         await small_engine.dispose()
         await pool_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("project_id", "board_id", "task_id", "user_id", "event_day"),
+    [
+        (81201, 81202, 81203, 81204, dt.date(2026, 8, 17)),
+        (91211, 91212, 91213, 91214, dt.date(2026, 9, 23)),
+    ],
+)
+async def test_two_workers_replaying_one_move_do_not_duplicate_rows(
+    clean_db: None,
+    project_id: int,
+    board_id: int,
+    task_id: int,
+    user_id: int,
+    event_day: dt.date,
+) -> None:
+    """Два воркера одновременно получают одно событие и не дублируют производные строки."""
+
+    async def _ack(message_id: str) -> None:
+        acknowledged.append(message_id)
+
+    class AckOnlyRedis:
+        async def ack_event(self, message_id: str) -> None:
+            await _ack(message_id)
+
+    created_at = dt.datetime.combine(event_day, dt.time(9, 0, 0))
+    moved_at = dt.datetime.combine(event_day, dt.time(10, 15, 0))
+    await build_default_event_processor(engine).process_event(
+        {
+            "event_id": f"qa-112-created-{task_id}",
+            "event_type": "task_created",
+            "task_id": task_id,
+            "project_id": project_id,
+            "board_id": board_id,
+            "user_id": user_id,
+            "assignee_id": user_id,
+            "occurred_at": created_at.isoformat(),
+        }
+    )
+
+    payload = {
+        "event_id": f"qa-112-moved-{task_id}",
+        "event_type": "task_moved",
+        "task_id": task_id,
+        "project_id": project_id,
+        "board_id": board_id,
+        "new_column_id": 81220,
+        "user_id": user_id,
+        "assignee_id": user_id,
+        "was_final": False,
+        "is_final": False,
+        "occurred_at": moved_at.isoformat(),
+    }
+    acknowledged: list[str] = []
+    redis_stub = AckOnlyRedis()
+    workers = [
+        AnalyticsWorker(
+            redis_client=redis_stub,  # type: ignore[arg-type]
+            event_processor=build_default_event_processor(engine),
+            consumer_name=f"qa-112-worker-{index}",
+        )
+        for index in (1, 2)
+    ]
+    deliveries = [
+        StreamEvent(message_id=f"1700000000000-{index}", payload=payload) for index in (1, 2)
+    ]
+
+    for _ in range(2):
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    worker._process_and_ack(event)
+                    for worker, event in zip(workers, deliveries, strict=True)
+                ),
+            ),
+            timeout=20.0,
+        )
+        assert results == [True, True]
+
+        async with async_session_factory() as session:
+            dwell_rows = list(
+                (
+                    await session.scalars(
+                        select(TaskDwellTimeModel).where(
+                            TaskDwellTimeModel.task_id == task_id,
+                            TaskDwellTimeModel.column_id == 81220,
+                        )
+                    )
+                ).all()
+            )
+            load_rows = list(
+                (
+                    await session.scalars(
+                        select(UserTaskLoadModel).where(
+                            UserTaskLoadModel.user_id == user_id,
+                            UserTaskLoadModel.date == event_day,
+                        )
+                    )
+                ).all()
+            )
+
+        assert len(dwell_rows) == 1
+        assert dwell_rows[0].entered_at == moved_at
+        assert dwell_rows[0].left_at is None
+        assert {
+            (row.project_id, row.total_tasks, row.active_tasks, row.completed_tasks)
+            for row in load_rows
+        } == {(project_id, 1, 1, 0), (None, 1, 1, 0)}
+        assert len(load_rows) == 2
+
+    assert sorted(acknowledged) == sorted([deliveries[0].message_id, deliveries[1].message_id] * 2)
