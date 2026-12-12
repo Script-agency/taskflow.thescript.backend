@@ -11,7 +11,7 @@ import jwt
 from fastapi import Depends, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.api.exception_handlers import BadRequestError
+from app.api.exception_handlers import BadRequestError, EntityNotFoundError
 from app.config import settings
 from app.infrastructure.php_client import (
     PHPClient,
@@ -224,6 +224,8 @@ async def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied while resolving authenticated user",
         ) from exc
+    except PHPNotFoundError as exc:
+        raise EntityNotFoundError("User", passport_sub) from exc
     except PHPClientError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -231,10 +233,7 @@ async def get_current_user(
         ) from exc
 
     if local_user is None or local_user.get("id") is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authenticated user not found in local users",
-        )
+        raise EntityNotFoundError("User", passport_sub)
 
     local_user_id: int | str = local_user["id"]
     is_admin = _extract_is_admin(payload)
