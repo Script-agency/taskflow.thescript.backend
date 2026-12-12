@@ -368,9 +368,10 @@ class ActionLogRepository:
 class TaskDwellTimeRepository:
     """Репозиторий интервалов нахождения задач в колонках канбан-доски."""
 
-    def __init__(self, session: AsyncSession) -> None:
+    def __init__(self, session: AsyncSession, *, auto_commit: bool = True) -> None:
         """Инициализирует репозиторий асинхронной сессией БД."""
         self._session = session
+        self._auto_commit = auto_commit
 
     async def open_interval(
         self,
@@ -381,8 +382,10 @@ class TaskDwellTimeRepository:
         board_id: int,
         entered_at: dt.datetime,
         user_id: int | None = None,
+        commit: bool | None = None,
     ) -> TaskDwellTimeModel:
         """Идемпотентно открывает интервал задачи в колонке с защитой от гонок."""
+        should_commit = self._auto_commit if commit is None else commit
         normalized_entered = entered_at.replace(microsecond=0)
         async with _mysql_advisory_lock(self._session, "dwell", task_id, column_id):
             existing_stmt = (
@@ -397,7 +400,8 @@ class TaskDwellTimeRepository:
             )
             existing = await self._session.scalar(existing_stmt)
             if existing is not None:
-                await self._session.commit()
+                if should_commit:
+                    await self._session.commit()
                 return existing
 
             open_stmt = (
@@ -413,7 +417,8 @@ class TaskDwellTimeRepository:
             )
             already_open = await self._session.scalar(open_stmt)
             if already_open is not None:
-                await self._session.commit()
+                if should_commit:
+                    await self._session.commit()
                 return already_open
 
             record = TaskDwellTimeModel(
@@ -427,7 +432,10 @@ class TaskDwellTimeRepository:
                 user_id=user_id,
             )
             self._session.add(record)
-            await self._session.commit()
+            if should_commit:
+                await self._session.commit()
+            else:
+                await self._session.flush()
             return record
 
     async def close_interval(
@@ -438,8 +446,10 @@ class TaskDwellTimeRepository:
         left_at: dt.datetime,
         entered_at: dt.datetime | None = None,
         interval_id: int | None = None,
+        commit: bool | None = None,
     ) -> TaskDwellTimeModel | None:
         """Идемпотентно закрывает открытый интервал и рассчитывает dwell_seconds."""
+        should_commit = self._auto_commit if commit is None else commit
         normalized_left = left_at.replace(microsecond=0)
         if entered_at is not None:
             _validate_period(entered_at, normalized_left)
@@ -465,7 +475,8 @@ class TaskDwellTimeRepository:
             )
             closed_record = await self._session.scalar(already_closed_stmt)
             if closed_record is not None:
-                await self._session.commit()
+                if should_commit:
+                    await self._session.commit()
                 return closed_record
 
             open_stmt = (
@@ -485,7 +496,10 @@ class TaskDwellTimeRepository:
 
             record.left_at = normalized_left
             record.dwell_seconds = int((normalized_left - record.entered_at).total_seconds())
-            await self._session.commit()
+            if should_commit:
+                await self._session.commit()
+            else:
+                await self._session.flush()
             return record
 
     async def get_average_by_column(
