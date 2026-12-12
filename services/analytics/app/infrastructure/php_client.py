@@ -328,6 +328,29 @@ class PHPClient:
         data = await self._request("GET", f"/roles/{role_id}", token=token)
         return self._unwrap_item(data)
 
+    async def get_projects(
+        self,
+        token: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """GET /project - list all projects (follows pagination metadata if present)."""
+        data = await self._request("GET", "/project", token=token)
+        items = list(self._unwrap_list(data))
+        if isinstance(data, dict) and isinstance(data.get("_meta"), dict):
+            meta = data["_meta"]
+            raw_pages = meta.get("pageCount")
+            if raw_pages is None:
+                raw_pages = meta.get("pages")
+            if isinstance(raw_pages, int) and raw_pages > 1:
+                for page_num in range(2, raw_pages + 1):
+                    page_data = await self._request(
+                        "GET",
+                        "/project",
+                        token=token,
+                        params={"page": page_num},
+                    )
+                    items.extend(self._unwrap_list(page_data))
+        return items
+
     async def get_project(
         self,
         project_id: int,
