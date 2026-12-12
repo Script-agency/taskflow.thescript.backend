@@ -936,6 +936,9 @@ class AnalyticsSummaryRepository:
                 AnalyticsSummaryModel.period_start == period_start,
                 AnalyticsSummaryModel.period_end == period_end,
             )
+            # При REPEATABLE READ обычный SELECT может не увидеть строку,
+            # созданную другим воркером после снимка текущей транзакции.
+            .with_for_update()
             .execution_options(populate_existing=True)
         )
         saved = await self._session.scalar(saved_stmt)
