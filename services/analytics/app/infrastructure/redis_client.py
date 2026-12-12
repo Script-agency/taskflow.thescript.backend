@@ -34,6 +34,25 @@ class RedisClient:
         self._consumer_group = consumer_group
         self._client: aioredis.Redis | None = None
 
+    @classmethod
+    def from_existing(
+        cls,
+        client: aioredis.Redis,
+        *,
+        default_cache_ttl: int = 300,
+        stream_name: str = "analytics:events",
+        consumer_group: str = "analytics-workers",
+    ) -> RedisClient:
+        """Создаёт обёртку RedisClient поверх уже инициализированного клиента redis.asyncio."""
+        wrapper = cls(
+            redis_url="",
+            default_cache_ttl=default_cache_ttl,
+            stream_name=stream_name,
+            consumer_group=consumer_group,
+        )
+        wrapper._client = client
+        return wrapper
+
     async def connect(self) -> None:
         try:
             self._client = aioredis.from_url(

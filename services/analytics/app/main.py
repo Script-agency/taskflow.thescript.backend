@@ -13,7 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.api.exception_handlers import DEFAULT_ERROR_RESPONSES, register_exception_handlers
-from app.api.routers import boards, companies, projects, system, users
+from app.api.routers import admin, boards, companies, ktu, projects, system, users
 from app.config import settings
 
 logging.basicConfig(level=settings.log_level.upper())
@@ -59,6 +59,8 @@ app.include_router(projects.router)
 app.include_router(boards.router)
 app.include_router(companies.router)
 app.include_router(system.router)
+app.include_router(ktu.router)
+app.include_router(admin.router)
 
 
 def _custom_openapi() -> dict[str, Any]:

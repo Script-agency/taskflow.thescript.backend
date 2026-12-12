@@ -184,13 +184,21 @@ class RebuildRequest(PeriodParams):
         default=None,
         ge=1,
         validation_alias=AliasChoices("projectId", "project_id"),
+        description="Опциональный ID проекта для локального пересчёта (None — вся система).",
     )
     userId: int | None = Field(
         default=None,
         ge=1,
         validation_alias=AliasChoices("userId", "user_id"),
+        description="Не поддерживается RebuildService; при передаче API возвращает 400.",
     )
-    force: bool = False
+    force: bool = Field(
+        default=False,
+        description=(
+            "Пересчёт всегда выполняется идемпотентно с перезаписью производных таблиц и "
+            "сбросом кэша Redis; при force=true увеличивается таймаут ожидания блокировки."
+        ),
+    )
 
 
 class DwellTimeItem(CamelModel):
@@ -472,6 +480,22 @@ class RebuildResultItem(CamelModel):
 
 class RebuildResponse(ItemDto[RebuildResultItem]):
     """Обёртка ответа пересчёта аналитики."""
+
+
+class RebuildAcceptedItem(CamelModel):
+    """Статус принятой в фоновую обработку задачи пересчёта аналитики."""
+
+    jobId: str
+    status: str = "accepted"
+    message: str = "Analytics rebuild scheduled"
+    projectId: int | None = None
+    periodStart: date | None = None
+    periodEnd: date | None = None
+    acceptedAt: datetime
+
+
+class RebuildAcceptedResponse(ItemDto[RebuildAcceptedItem]):
+    """Обёртка ответа 202 Accepted при постановке пересчёта в фоновую очередь."""
 
 
 def format_dwell_human(seconds: int | float | None, is_final: bool = False) -> str:
