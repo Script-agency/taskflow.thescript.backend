@@ -16,6 +16,7 @@ from app.api.dependencies import (
     get_php_client,
     verify_user_access,
 )
+from app.api.exception_handlers import EntityNotFoundError, ServiceUnavailableError
 from app.calculators.summary import SummaryCalculator
 from app.infrastructure.db import (
     ActionLogModel,
@@ -24,7 +25,13 @@ from app.infrastructure.db import (
     UserTaskLoadModel,
     get_db_session,
 )
-from app.infrastructure.php_client import PHPClient, PHPClientError
+from app.infrastructure.php_client import (
+    PHPClient,
+    PHPClientError,
+    PHPForbiddenError,
+    PHPNotFoundError,
+    PHPUnauthorizedError,
+)
 from app.infrastructure.redis_client import RedisClient
 from app.infrastructure.repositories import (
     ActionLogRepository,
@@ -49,6 +56,7 @@ from app.schemas import (
     UserTaskLoadDayItem,
     UserTaskLoadItem,
     UserTaskLoadResponse,
+    get_current_analytics_date,
 )
 
 router = APIRouter(prefix="/api/analytics/users", tags=["Users Analytics"])
@@ -57,7 +65,8 @@ _USER_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"description": "Invalid period parameters"},
     401: {"description": "Missing or invalid authentication token"},
     403: {"description": "Access denied to user analytics"},
-    503: {"description": "MySQL unavailable"},
+    404: {"description": "User not found"},
+    503: {"description": "MySQL or PHP backend unavailable"},
 }
 
 _METRIC_ACTIVE_PROJECTS = "active_projects_count"
@@ -103,7 +112,6 @@ async def _find_period_active_project_ids(
 
     action_stmt = (
         select(ActionLogModel.project_id)
-        .distinct()
         .where(
             ActionLogModel.user_id == user_id,
             ActionLogModel.project_id.is_not(None),
@@ -113,6 +121,7 @@ async def _find_period_active_project_ids(
                 period_end,
             ),
         )
+        .distinct()
     )
     for pid in (await session.scalars(action_stmt)).all():
         if pid is not None:
@@ -120,13 +129,13 @@ async def _find_period_active_project_ids(
 
     load_stmt = (
         select(UserTaskLoadModel.project_id)
-        .distinct()
         .where(
             UserTaskLoadModel.user_id == user_id,
             UserTaskLoadModel.project_id.is_not(None),
             UserTaskLoadModel.date >= period_start,
             UserTaskLoadModel.date <= period_end,
         )
+        .distinct()
     )
     for pid in (await session.scalars(load_stmt)).all():
         if pid is not None:
@@ -134,12 +143,12 @@ async def _find_period_active_project_ids(
 
     ktu_stmt = (
         select(KtuRecordModel.project_id)
-        .distinct()
         .where(
             KtuRecordModel.user_id == user_id,
             KtuRecordModel.period_end >= period_start,
             KtuRecordModel.period_start <= period_end,
         )
+        .distinct()
     )
     for pid in (await session.scalars(ktu_stmt)).all():
         if pid is not None:
@@ -177,7 +186,6 @@ async def _find_period_active_company_ids(
 
     action_stmt = (
         select(ActionLogModel.company_id)
-        .distinct()
         .where(
             ActionLogModel.user_id == user_id,
             ActionLogModel.company_id.is_not(None),
@@ -187,6 +195,7 @@ async def _find_period_active_company_ids(
                 period_end,
             ),
         )
+        .distinct()
     )
     for cid in (await session.scalars(action_stmt)).all():
         if cid is not None:
@@ -214,6 +223,118 @@ async def _find_period_active_company_ids(
     return company_ids
 
 
+async def _resolve_user_projects_state(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    period_start: dt.date | None,
+    period_end: dt.date | None,
+) -> tuple[list[int], dict[int, int], int, int, bool]:
+    """Resolve user active project IDs and stored board counts for all-time or a period."""
+    summary_repo = AnalyticsSummaryRepository(session)
+    all_time_rows = await summary_repo.get_summary(
+        scope_type="user",
+        scope_id=user_id,
+        period_start=None,
+        period_end=None,
+    )
+    all_time_map = {row.metric_key: int(round(float(row.metric_value))) for row in all_time_rows}
+
+    has_project_markers = any(k.startswith(_PREFIX_PROJECT_MEMBER) for k in all_time_map)
+    active_project_ids: list[int] = sorted(
+        int(k[len(_PREFIX_PROJECT_MEMBER) :])
+        for k, v in all_time_map.items()
+        if k.startswith(_PREFIX_PROJECT_MEMBER)
+        and v > 0
+        and k[len(_PREFIX_PROJECT_MEMBER) :].isdigit()
+    )
+    boards_by_project: dict[int, int] = {
+        int(k[len(_PREFIX_PROJECT_BOARDS) :]): max(v, 0)
+        for k, v in all_time_map.items()
+        if k.startswith(_PREFIX_PROJECT_BOARDS) and k[len(_PREFIX_PROJECT_BOARDS) :].isdigit()
+    }
+
+    if period_start is not None or period_end is not None:
+        effective_start = period_start or dt.date(1970, 1, 1)
+        effective_end = period_end or get_current_analytics_date()
+        period_pids = await _find_period_active_project_ids(
+            session,
+            user_id=user_id,
+            period_start=effective_start,
+            period_end=effective_end,
+        )
+        if has_project_markers:
+            filtered_ids = sorted(set(active_project_ids) & period_pids)
+        else:
+            filtered_ids = sorted(period_pids)
+        return filtered_ids, boards_by_project, len(filtered_ids), 0, True
+
+    if has_project_markers:
+        return active_project_ids, boards_by_project, len(active_project_ids), 0, True
+
+    fallback_projects = max(all_time_map.get(_METRIC_ACTIVE_PROJECTS, 0), 0)
+    fallback_boards = max(all_time_map.get(_METRIC_ACCESSIBLE_BOARDS, 0), 0)
+    return [], {}, fallback_projects, fallback_boards, False
+
+
+async def _resolve_user_company_roles_state(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    period_start: dt.date | None,
+    period_end: dt.date | None,
+) -> tuple[dict[int, str], int, dict[str, int], bool]:
+    """Resolve user company memberships and role distribution for all-time or a period."""
+    summary_repo = AnalyticsSummaryRepository(session)
+    all_time_rows = await summary_repo.get_summary(
+        scope_type="user",
+        scope_id=user_id,
+        period_start=None,
+        period_end=None,
+    )
+    all_time_map = {row.metric_key: int(round(float(row.metric_value))) for row in all_time_rows}
+
+    has_company_markers = any(k.startswith(_PREFIX_COMPANY_MEMBER) for k in all_time_map)
+    company_roles: dict[int, str] = {}
+    for key, value in all_time_map.items():
+        if not key.startswith(_PREFIX_COMPANY_MEMBER) or value <= 0:
+            continue
+        rest = key[len(_PREFIX_COMPANY_MEMBER) :]
+        parts = rest.split(".", 1)
+        if len(parts) == 2 and parts[0].isdigit() and parts[1]:
+            company_roles[int(parts[0])] = parts[1]
+
+    if period_start is not None or period_end is not None:
+        effective_start = period_start or dt.date(1970, 1, 1)
+        effective_end = period_end or get_current_analytics_date()
+        period_cids = await _find_period_active_company_ids(
+            session,
+            user_id=user_id,
+            period_start=effective_start,
+            period_end=effective_end,
+        )
+        if has_company_markers:
+            filtered_roles = {
+                cid: role for cid, role in company_roles.items() if cid in period_cids
+            }
+        else:
+            filtered_roles = {cid: "member" for cid in sorted(period_cids)}
+        roles_dist = dict(sorted(Counter(filtered_roles.values()).items()))
+        return filtered_roles, len(filtered_roles), roles_dist, True
+
+    if has_company_markers:
+        roles_dist = dict(sorted(Counter(company_roles.values()).items()))
+        return company_roles, len(company_roles), roles_dist, True
+
+    fallback_count = max(all_time_map.get(_METRIC_COMPANIES_COUNT, 0), 0)
+    fallback_roles = {
+        key[len(_PREFIX_COMPANY_ROLE) :]: value
+        for key, value in sorted(all_time_map.items())
+        if key.startswith(_PREFIX_COMPANY_ROLE) and value > 0
+    }
+    return {}, fallback_count, fallback_roles, False
+
+
 async def fetch_user_summary_item(
     session: AsyncSession,
     *,
@@ -224,7 +345,7 @@ async def fetch_user_summary_item(
     token: str | None = None,
     redis_client: RedisClient | None = None,
 ) -> UserSummaryItem:
-    """????????? ?????? ????????? ?? ???????????? ?? ??????."""
+    """Build user analytics summary for the requested period."""
     calculator = SummaryCalculator(
         summary_repository=AnalyticsSummaryRepository(session),
         action_log_repository=ActionLogRepository(session),
@@ -239,6 +360,18 @@ async def fetch_user_summary_item(
             period_end=period_end,
             use_cache=redis_client is not None,
             persist=False,
+        )
+        _, _, active_projects_count, _, _ = await _resolve_user_projects_state(
+            session,
+            user_id=user_id,
+            period_start=period_start,
+            period_end=period_end,
+        )
+        _, companies_count, _, _ = await _resolve_user_company_roles_state(
+            session,
+            user_id=user_id,
+            period_start=period_start,
+            period_end=period_end,
         )
     except (SQLAlchemyError, OSError) as exc:
         raise HTTPException(
@@ -274,8 +407,8 @@ async def fetch_user_summary_item(
             active=dto.active_tasks,
             completed=dto.completed_tasks,
         ),
-        activeProjects=dto.active_projects_count,
-        companies=dto.companies_count,
+        activeProjects=active_projects_count,
+        companies=companies_count,
         ktuSummary=ktu_items,
         periodStart=period_start,
         periodEnd=period_end,
@@ -290,7 +423,7 @@ async def fetch_user_task_load_item(
     period_start: dt.date | None,
     period_end: dt.date | None,
 ) -> UserTaskLoadItem:
-    """????????? ???????, ??????? ? ??????? ???????? ???????? ???????????? ?? ???????."""
+    """Build current, average, and daily task load dynamics for a user."""
     load_repo = UserTaskLoadRepository(session)
     try:
         dynamics = await load_repo.get_dynamics(
@@ -371,96 +504,70 @@ async def fetch_user_projects_item(
     php_client: PHPClient | None = None,
     token: str | None = None,
 ) -> UserProjectsItem:
-    """?????????? ?????????? ???????? ???????? ? ????????? ????? ????????????."""
-    summary_repo = AnalyticsSummaryRepository(session)
+    """Return active projects and accessible boards count for a user."""
     try:
-        all_time_rows = await summary_repo.get_summary(
-            scope_type="user",
-            scope_id=user_id,
-            period_start=None,
-            period_end=None,
-        )
-        all_time_map = {
-            row.metric_key: int(round(float(row.metric_value))) for row in all_time_rows
-        }
-
-        has_project_markers = any(k.startswith(_PREFIX_PROJECT_MEMBER) for k in all_time_map)
-        active_project_ids: list[int] = sorted(
-            int(k[len(_PREFIX_PROJECT_MEMBER) :])
-            for k, v in all_time_map.items()
-            if k.startswith(_PREFIX_PROJECT_MEMBER)
-            and v > 0
-            and k[len(_PREFIX_PROJECT_MEMBER) :].isdigit()
-        )
-        boards_by_project: dict[int, int] = {
-            int(k[len(_PREFIX_PROJECT_BOARDS) :]): max(v, 0)
-            for k, v in all_time_map.items()
-            if k.startswith(_PREFIX_PROJECT_BOARDS) and k[len(_PREFIX_PROJECT_BOARDS) :].isdigit()
-        }
-
-        if period_start is not None or period_end is not None:
-            effective_start = period_start or dt.date(1970, 1, 1)
-            effective_end = period_end or dt.date.today()
-            period_pids = await _find_period_active_project_ids(
-                session,
-                user_id=user_id,
-                period_start=effective_start,
-                period_end=effective_end,
-            )
-            if has_project_markers:
-                filtered_ids = sorted(set(active_project_ids) & period_pids)
-            else:
-                filtered_ids = sorted(period_pids)
-
-            accessible_boards = 0
-            for pid in filtered_ids:
-                if pid in boards_by_project:
-                    accessible_boards += boards_by_project[pid]
-                elif php_client is not None:
-                    try:
-                        boards = await php_client.get_project_boards(pid, token=token)
-                        accessible_boards += len(boards)
-                    except PHPClientError:
-                        pass
-
-            return UserProjectsItem(
-                userId=user_id,
-                activeProjects=len(filtered_ids),
-                accessibleBoards=accessible_boards,
-                projectIds=filtered_ids,
-            )
-
-        if has_project_markers:
-            accessible_boards = 0
-            for pid in active_project_ids:
-                if pid in boards_by_project:
-                    accessible_boards += boards_by_project[pid]
-                elif php_client is not None:
-                    try:
-                        boards = await php_client.get_project_boards(pid, token=token)
-                        accessible_boards += len(boards)
-                    except PHPClientError:
-                        pass
-            return UserProjectsItem(
-                userId=user_id,
-                activeProjects=len(active_project_ids),
-                accessibleBoards=accessible_boards,
-                projectIds=active_project_ids,
-            )
-
-        fallback_projects = max(all_time_map.get(_METRIC_ACTIVE_PROJECTS, 0), 0)
-        fallback_boards = max(all_time_map.get(_METRIC_ACCESSIBLE_BOARDS, 0), 0)
-        return UserProjectsItem(
-            userId=user_id,
-            activeProjects=fallback_projects,
-            accessibleBoards=fallback_boards,
-            projectIds=[],
+        (
+            project_ids,
+            boards_by_project,
+            active_projects_count,
+            fallback_boards,
+            has_explicit_ids,
+        ) = await _resolve_user_projects_state(
+            session,
+            user_id=user_id,
+            period_start=period_start,
+            period_end=period_end,
         )
     except (SQLAlchemyError, OSError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="MySQL unavailable",
         ) from exc
+
+    if not has_explicit_ids:
+        return UserProjectsItem(
+            userId=user_id,
+            activeProjects=active_projects_count,
+            accessibleBoards=fallback_boards,
+            projectIds=[],
+        )
+
+    accessible_boards = 0
+    for pid in project_ids:
+        if pid in boards_by_project:
+            accessible_boards += boards_by_project[pid]
+            continue
+
+        if php_client is None:
+            raise ServiceUnavailableError("PHP backend client is unavailable")
+
+        try:
+            boards = await php_client.get_project_boards(pid, token=token)
+        except PHPUnauthorizedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication token",
+            ) from exc
+        except PHPForbiddenError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Access denied to project {pid} boards",
+            ) from exc
+        except PHPNotFoundError as exc:
+            raise EntityNotFoundError("Project", pid) from exc
+        except PHPClientError as exc:
+            raise ServiceUnavailableError(
+                "Unable to load project boards from PHP backend",
+            ) from exc
+
+        accessible_boards += len(boards)
+
+    return UserProjectsItem(
+        userId=user_id,
+        activeProjects=active_projects_count,
+        accessibleBoards=accessible_boards,
+        projectIds=project_ids,
+    )
 
 
 async def fetch_user_companies_item(
@@ -472,92 +579,59 @@ async def fetch_user_companies_item(
     php_client: PHPClient | None = None,
     token: str | None = None,
 ) -> UserCompaniesItem:
-    """?????????? ?????????? ???????? ????????????, ???? ? ????????????? ?? ?????."""
-    summary_repo = AnalyticsSummaryRepository(session)
+    """Return user companies count, roles, and role distribution."""
     try:
-        all_time_rows = await summary_repo.get_summary(
-            scope_type="user",
-            scope_id=user_id,
-            period_start=None,
-            period_end=None,
-        )
-        all_time_map = {
-            row.metric_key: int(round(float(row.metric_value))) for row in all_time_rows
-        }
-
-        has_company_markers = any(k.startswith(_PREFIX_COMPANY_MEMBER) for k in all_time_map)
-        company_roles: dict[int, str] = {}
-        for key, value in all_time_map.items():
-            if not key.startswith(_PREFIX_COMPANY_MEMBER) or value <= 0:
-                continue
-            rest = key[len(_PREFIX_COMPANY_MEMBER) :]
-            parts = rest.split(".", 1)
-            if len(parts) == 2 and parts[0].isdigit() and parts[1]:
-                company_roles[int(parts[0])] = parts[1]
-
-        if period_start is not None or period_end is not None:
-            effective_start = period_start or dt.date(1970, 1, 1)
-            effective_end = period_end or dt.date.today()
-            period_cids = await _find_period_active_company_ids(
-                session,
-                user_id=user_id,
-                period_start=effective_start,
-                period_end=effective_end,
-            )
-            if has_company_markers:
-                company_roles = {
-                    cid: role for cid, role in company_roles.items() if cid in period_cids
-                }
-            else:
-                company_roles = {cid: "member" for cid in sorted(period_cids)}
-
-        if has_company_markers or period_start is not None or period_end is not None:
-            roles_counter: Counter[str] = Counter()
-            companies_list: list[UserCompanyRoleItem] = []
-            for cid in sorted(company_roles.keys()):
-                role = company_roles[cid]
-                roles_counter[role] += 1
-                company_name: str | None = None
-                if php_client is not None:
-                    try:
-                        company_data = await php_client.get_company(cid, token=token)
-                        raw_name = company_data.get("name")
-                        if raw_name is not None:
-                            company_name = str(raw_name)
-                    except PHPClientError:
-                        company_name = None
-                companies_list.append(
-                    UserCompanyRoleItem(
-                        companyId=cid,
-                        companyName=company_name,
-                        role=role,
-                    ),
-                )
-
-            return UserCompaniesItem(
-                userId=user_id,
-                companiesCount=len(companies_list),
-                rolesDistribution=dict(sorted(roles_counter.items())),
-                companies=companies_list,
-            )
-
-        fallback_count = max(all_time_map.get(_METRIC_COMPANIES_COUNT, 0), 0)
-        fallback_roles = {
-            key[len(_PREFIX_COMPANY_ROLE) :]: value
-            for key, value in sorted(all_time_map.items())
-            if key.startswith(_PREFIX_COMPANY_ROLE) and value > 0
-        }
-        return UserCompaniesItem(
-            userId=user_id,
-            companiesCount=fallback_count,
-            rolesDistribution=fallback_roles,
-            companies=[],
+        (
+            company_roles,
+            companies_count,
+            roles_distribution,
+            has_explicit_companies,
+        ) = await _resolve_user_company_roles_state(
+            session,
+            user_id=user_id,
+            period_start=period_start,
+            period_end=period_end,
         )
     except (SQLAlchemyError, OSError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="MySQL unavailable",
         ) from exc
+
+    if not has_explicit_companies:
+        return UserCompaniesItem(
+            userId=user_id,
+            companiesCount=companies_count,
+            rolesDistribution=roles_distribution,
+            companies=[],
+        )
+
+    companies_list: list[UserCompanyRoleItem] = []
+    for cid in sorted(company_roles.keys()):
+        role = company_roles[cid]
+        company_name: str | None = None
+        if php_client is not None:
+            try:
+                company_data = await php_client.get_company(cid, token=token)
+                raw_name = company_data.get("name")
+                if raw_name is not None:
+                    company_name = str(raw_name)
+            except PHPClientError:
+                company_name = None
+        companies_list.append(
+            UserCompanyRoleItem(
+                companyId=cid,
+                companyName=company_name,
+                role=role,
+            ),
+        )
+
+    return UserCompaniesItem(
+        userId=user_id,
+        companiesCount=companies_count,
+        rolesDistribution=roles_distribution,
+        companies=companies_list,
+    )
 
 
 @router.get(
@@ -573,7 +647,7 @@ async def get_user_summary(
     session: AsyncSession = Depends(get_db_session),
     php_client: PHPClient = Depends(get_php_client),
 ) -> UserSummaryResponse:
-    """?????????? ??????? ????????? ???????????? ?? ????????? ??????."""
+    """Return user analytics summary for the requested period."""
     item = await fetch_user_summary_item(
         session,
         user_id=userId,
@@ -605,7 +679,7 @@ async def get_user_actions(
     _user: CurrentUser = Depends(verify_user_access),
     session: AsyncSession = Depends(get_db_session),
 ) -> UserActionsResponse:
-    """?????????? ?????? ???????? ???????????? ? ?????????? (page, perPage) ? ???????? ???????."""
+    """Return paginated user action log with period and entity filters."""
     effective_limit = (
         perPage if perPage is not None else (per_page if per_page is not None else limit)
     )
@@ -666,7 +740,7 @@ async def get_user_task_load(
     _user: CurrentUser = Depends(verify_user_access),
     session: AsyncSession = Depends(get_db_session),
 ) -> UserTaskLoadResponse:
-    """?????????? ???????, ??????? ? ??????? ???????? ???????? ???????????? ?? ???????."""
+    """Return current, average, and daily task load dynamics for a user."""
     item = await fetch_user_task_load_item(
         session,
         user_id=userId,
@@ -689,7 +763,7 @@ async def get_user_projects(
     session: AsyncSession = Depends(get_db_session),
     php_client: PHPClient = Depends(get_php_client),
 ) -> UserProjectsResponse:
-    """?????????? ?????????? ???????? ???????? ? ????????? ????? ???????????? ?? ??????."""
+    """Return active projects and accessible boards count for a user."""
     item = await fetch_user_projects_item(
         session,
         user_id=userId,
@@ -713,7 +787,7 @@ async def get_user_companies(
     session: AsyncSession = Depends(get_db_session),
     php_client: PHPClient = Depends(get_php_client),
 ) -> UserCompaniesResponse:
-    """?????????? ?????????? ???????? ????????????, ???? ? ????????????? ????? ?? ??????."""
+    """Return user companies count, roles, and role distribution for a period."""
     item = await fetch_user_companies_item(
         session,
         user_id=userId,

@@ -288,6 +288,15 @@ class PHPClient:
 
     # --- Yii2 reference data methods ---
 
+    async def get_user(
+        self,
+        user_id: int,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        """GET /users/{id} - user profile details."""
+        data = await self._request("GET", f"/users/{user_id}", token=token)
+        return self._unwrap_item(data)
+
     async def get_user_by_passport_id(
         self,
         passport_id: int | str,
