@@ -4,11 +4,11 @@ import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import date
-from pathlib import Path
+from pathlib import Path as FilePath
 from typing import Any
 
 import jwt
-from fastapi import Depends, HTTPException, Query, status
+from fastapi import Depends, HTTPException, Path, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.api.exception_handlers import BadRequestError, EntityNotFoundError
@@ -61,7 +61,7 @@ def _get_verification_key() -> str:
         or os.getenv("JWT_PUBLIC_KEY_PATH")
         or settings.oauth2_public_key_path
     )
-    path = Path(key_path)
+    path = FilePath(key_path)
     if not path.is_file():
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -152,11 +152,16 @@ async def _resolve_php_user_is_admin(
     return False
 
 
-async def get_php_client() -> AsyncIterator[PHPClient]:
-    client = PHPClient(
+def create_php_client() -> PHPClient:
+    """Создаёт экземпляр PHPClient с актуальными настройками подключения к PHP API."""
+    return PHPClient(
         base_url=os.getenv("PHP_API_URL", settings.php_api_url),
         verify_ssl=_get_php_api_verify_ssl(),
     )
+
+
+async def get_php_client() -> AsyncIterator[PHPClient]:
+    client = create_php_client()
     await client.connect()
     try:
         yield client
@@ -276,19 +281,20 @@ async def require_admin(
 
 
 async def verify_user_access(
-    userId: int,
+    userId: int = Path(..., ge=1),
     current_user: CurrentUser = Depends(get_current_user),
     php_client: PHPClient = Depends(get_php_client),
 ) -> CurrentUser:
-    """Verify user analytics access (self or admin) and ensure target user exists."""
-    if not current_user.is_admin and str(current_user.user_id) != str(userId):
+    """Verify user analytics access: self, or admin with PHP existence check (404)."""
+    if str(current_user.user_id) == str(userId):
+        return current_user
+    if not current_user.is_admin:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied to user analytics",
         )
-
     try:
-        target_user = await php_client.get_user(userId, token=current_user.raw_token)
+        user_data = await php_client.get_user(userId, token=current_user.raw_token)
     except PHPUnauthorizedError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -297,19 +303,17 @@ async def verify_user_access(
     except PHPForbiddenError as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied while resolving target user",
+            detail="Access denied to user analytics",
         ) from exc
     except PHPNotFoundError as exc:
         raise EntityNotFoundError("User", userId) from exc
     except PHPClientError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Unable to verify target user in PHP backend",
+            detail="Unable to verify user existence in PHP backend",
         ) from exc
-
-    if not target_user or target_user.get("id") is None:
+    if not user_data or user_data.get("id") is None:
         raise EntityNotFoundError("User", userId)
-
     return current_user
 
 
@@ -323,7 +327,7 @@ def _is_member_of(user_id: int | str, members: list[dict[str, Any]]) -> bool:
 
 
 async def verify_project_access(
-    projectId: int,
+    projectId: int = Path(..., ge=1),
     current_user: CurrentUser = Depends(get_current_user),
     php_client: PHPClient = Depends(get_php_client),
 ) -> CurrentUser:
