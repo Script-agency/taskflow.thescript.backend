@@ -76,5 +76,20 @@ services:
     depends_on:
       - cache
 
+  database:
+    image: mariadb:11
+    container_name: taskflow-mariadb
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_PASSWORD}
+      MARIADB_DATABASE: crm
+      MARIADB_USER: ${DB_USERNAME}
+      MARIADB_PASSWORD: ${DB_PASSWORD}
+    ports:
+      - "3307:3306"
+    volumes:
+      - mariadb_data:/var/lib/mysql
+
 volumes:
   redis_data:
+  mariadb_data:

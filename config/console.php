@@ -69,6 +69,7 @@ $config = [
     'params' => $params,
     'controllerMap' => [
         'email-send' => 'app\commands\EmailSendCommand',
+        'write-action-log-ar' => 'app\commands\WriteActionLogAR',
 //        'fixture' => [ // Fixture generation command line.
 //            'class' => 'yii\faker\FixtureController',
 //        ],
