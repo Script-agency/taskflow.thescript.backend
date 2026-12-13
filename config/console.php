@@ -72,6 +72,7 @@ $config = [
 //        'fixture' => [ // Fixture generation command line.
 //            'class' => 'yii\faker\FixtureController',
 //        ],
+        'write-action-log-ar' => 'app\commands\WriteActionLogAR',
         'migrate' => [
             'class' => \yii\console\controllers\MigrateController::class,
             'migrationNamespaces' => $migrationNamespaces,
