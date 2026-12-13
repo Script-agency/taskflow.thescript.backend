@@ -59,14 +59,24 @@ class RedisEventPublisher
     {
         $eventData["event_id"] = $this->uuidV4();
 
-        $incorrectKeys = array_filter(
-            $this->notNullKeys,
+        $missingKeys = array_filter(
+            $this->requiredKeys,
             fn(string $key): bool => !array_key_exists($key, $eventData)
-                || $eventData[$key] === null
         );
 
-        if (count($incorrectKeys) > 0) {
-            \Yii::error('Не хватает аргументов для публикации в редис: ' . implode(";", $missingKeys), 'RedisEventPublisher');
+        $nullKeys = array_filter(
+            $this->notNullKeys,
+            fn(string $key): bool => array_key_exists($key, $eventData)
+                && $eventData[$key] === null
+        );
+
+        $invalidKeys = array_values(array_unique([
+            ...$missingKeys,
+            ...$nullKeys,
+        ]));
+
+        if (count($invalidKeys) > 0) {
+            \Yii::error('Не хватает аргументов для публикации в редис: ' . implode(";", $invalidKeys), 'RedisEventPublisher');
             return false;
         }
 

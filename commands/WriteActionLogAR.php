@@ -60,6 +60,8 @@ class WriteActionLogAR extends Controller
 
         $this->stdout("Запись создана, id: {$log->id}\n");
 
+        $log->delete();
+
         return ExitCode::OK;
     }
 }
