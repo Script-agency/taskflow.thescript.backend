@@ -4,6 +4,7 @@ import asyncio
 import calendar
 import datetime as dt
 import hashlib
+import json
 import logging
 import os
 import random
@@ -34,24 +35,201 @@ logger = logging.getLogger(__name__)
 
 CalculatorHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
+_TASK_CREATED_ALIASES = ("task_created", "task.created", "TaskCreated", "TaskCreatedEvent")
+_TASK_UPDATED_ALIASES = ("task_updated", "task.updated", "TaskUpdated", "TaskUpdatedEvent")
+_TASK_MOVED_ALIASES = (
+    "task_moved",
+    "task.moved",
+    "TaskMovedToColumn",
+    "TaskMovedToColumnEvent",
+)
+_TASK_COMPLETED_ALIASES = (
+    "task_completed",
+    "task.completed",
+    "TaskCompleted",
+    "TaskCompletedEvent",
+)
+_TASK_REOPENED_ALIASES = (
+    "task_reopened",
+    "task.reopened",
+    "TaskReopened",
+    "TaskReopenedEvent",
+)
+_TASK_DELETED_ALIASES = (
+    "task_deleted",
+    "task_soft_deleted",
+    "task.deleted",
+    "TaskDeleted",
+    "TaskDeletedEvent",
+    "TaskSoftDeleted",
+    "TaskSoftDeletedEvent",
+)
+_TASK_RESTORED_ALIASES = (
+    "task_restored",
+    "task.restored",
+    "TaskRestored",
+    "TaskRestoredEvent",
+)
+_TASK_ASSIGNED_ALIASES = (
+    "task_assigned",
+    "task_reassigned",
+    "task_assignee_changed",
+    "task.assigned",
+    "task.reassigned",
+    "TaskAssigned",
+    "TaskAssignedEvent",
+    "TaskReassigned",
+    "TaskReassignedEvent",
+)
+_PROJECT_MEMBER_ADDED_ALIASES = (
+    "project_member_added",
+    "project.member_added",
+    "project.member.added",
+    "ProjectMemberAdded",
+    "ProjectMemberAddedEvent",
+)
+_PROJECT_MEMBER_REMOVED_ALIASES = (
+    "project_member_removed",
+    "project.member_removed",
+    "project.member.removed",
+    "ProjectMemberRemoved",
+    "ProjectMemberRemovedEvent",
+)
+_COMPANY_MEMBER_ADDED_ALIASES = (
+    "company_member_added",
+    "company_member_role_updated",
+    "company.member_added",
+    "company.member.added",
+    "company.member_role_updated",
+    "company.member.role_updated",
+    "CompanyMemberAdded",
+    "CompanyMemberAddedEvent",
+    "CompanyMemberRoleUpdated",
+    "CompanyMemberRoleUpdatedEvent",
+)
+_COMPANY_MEMBER_REMOVED_ALIASES = (
+    "company_member_removed",
+    "company.member_removed",
+    "company.member.removed",
+    "CompanyMemberRemoved",
+    "CompanyMemberRemovedEvent",
+)
+_SUMMARY_ONLY_ALIASES = (
+    "ProjectCreated",
+    "ProjectCreatedEvent",
+    "project.created",
+    "project_created",
+    "BoardCreated",
+    "BoardCreatedEvent",
+    "board.created",
+    "board_created",
+    "InvitationAccepted",
+    "InvitationAcceptedEvent",
+    "invitation.accepted",
+    "invitation_accepted",
+    "CompanyCreated",
+    "CompanyCreatedEvent",
+    "company.created",
+    "company_created",
+    "CompanyInvitationAccepted",
+    "CompanyInvitationAcceptedEvent",
+    "company.invitation_accepted",
+    "company_invitation_accepted",
+    "CommentUpdated",
+    "CommentUpdatedEvent",
+    "comment.updated",
+    "comment_updated",
+    "StickerAttachedToTask",
+    "StickerAttachedToTaskEvent",
+    "sticker.attached",
+    "sticker_attached",
+    "task.sticker_attached",
+    "TimerStarted",
+    "TimerStartedEvent",
+    "timer.started",
+    "timer_started",
+    "TimerStopped",
+    "TimerStoppedEvent",
+    "timer.stopped",
+    "timer_stopped",
+    "IntervalLogged",
+    "IntervalLoggedEvent",
+    "interval.logged",
+    "interval_logged",
+)
+
 EVENT_CALCULATOR_ROUTES: dict[str, tuple[str, ...]] = {
-    "task_created": ("task_load", "summary"),
-    "task_updated": ("task_load", "summary"),
-    "task_moved": ("dwell_time", "task_load", "summary"),
-    "task_completed": ("dwell_time", "task_load", "ktu", "summary"),
-    "task_reopened": ("dwell_time", "task_load", "ktu", "summary"),
-    "task_deleted": ("task_load", "summary"),
-    "task_restored": ("task_load", "summary"),
-    "task_assigned": ("task_load", "summary"),
-    "task_reassigned": ("task_load", "summary"),
-    "project_member_added": ("task_load", "summary"),
-    "project_member_removed": ("task_load", "summary"),
-    "company_member_added": ("task_load", "summary"),
-    "company_member_removed": ("task_load", "summary"),
-    "company_member_role_updated": ("task_load", "summary"),
+    **{k: ("task_load", "summary") for k in _TASK_CREATED_ALIASES},
+    **{k: ("task_load", "summary") for k in _TASK_UPDATED_ALIASES},
+    **{k: ("dwell_time", "task_load", "summary") for k in _TASK_MOVED_ALIASES},
+    **{k: ("dwell_time", "task_load", "ktu", "summary") for k in _TASK_COMPLETED_ALIASES},
+    **{k: ("dwell_time", "task_load", "ktu", "summary") for k in _TASK_REOPENED_ALIASES},
+    **{k: ("task_load", "summary") for k in _TASK_DELETED_ALIASES},
+    **{k: ("task_load", "summary") for k in _TASK_RESTORED_ALIASES},
+    **{k: ("task_load", "summary") for k in _TASK_ASSIGNED_ALIASES},
+    **{k: ("task_load", "summary") for k in _PROJECT_MEMBER_ADDED_ALIASES},
+    **{k: ("task_load", "summary") for k in _PROJECT_MEMBER_REMOVED_ALIASES},
+    **{k: ("task_load", "summary") for k in _COMPANY_MEMBER_ADDED_ALIASES},
+    **{k: ("task_load", "summary") for k in _COMPANY_MEMBER_REMOVED_ALIASES},
+    **{k: ("summary",) for k in _SUMMARY_ONLY_ALIASES},
     "comment_added": ("ktu", "summary"),
+    "CommentAdded": ("ktu", "summary"),
+    "CommentAddedEvent": ("ktu", "summary"),
+    "comment.added": ("ktu", "summary"),
     "rebuild_requested": ("dwell_time", "task_load", "ktu", "summary"),
 }
+
+
+def _parse_nested_mapping(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            decoded = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        if isinstance(decoded, dict):
+            return dict(decoded)
+    return {}
+
+
+def normalize_event_payload(
+    payload: dict[str, Any],
+    *,
+    message_id: str | None = None,
+) -> dict[str, Any]:
+    """Normalize incoming PHP event payloads (RedisEventPublisher / ActionLogAR)."""
+    normalized = dict(payload)
+
+    event_type = (
+        normalized.get("event_type") or normalized.get("action_type") or normalized.get("event")
+    )
+    if isinstance(event_type, str) and event_type.strip():
+        normalized["event_type"] = event_type.strip()
+
+    meta: dict[str, Any] = {}
+    if "payload" in normalized:
+        meta.update(_parse_nested_mapping(normalized.get("payload")))
+    if "metadata" in normalized:
+        meta.update(_parse_nested_mapping(normalized.get("metadata")))
+    normalized["metadata"] = meta
+
+    for key, value in meta.items():
+        if key not in normalized or normalized[key] is None:
+            normalized[key] = value
+
+    entity_type = normalized.get("entity_type") or normalized.get("entityType")
+    if isinstance(entity_type, str) and entity_type.strip().lower() == "task":
+        if normalized.get("task_id") is None and normalized.get("taskId") is None:
+            raw_eid = normalized.get("entity_id") or normalized.get("entityId")
+            if raw_eid is not None:
+                normalized["task_id"] = raw_eid
+
+    if message_id and not normalized.get("event_id") and not normalized.get("message_id"):
+        normalized["message_id"] = message_id
+
+    return normalized
+
 
 _TASK_STATE_MARKER_DATE = dt.date(1970, 1, 3)
 _MYSQL_RETRYABLE_ERRNOS: frozenset[int] = frozenset({1205, 1213})
@@ -146,7 +324,8 @@ class EventProcessor:
             logger.warning("Skipping invalid JSON event: %s", payload.get("raw"))
             return []
 
-        event_type = payload.get("event_type") or payload.get("event")
+        effective_payload = normalize_event_payload(payload, message_id=message_id)
+        event_type = effective_payload.get("event_type")
         if not isinstance(event_type, str) or not event_type:
             raise UnroutableEventError(f"Event missing event_type: {payload}")
 
@@ -159,14 +338,6 @@ class EventProcessor:
             raise HandlerNotRegisteredError(
                 f"Calculators {missing} are not registered for event_type={event_type}"
             )
-
-        effective_payload = dict(payload)
-        if (
-            message_id
-            and not effective_payload.get("event_id")
-            and not effective_payload.get("message_id")
-        ):
-            effective_payload["message_id"] = message_id
 
         executed: list[str] = []
         for calc_name in target_calculators:
@@ -372,7 +543,7 @@ def build_default_event_processor(
                                 interval_id=open_row.id,
                             )
 
-                    if event_type != "task_completed" and (
+                    if event_type not in _TASK_COMPLETED_ALIASES and (
                         new_column_id is None or project_id is None or board_id is None
                     ):
                         raise EventProcessingError(
@@ -415,7 +586,7 @@ def build_default_event_processor(
         event_type = str(payload.get("event_type") or payload.get("event") or "")
         task_id = _get_int(payload, "task_id", "taskId")
 
-        if event_type == "task_moved" and php_client is not None:
+        if event_type in _TASK_MOVED_ALIASES and php_client is not None:
             has_final_flag = any(
                 k in payload
                 for k in (
@@ -465,16 +636,21 @@ def build_default_event_processor(
 
         async def _execute_once() -> None:
             async with session_factory() as session:
-                if task_id is not None and event_type in {
-                    "task_deleted",
-                    "task_restored",
-                    "task_completed",
-                    "task_reopened",
-                    "task_moved",
-                }:
+                state_events = {
+                    *_TASK_DELETED_ALIASES,
+                    *_TASK_RESTORED_ALIASES,
+                    *_TASK_COMPLETED_ALIASES,
+                    *_TASK_REOPENED_ALIASES,
+                    *_TASK_MOVED_ALIASES,
+                    *_TASK_ASSIGNED_ALIASES,
+                }
+                if task_id is not None and event_type in state_events:
                     state_map = await _load_task_state_map(session, task_id)
                     if state_map:
-                        if event_type in {"task_deleted", "task_restored"} and not any(
+                        if event_type in {
+                            *_TASK_DELETED_ALIASES,
+                            *_TASK_RESTORED_ALIASES,
+                        } and not any(
                             k in enriched_payload
                             for k in (
                                 "is_completed",
@@ -487,7 +663,26 @@ def build_default_event_processor(
                                 state_map.get("task_state.is_completed", 0)
                             )
                         if (
-                            "assignee_id" not in enriched_payload
+                            event_type in _TASK_ASSIGNED_ALIASES
+                            and not any(
+                                k in enriched_payload
+                                for k in (
+                                    "old_assignee_id",
+                                    "oldAssigneeId",
+                                    "previous_assignee_id",
+                                    "previousAssigneeId",
+                                    "old_user_id",
+                                    "oldUserId",
+                                )
+                            )
+                            and "task_state.assignee_id" in state_map
+                        ):
+                            enriched_payload["old_assignee_id"] = state_map[
+                                "task_state.assignee_id"
+                            ]
+                        elif (
+                            event_type not in _TASK_ASSIGNED_ALIASES
+                            and "assignee_id" not in enriched_payload
                             and "assigneeId" not in enriched_payload
                             and "task_state.assignee_id" in state_map
                         ):
@@ -543,7 +738,15 @@ def build_default_event_processor(
         )
 
         default_sp = (
-            Decimal("1.00") if event_type in {"task_completed", "task_reopened"} else Decimal("0")
+            Decimal("1.00")
+            if event_type
+            in {
+                "task_completed",
+                "task_reopened",
+                *_TASK_COMPLETED_ALIASES,
+                *_TASK_REOPENED_ALIASES,
+            }
+            else Decimal("0")
         )
         sp_delta = _get_decimal(
             payload,
@@ -569,7 +772,7 @@ def build_default_event_processor(
                     }
 
                     current_sp = user_sp_map.get(user_id, Decimal("0.00"))
-                    if event_type == "task_reopened":
+                    if event_type in _TASK_REOPENED_ALIASES:
                         user_sp_map[user_id] = max(current_sp - sp_delta, Decimal("0.00"))
                     else:
                         user_sp_map[user_id] = current_sp + sp_delta

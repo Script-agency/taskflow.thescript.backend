@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import os
 import re
 from collections import defaultdict
@@ -33,10 +34,12 @@ __all__ = [
 Granularity = Literal["day", "week"]
 
 _CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreatedEvent", "task.created", "task_created"},
+    {"TaskCreated", "TaskCreatedEvent", "task.created", "task_created"},
 )
 _ASSIGNED_EVENTS: frozenset[str] = frozenset(
     {
+        "TaskAssigned",
+        "TaskReassigned",
         "TaskAssignedEvent",
         "TaskReassignedEvent",
         "task.assigned",
@@ -47,25 +50,34 @@ _ASSIGNED_EVENTS: frozenset[str] = frozenset(
     },
 )
 _MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumnEvent", "task.moved", "task_moved"},
+    {"TaskMovedToColumn", "TaskMovedToColumnEvent", "task.moved", "task_moved"},
 )
 _COMPLETED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCompletedEvent", "task.completed", "task_completed"},
+    {"TaskCompleted", "TaskCompletedEvent", "task.completed", "task_completed"},
 )
 _REOPENED_EVENTS: frozenset[str] = frozenset(
-    {"TaskReopenedEvent", "task.reopened", "task_reopened"},
+    {"TaskReopened", "TaskReopenedEvent", "task.reopened", "task_reopened"},
 )
 _DELETED_EVENTS: frozenset[str] = frozenset(
-    {"TaskDeletedEvent", "task.deleted", "task_deleted", "task_soft_deleted"},
+    {
+        "TaskDeleted",
+        "TaskSoftDeleted",
+        "TaskDeletedEvent",
+        "TaskSoftDeletedEvent",
+        "task.deleted",
+        "task_deleted",
+        "task_soft_deleted",
+    },
 )
 _RESTORED_EVENTS: frozenset[str] = frozenset(
-    {"TaskRestoredEvent", "task.restored", "task_restored"},
+    {"TaskRestored", "TaskRestoredEvent", "task.restored", "task_restored"},
 )
 _UPDATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskUpdatedEvent", "task.updated", "task_updated"},
+    {"TaskUpdated", "TaskUpdatedEvent", "task.updated", "task_updated"},
 )
 _PROJECT_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
     {
+        "ProjectMemberAdded",
         "ProjectMemberAddedEvent",
         "project.member_added",
         "project.member.added",
@@ -74,6 +86,7 @@ _PROJECT_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
 )
 _PROJECT_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset(
     {
+        "ProjectMemberRemoved",
         "ProjectMemberRemovedEvent",
         "project.member_removed",
         "project.member.removed",
@@ -82,6 +95,8 @@ _PROJECT_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset(
 )
 _COMPANY_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
     {
+        "CompanyMemberAdded",
+        "CompanyMemberRoleUpdated",
         "CompanyMemberAddedEvent",
         "CompanyMemberRoleUpdatedEvent",
         "company.member_added",
@@ -94,6 +109,7 @@ _COMPANY_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
 )
 _COMPANY_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset(
     {
+        "CompanyMemberRemoved",
         "CompanyMemberRemovedEvent",
         "company.member_removed",
         "company.member.removed",
@@ -215,6 +231,22 @@ def _normalize_date(value: dt.datetime | dt.date | str | int | float | None) -> 
 def _validate_date_period(period_start: dt.date | None, period_end: dt.date | None) -> None:
     if period_start is not None and period_end is not None and period_start > period_end:
         raise ValueError("period_start cannot be greater than period_end")
+
+
+def _extract_metadata_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for key in ("payload", "metadata"):
+        raw = payload.get(key)
+        if isinstance(raw, Mapping):
+            merged.update(raw)
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                decoded = json.loads(raw)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, Mapping):
+                merged.update(decoded)
+    return merged
 
 
 def _extract_int_from_mapping(source: Mapping[str, Any], *keys: str) -> int | None:
@@ -1032,10 +1064,7 @@ class TaskLoadCalculator:
             await self._mark_event_processed(event_id, event_dt)
 
     async def handle_event(self, payload: Mapping[str, Any]) -> None:
-        raw_metadata = payload.get("metadata")
-        metadata: Mapping[str, Any] | None = (
-            raw_metadata if isinstance(raw_metadata, Mapping) else None
-        )
+        metadata: dict[str, Any] = _extract_metadata_dict(payload)
         event_id = _extract_event_id(payload, metadata=metadata)
 
         session = self._get_async_session()
@@ -1059,10 +1088,7 @@ class TaskLoadCalculator:
         if not isinstance(raw_event, str) or not raw_event:
             raise ValueError("Missing required field: event_type")
 
-        raw_metadata = payload.get("metadata")
-        metadata: Mapping[str, Any] | None = (
-            raw_metadata if isinstance(raw_metadata, Mapping) else None
-        )
+        metadata: dict[str, Any] = _extract_metadata_dict(payload)
         event_dt = _extract_event_timestamp(payload, metadata=metadata)
         event_date = event_dt.date()
         project_id: int | None
@@ -1084,16 +1110,29 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _PROJECT_MEMBER_ADDED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "user_id",
+            member_from_meta = _extract_int_from_mapping(
+                metadata,
                 "member_user_id",
                 "memberUserId",
                 "target_user_id",
                 "targetUserId",
                 "user_id",
                 "userId",
-                metadata=metadata,
+            )
+            user_id = (
+                member_from_meta
+                if member_from_meta is not None
+                else _require_int(
+                    payload,
+                    "user_id",
+                    "member_user_id",
+                    "memberUserId",
+                    "target_user_id",
+                    "targetUserId",
+                    "user_id",
+                    "userId",
+                    metadata=metadata,
+                )
             )
             project_id = _require_int(
                 payload,
@@ -1133,16 +1172,29 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _PROJECT_MEMBER_REMOVED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "user_id",
+            member_from_meta = _extract_int_from_mapping(
+                metadata,
                 "member_user_id",
                 "memberUserId",
                 "target_user_id",
                 "targetUserId",
                 "user_id",
                 "userId",
-                metadata=metadata,
+            )
+            user_id = (
+                member_from_meta
+                if member_from_meta is not None
+                else _require_int(
+                    payload,
+                    "user_id",
+                    "member_user_id",
+                    "memberUserId",
+                    "target_user_id",
+                    "targetUserId",
+                    "user_id",
+                    "userId",
+                    metadata=metadata,
+                )
             )
             project_id = _require_int(
                 payload,
@@ -1283,6 +1335,8 @@ class TaskLoadCalculator:
                 "newAssigneeId",
                 "assignee_id",
                 "assigneeId",
+                "assigned_to",
+                "assignedTo",
                 "new_executor_id",
                 "newExecutorId",
                 "executor_id",
@@ -1352,15 +1406,16 @@ class TaskLoadCalculator:
                 "isFinalColumn",
                 metadata=metadata,
             )
-            await self.handle_task_moved(
-                user_id=user_id,
-                project_id=project_id,
-                event_date=event_date,
-                old_column_id=old_column_id,
-                new_column_id=new_column_id,
-                was_final=was_final,
-                is_final=is_final,
-            )
+            if user_id > 0:
+                await self.handle_task_moved(
+                    user_id=user_id,
+                    project_id=project_id,
+                    event_date=event_date,
+                    old_column_id=old_column_id,
+                    new_column_id=new_column_id,
+                    was_final=was_final,
+                    is_final=is_final,
+                )
             return
 
         if raw_event in _COMPLETED_EVENTS:

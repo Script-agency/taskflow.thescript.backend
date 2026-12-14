@@ -4,6 +4,7 @@ import asyncio
 import calendar
 import datetime as dt
 import hashlib
+import json
 import logging
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -59,19 +60,21 @@ _MARKER_DATES: tuple[dt.date, ...] = (
 _SQL_CHUNK_SIZE = 500
 
 _DWELL_CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreatedEvent", "task.created", "task_created"},
+    {"TaskCreated", "TaskCreatedEvent", "task.created", "task_created"},
 )
 _DWELL_MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumnEvent", "task.moved", "task_moved"},
+    {"TaskMovedToColumn", "TaskMovedToColumnEvent", "task.moved", "task_moved"},
 )
 _DWELL_COMPLETED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCompletedEvent", "task.completed", "task_completed"},
+    {"TaskCompleted", "TaskCompletedEvent", "task.completed", "task_completed"},
 )
 _TASK_REOPENED_EVENTS: frozenset[str] = frozenset(
-    {"TaskReopenedEvent", "task.reopened", "task_reopened"},
+    {"TaskReopened", "TaskReopenedEvent", "task.reopened", "task_reopened"},
 )
 _TASK_DELETED_EVENTS: frozenset[str] = frozenset(
     {
+        "TaskDeleted",
+        "TaskSoftDeleted",
         "TaskDeletedEvent",
         "TaskSoftDeletedEvent",
         "task.deleted",
@@ -80,10 +83,12 @@ _TASK_DELETED_EVENTS: frozenset[str] = frozenset(
     },
 )
 _TASK_RESTORED_EVENTS: frozenset[str] = frozenset(
-    {"TaskRestoredEvent", "task.restored", "task_restored"},
+    {"TaskRestored", "TaskRestoredEvent", "task.restored", "task_restored"},
 )
 _TASK_ASSIGNED_EVENTS: frozenset[str] = frozenset(
     {
+        "TaskAssigned",
+        "TaskReassigned",
         "TaskAssignedEvent",
         "TaskReassignedEvent",
         "task.assigned",
@@ -94,10 +99,16 @@ _TASK_ASSIGNED_EVENTS: frozenset[str] = frozenset(
     },
 )
 _TASK_UPDATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskUpdatedEvent", "task.updated", "task_updated"},
+    {"TaskUpdated", "TaskUpdatedEvent", "task.updated", "task_updated"},
 )
 _STICKER_ATTACHED_EVENTS: frozenset[str] = frozenset(
-    {"StickerAttachedToTaskEvent", "sticker.attached", "sticker_attached", "task.sticker_attached"},
+    {
+        "StickerAttachedToTask",
+        "StickerAttachedToTaskEvent",
+        "sticker.attached",
+        "sticker_attached",
+        "task.sticker_attached",
+    },
 )
 _TASK_LOAD_SUPPORTED_EVENTS: frozenset[str] = frozenset(
     {
@@ -109,14 +120,18 @@ _TASK_LOAD_SUPPORTED_EVENTS: frozenset[str] = frozenset(
         *_TASK_RESTORED_EVENTS,
         *_TASK_ASSIGNED_EVENTS,
         *_TASK_UPDATED_EVENTS,
+        "ProjectMemberAdded",
         "ProjectMemberAddedEvent",
         "project.member_added",
         "project.member.added",
         "project_member_added",
+        "ProjectMemberRemoved",
         "ProjectMemberRemovedEvent",
         "project.member_removed",
         "project.member.removed",
         "project_member_removed",
+        "CompanyMemberAdded",
+        "CompanyMemberRoleUpdated",
         "CompanyMemberAddedEvent",
         "CompanyMemberRoleUpdatedEvent",
         "company.member_added",
@@ -125,6 +140,7 @@ _TASK_LOAD_SUPPORTED_EVENTS: frozenset[str] = frozenset(
         "company.member_role_updated",
         "company.member.role_updated",
         "company_member_role_updated",
+        "CompanyMemberRemoved",
         "CompanyMemberRemovedEvent",
         "company.member_removed",
         "company.member.removed",
@@ -419,7 +435,13 @@ def _compute_conversion_rate(total_tasks: int, completed_tasks: int) -> Decimal:
 
 def action_log_to_payload(row: ActionLogModel) -> dict[str, Any]:
     """Преобразует ORM-запись `analytics_action_log` в словарь события для калькуляторов."""
-    metadata = dict(row.metadata_) if isinstance(row.metadata_, Mapping) else {}
+    raw_meta = row.metadata_
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            raw_meta = json.loads(raw_meta)
+        except json.JSONDecodeError:
+            raw_meta = {}
+    metadata = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
     payload: dict[str, Any] = {
         "event_id": f"action_log:{row.id}",
         "event_type": row.action_type,

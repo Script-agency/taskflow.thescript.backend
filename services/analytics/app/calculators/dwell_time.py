@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -14,10 +15,10 @@ __all__ = [
 ]
 
 _CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreatedEvent", "task.created", "task_created"},
+    {"TaskCreated", "TaskCreatedEvent", "task.created", "task_created"},
 )
 _MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumnEvent", "task.moved", "task_moved"},
+    {"TaskMovedToColumn", "TaskMovedToColumnEvent", "task.moved", "task_moved"},
 )
 
 
@@ -222,10 +223,18 @@ class DwellTimeCalculator:
         if not isinstance(raw_event, str) or not raw_event:
             raise ValueError("Missing required field: event_type")
 
-        raw_metadata = payload.get("metadata")
-        metadata: Mapping[str, Any] | None = (
-            raw_metadata if isinstance(raw_metadata, Mapping) else None
-        )
+        metadata: dict[str, Any] = {}
+        for meta_key in ("payload", "metadata"):
+            raw_meta = payload.get(meta_key)
+            if isinstance(raw_meta, Mapping):
+                metadata.update(raw_meta)
+            elif isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    decoded_meta = json.loads(raw_meta)
+                except json.JSONDecodeError:
+                    decoded_meta = None
+                if isinstance(decoded_meta, Mapping):
+                    metadata.update(decoded_meta)
 
         entity_type = payload.get("entity_type") or payload.get("entityType")
         is_task_entity = entity_type is None or (
