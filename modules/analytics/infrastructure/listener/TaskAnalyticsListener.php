@@ -27,7 +27,8 @@ class TaskAnalyticsListener
 {
     /**
      * Resolve [project_id, company_id, board_id] from a task id.
-     * Company is resolved only for corporate projects, via company.owner_id = project.owner_id.
+     * Company is resolved only for corporate projects, via the project
+     * owner's membership in company_member (same rule as ProjectAccess::getUserCompanyId).
      *
      * @return array{project_id: ?int, company_id: ?int, board_id: ?int}
      */
@@ -53,8 +54,12 @@ class TaskAnalyticsListener
 
             if ($projectId !== null) {
                 $project = ProjectAR::findOne($projectId);
+
                 if ($project !== null && $project->type === 'corporate') {
-                    $companyId = CompanyAR::findOne(['owner_id' => $project->owner_id])?->id;
+                    $companyId = CompanyMemberAR::find()
+                        ->where(['user_id' => $project->owner_id])
+                        ->orderBy(['joined_at' => SORT_ASC])
+                        ->one()?->company_id;
                 }
             }
 
@@ -67,33 +72,33 @@ class TaskAnalyticsListener
 
     private static function saveToActionLogAndRedis(array $data): void
     {
-        $log = new ActionLogAR();
-        $log->user_id = $data['user_id'];
-        $log->action_type = $data['action_type'];
-        $log->entity_type = $data['entity_type'];
-        $log->entity_id = $data['entity_id'];
-        $log->project_id = $data['project_id'];
-        $log->board_id = $data['board_id'];
-        $log->company_id = $data['company_id'];
-        $log->metadata = $data['metadata'];
-        $log->created_at = $data['created_at'];
-
-        if (!$log->save()) {
-            \Yii::error('unable to save action log active record', 'saveToActionLogAndRedis');
-            return;
-        }
-
-        $data['action_log_id'] = $log->id;
-
         try {
+            $log = new ActionLogAR();
+            $log->user_id = $data['user_id'];
+            $log->action_type = $data['action_type'];
+            $log->entity_type = $data['entity_type'];
+            $log->entity_id = $data['entity_id'];
+            $log->project_id = $data['project_id'];
+            $log->board_id = $data['board_id'];
+            $log->company_id = $data['company_id'];
+            $log->metadata = $data['metadata'];
+            $log->created_at = $data['created_at'];
+
+            if (!$log->save()) {
+                \Yii::error('unable to save action log active record', 'saveToActionLogAndRedis');
+                return;
+            }
+
+            $data['action_log_id'] = $log->id;
+
             $publisher = new RedisEventPublisher(\Yii::$container->get(\Redis::class));
 
             if (!$publisher->publish($data)) {
                 \Yii::error('unable to send action log to redis', 'saveToActionLogAndRedis');
                 return;
             }
-        } catch (Exception $e) {
-            \Yii::error('unable to send action log to redis' . $e->getMessage(), 'saveToActionLogAndRedis');
+        } catch (\Throwable $e) {
+            \Yii::error('unable to send action log to redis: ' . $e->getMessage(), 'saveToActionLogAndRedis');
             return;
         }
     }
@@ -102,11 +107,13 @@ class TaskAnalyticsListener
     {
         $resolved = self::resolveProjectAndCompany($event->getAggregateId());
 
-        $metadata = [];
+        $metadata = [
+            'column_id' => $event->getColumnId(),
+        ];
 
         $data = [
             'user_id' => $event->getCreatedBy(),
-            'action_type' => 'TaskCreatedEvent',
+            'action_type' => 'TaskCreated',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -130,7 +137,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getMovedBy() ?? 0,
-            'action_type' => 'TaskMovedToColumnEvent',
+            'action_type' => 'TaskMovedToColumn',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -151,7 +158,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getRestoredBy(),
-            'action_type' => 'TaskRestoredEvent',
+            'action_type' => 'TaskRestored',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -174,7 +181,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getAssignedBy(),
-            'action_type' => 'TaskAssignedEvent',
+            'action_type' => 'TaskAssigned',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -197,7 +204,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getUpdatedBy(),
-            'action_type' => 'TaskUpdatedEvent',
+            'action_type' => 'TaskUpdated',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -218,7 +225,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getDeletedBy(),
-            'action_type' => 'TaskSoftDeletedEvent',
+            'action_type' => 'TaskSoftDeleted',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -241,7 +248,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getUserId(),
-            'action_type' => 'CommentAddedEvent',
+            'action_type' => 'CommentAdded',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -264,7 +271,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getUserId(),
-            'action_type' => 'CommentUpdatedEvent',
+            'action_type' => 'CommentUpdated',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -287,7 +294,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getAttachedBy(),
-            'action_type' => 'StickerAttachedToTaskEvent',
+            'action_type' => 'StickerAttachedToTask',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -311,7 +318,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getUserId(),
-            'action_type' => 'TimerStartedEvent',
+            'action_type' => 'TimerStarted',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -338,7 +345,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getUserId(),
-            'action_type' => 'TimerStoppedEvent',
+            'action_type' => 'TimerStopped',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
@@ -365,7 +372,7 @@ class TaskAnalyticsListener
 
         $data = [
             'user_id' => $event->getUserId(),
-            'action_type' => 'IntervalLoggedEvent',
+            'action_type' => 'IntervalLogged',
             'entity_type' => 'Task',
             'entity_id' => $event->getAggregateId(),
             'project_id' => $resolved['project_id'],
