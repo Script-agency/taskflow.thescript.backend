@@ -130,6 +130,8 @@ class ProjectAnalyticsListener
 
     public static function handleInvitationAccepted(InvitationAcceptedEvent $event): void
     {
+        $metadata = [];
+
         $data = [
             'user_id' => $event->getUserId(),
             'action_type' => 'InvitationAccepted',

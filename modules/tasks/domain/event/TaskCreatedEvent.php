@@ -32,7 +32,7 @@ class TaskCreatedEvent implements ITaskDomainEvent
         return $this->createdBy;
     }
 
-    public function getСolumnId(): int
+    public function getColumnId(): int
     {
         return $this->columnId;
     }

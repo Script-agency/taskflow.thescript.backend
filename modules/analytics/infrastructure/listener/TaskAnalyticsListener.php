@@ -10,6 +10,7 @@ use modules\tasks\infrastructure\persistence\TaskAR;
 use modules\projects\infrastructure\persistence\BoardAR;
 use modules\projects\infrastructure\persistence\ProjectAR;
 use modules\company\infrastructure\persistence\CompanyAR;
+use modules\company\infrastructure\persistence\CompanyMemberAR;
 use modules\tasks\domain\event\TaskCreatedEvent;
 use modules\tasks\domain\event\TaskMovedToColumnEvent;
 use modules\tasks\domain\event\TaskRestoredEvent;
