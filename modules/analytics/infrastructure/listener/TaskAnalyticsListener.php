@@ -123,7 +123,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -147,7 +147,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -168,7 +168,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -191,7 +191,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -214,7 +214,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -235,7 +235,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -258,7 +258,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -281,7 +281,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -304,7 +304,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -328,7 +328,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -355,7 +355,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -382,7 +382,7 @@ class TaskAnalyticsListener
             'project_id' => $resolved['project_id'],
             'board_id'   => $resolved['board_id'],
             'company_id' => $resolved['company_id'],
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 

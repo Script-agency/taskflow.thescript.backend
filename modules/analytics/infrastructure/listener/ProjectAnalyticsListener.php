@@ -59,7 +59,7 @@ class ProjectAnalyticsListener
             'project_id' => $event->getAggregateId(),
             'board_id'   => null,
             'company_id' => null,
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -81,7 +81,7 @@ class ProjectAnalyticsListener
             'project_id' => $event->getAggregateId(),
             'board_id'   => null,
             'company_id' => null,
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -102,7 +102,7 @@ class ProjectAnalyticsListener
             'project_id' => $event->getAggregateId(),
             'board_id'   => null,
             'company_id' => null,
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -121,7 +121,7 @@ class ProjectAnalyticsListener
             'project_id' => $event->getProjectId(),
             'board_id'   => $event->getAggregateId(),
             'company_id' => null,
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -140,7 +140,7 @@ class ProjectAnalyticsListener
             'project_id' => $event->getProjectId(),
             'board_id'   => null,
             'company_id' => null,
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 

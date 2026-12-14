@@ -58,7 +58,7 @@ class CompanyAnalyticsListener
             'project_id' => null,
             'board_id'   => null,
             'company_id' => $event->getAggregateId(),
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -77,7 +77,7 @@ class CompanyAnalyticsListener
             'project_id' => null,
             'board_id'   => null,
             'company_id' => $event->getAggregateId(),
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -96,7 +96,7 @@ class CompanyAnalyticsListener
             'project_id' => null,
             'board_id'   => null,
             'company_id' => $event->getAggregateId(),
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
@@ -115,7 +115,7 @@ class CompanyAnalyticsListener
             'project_id' => null,
             'board_id'   => null,
             'company_id' => $event->getAggregateId(),
-            'metadata' => json_encode($metadata),
+            'metadata' => $metadata,
             'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
         ];
 
