@@ -55,6 +55,9 @@ class RedisEventPublisher
         $this->fallbackLogFile = $fallbackLogFile;
     }
 
+    /**
+     * @param array<string, mixed> $eventData
+     */
     public function publish(array $eventData): bool
     {
         $eventDataCorrected = $eventData;

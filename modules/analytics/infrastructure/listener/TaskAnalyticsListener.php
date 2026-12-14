@@ -71,6 +71,9 @@ class TaskAnalyticsListener
         }
     }
 
+    /**
+     * @param array<string, mixed> $data
+     */
     private static function saveToActionLogAndRedis(array $data): void
     {
         try {
