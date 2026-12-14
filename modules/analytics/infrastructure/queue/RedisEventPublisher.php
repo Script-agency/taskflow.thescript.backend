@@ -19,7 +19,7 @@ class RedisEventPublisher
         'board_id',
         'company_id',
         'payload',
-        'occurred_at'
+        'occurred_at',
     ];
 
     private array $notNullKeys = [
@@ -28,7 +28,7 @@ class RedisEventPublisher
         'entity_type',
         'entity_id',
         'user_id',
-        'occurred_at'
+        'occurred_at',
     ];
 
     private Redis $redis;
@@ -68,15 +68,19 @@ class RedisEventPublisher
             $eventDataCorrected['occurred_at'] = $eventDataCorrected['created_at'];
         }
 
+        if (array_key_exists('metadata', $eventDataCorrected)) {
+            $eventDataCorrected['payload'] = $eventDataCorrected['metadata'];
+        }
+
         $missingKeys = array_filter(
             $this->requiredKeys,
-            fn(string $key): bool => !array_key_exists($key, $eventDataCorrected)
+            fn (string $key): bool => !array_key_exists($key, $eventDataCorrected),
         );
 
         $nullKeys = array_filter(
             $this->notNullKeys,
-            fn(string $key): bool => array_key_exists($key, $eventDataCorrected)
-                && $eventDataCorrected[$key] === null
+            fn (string $key): bool => array_key_exists($key, $eventDataCorrected)
+                && $eventDataCorrected[$key] === null,
         );
 
         $invalidKeys = array_values(array_unique([

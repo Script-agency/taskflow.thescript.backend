@@ -6,8 +6,13 @@ namespace modules\analytics\infrastructure\listener;
 
 use modules\analytics\infrastructure\queue\RedisEventPublisher;
 use modules\analytics\infrastructure\persistence\ActionLogAR;
+use modules\tasks\infrastructure\persistence\TaskAR;
+use modules\projects\infrastructure\persistence\BoardAR;
+use modules\projects\infrastructure\persistence\ProjectAR;
+use modules\company\infrastructure\persistence\CompanyAR;
 use modules\tasks\domain\event\TaskCreatedEvent;
 use modules\tasks\domain\event\TaskMovedToColumnEvent;
+use modules\tasks\domain\event\TaskRestoredEvent;
 use modules\tasks\domain\event\TaskAssignedEvent;
 use modules\tasks\domain\event\TaskUpdatedEvent;
 use modules\tasks\domain\event\TaskSoftDeletedEvent;
@@ -20,18 +25,58 @@ use modules\tasks\domain\event\IntervalLoggedEvent;
 
 class TaskAnalyticsListener
 {
-	private static function saveToActionLogAndRedis(array $data): void
-	{
-		$log = new ActionLogAR();
-		$log->user_id = $data['user_id'];
-		$log->action_type = $data['action_type'];
-		$log->entity_type = $data['entity_type'];
-		$log->entity_id = $data['entity_id'];
-		$log->project_id = $data['project_id'];
-		$log->board_id = $data['board_id'];
-		$log->company_id = $data['company_id'];
-		$log->metadata = $data['metadata'];
-		$log->created_at = $data['created_at'];
+    /**
+     * Resolve [project_id, company_id, board_id] from a task id.
+     * Company is resolved only for corporate projects, via company.owner_id = project.owner_id.
+     *
+     * @return array{project_id: ?int, company_id: ?int, board_id: ?int}
+     */
+    private static function resolveProjectAndCompany(int $taskId): array
+    {
+        static $cache = [];
+
+        if (array_key_exists($taskId, $cache)) {
+            return $cache[$taskId];
+        }
+
+        $empty = ['project_id' => null, 'company_id' => null, 'board_id' => null];
+
+        try {
+            $boardId = TaskAR::findOne($taskId)?->board_id;
+
+            if ($boardId === null) {
+                return $cache[$taskId] = $empty;
+            }
+
+            $projectId = BoardAR::findOne($boardId)?->project_id;
+            $companyId = null;
+
+            if ($projectId !== null) {
+                $project = ProjectAR::findOne($projectId);
+                if ($project !== null && $project->type === 'corporate') {
+                    $companyId = CompanyAR::findOne(['owner_id' => $project->owner_id])?->id;
+                }
+            }
+
+            return $cache[$taskId] = ['project_id' => $projectId, 'company_id' => $companyId, 'board_id' => $boardId];
+        } catch (\Throwable $e) {
+            \Yii::error('unable to resolve project/company: ' . $e->getMessage(), 'resolveProjectAndCompany');
+            return $cache[$taskId] = $empty;
+        }
+    }
+
+    private static function saveToActionLogAndRedis(array $data): void
+    {
+        $log = new ActionLogAR();
+        $log->user_id = $data['user_id'];
+        $log->action_type = $data['action_type'];
+        $log->entity_type = $data['entity_type'];
+        $log->entity_id = $data['entity_id'];
+        $log->project_id = $data['project_id'];
+        $log->board_id = $data['board_id'];
+        $log->company_id = $data['company_id'];
+        $log->metadata = $data['metadata'];
+        $log->created_at = $data['created_at'];
 
         if (!$log->save()) {
             \Yii::error('unable to save action log active record', 'saveToActionLogAndRedis');
@@ -40,248 +85,296 @@ class TaskAnalyticsListener
 
         $data['action_log_id'] = $log->id;
 
-        $publisher = new RedisEventPublisher(\Yii::$container->get(\Redis::class));
+        try {
+            $publisher = new RedisEventPublisher(\Yii::$container->get(\Redis::class));
 
-        if (!$publisher->publish($data)) {
-            \Yii::error('unable to send action log to redis', 'saveToActionLogAndRedis');
+            if (!$publisher->publish($data)) {
+                \Yii::error('unable to send action log to redis', 'saveToActionLogAndRedis');
+                return;
+            }
+        } catch (Exception $e) {
+            \Yii::error('unable to send action log to redis' . $e->getMessage(), 'saveToActionLogAndRedis');
             return;
         }
-	}
+    }
 
-	public static function handleTaskCreated(TaskCreatedEvent $event): void
-	{
-		$metadata = [];
+    public static function handleTaskCreated(TaskCreatedEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
 
-		$data = [
-			'user_id' => $event->getCreatedBy(),
-			'action_type' => 'TaskCreated',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+        $metadata = [];
 
-		$this->saveToActionLogAndRedis($data);
-	}
+        $data = [
+            'user_id' => $event->getCreatedBy(),
+            'action_type' => 'TaskCreatedEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
 
-	public static function handleTaskMovedToColumn(TaskMovedToColumnEvent $event): void
-	{
-		$metadata = [
-			'oldColumnId' => $event->getOldColumnId(),
-			'newColumnId' => $event->getNewColumnId()
-		];
+        self::saveToActionLogAndRedis($data);
+    }
 
-		$data = [
-			'user_id' => $event->getMovedBy() ?? 0,
-			'action_type' => 'TaskMovedToColumn',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+    public static function handleTaskMovedToColumn(TaskMovedToColumnEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
 
-		$this->saveToActionLogAndRedis($data);
-	}
+        $metadata = [
+            'oldColumnId' => $event->getOldColumnId(),
+            'newColumnId' => $event->getNewColumnId(),
+        ];
 
-	public static function handleTaskAssigned(TaskAssignedEvent $event): void
-	{
-		$metadata = [
-			'assignedTo' => $event->getNewAssigneeId()
-		];
+        $data = [
+            'user_id' => $event->getMovedBy() ?? 0,
+            'action_type' => 'TaskMovedToColumnEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
 
-		$data = [
-			'user_id' => $event->getAssignedBy(),
-			'action_type' => 'TaskAssigned',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+        self::saveToActionLogAndRedis($data);
+    }
 
-		$this->saveToActionLogAndRedis($data);
-	}
+    public static function handleTaskRestored(TaskRestoredEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
 
-	public static function handleTaskUpdated(TaskUpdatedEvent $event): void
-	{
-		$metadata = [
-			'fields' => $event->getChangedFields()
-		];
+        $metadata = [];
 
-		$data = [
-			'user_id' => $event->getUpdatedBy(),
-			'action_type' => 'TaskUpdated',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+        $data = [
+            'user_id' => $event->getRestoredBy(),
+            'action_type' => 'TaskRestoredEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
 
-		$this->saveToActionLogAndRedis($data);
-	}
+        self::saveToActionLogAndRedis($data);
+    }
 
-	public static function handleTaskSoftDeleted(TaskSoftDeletedEvent $event): void
-	{
-		$metadata = [];
+    public static function handleTaskAssigned(TaskAssignedEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
 
-		$data = [
-			'user_id' => $event->getDeletedBy(),
-			'action_type' => 'TaskSoftDeleted',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+        $metadata = [
+            'assignedTo' => $event->getNewAssigneeId(),
+        ];
 
-		$this->saveToActionLogAndRedis($data);
-	}
+        $data = [
+            'user_id' => $event->getAssignedBy(),
+            'action_type' => 'TaskAssignedEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
 
-	public static function handleCommentAdded(CommentAddedEvent $event): void
-	{
-		$metadata = [
-			'commentId' => $event->getCommentId()
-		];
+        self::saveToActionLogAndRedis($data);
+    }
 
-		$data = [
-			'user_id' => $event->getUserId(),
-			'action_type' => 'CommentAdded',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+    public static function handleTaskUpdated(TaskUpdatedEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
 
-		$this->saveToActionLogAndRedis($data);
-	}
+        $metadata = [
+            'fields' => $event->getChangedFields(),
+        ];
 
-	public static function handleCommentUpdated(CommentUpdatedEvent $event): void
-	{
-		$metadata = [
-			'commentId' => $event->getCommentId()
-		];
+        $data = [
+            'user_id' => $event->getUpdatedBy(),
+            'action_type' => 'TaskUpdatedEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
 
-		$data = [
-			'user_id' => $event->getUserId(),
-			'action_type' => 'CommentUpdated',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+        self::saveToActionLogAndRedis($data);
+    }
 
-		$this->saveToActionLogAndRedis($data);
-	}
+    public static function handleTaskSoftDeleted(TaskSoftDeletedEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
 
-	public static function handleStickerAttachedToTask(StickerAttachedToTaskEvent $event): void
-	{
-		$metadata = [
-			'stickerId' => $event->getStickerId()
-		];
+        $metadata = [];
 
-		$data = [
-			'user_id' => $event->getAttachedBy(),
-			'action_type' => 'StickerAttachedToTask',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+        $data = [
+            'user_id' => $event->getDeletedBy(),
+            'action_type' => 'TaskSoftDeletedEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
 
-		$this->saveToActionLogAndRedis($data);
-	}
+        self::saveToActionLogAndRedis($data);
+    }
 
-	public static function handleTimerStarted(TimerStartedEvent $event): void
-	{
-		$metadata = [
-			'intervalId' => $event->getIntervalId(),
-			'startedAt' => $event->getStartedAt()
-		];
+    public static function handleCommentAdded(CommentAddedEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
 
-		$data = [
-			'user_id' => $event->getUserId(),
-			'action_type' => 'TimerStarted',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+        $metadata = [
+            'commentId' => $event->getCommentId(),
+        ];
 
-		$this->saveToActionLogAndRedis($data);
-	}
+        $data = [
+            'user_id' => $event->getUserId(),
+            'action_type' => 'CommentAddedEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
 
-	public static function handleTimerStopped(TimerStoppedEvent $event): void
-	{
-		$metadata = [
-			'intervalId' => $event->getIntervalId(),
-			'startedAt' => $event->getStartedAt(),
-			'stoppedAt' => $event->getStoppedAt(),
-			'duration' => $event->getDuration(),
-			'comment' => $event->getComment()
-		];
+        self::saveToActionLogAndRedis($data);
+    }
 
-		$data = [
-			'user_id' => $event->getUserId(),
-			'action_type' => 'TimerStopped',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+    public static function handleCommentUpdated(CommentUpdatedEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
 
-		$this->saveToActionLogAndRedis($data);
-	}
+        $metadata = [
+            'commentId' => $event->getCommentId(),
+        ];
 
-	public static function handleIntervalLogged(IntervalLoggedEvent $event): void
-	{
-		$metadata = [
-			'intervalId' => $event->getIntervalId(),
-			'startedAt' => $event->getStartedAt(),
-			'stoppedAt' => $event->getStoppedAt(),
-			'duration' => $event->getDuration(),
-			'comment' => $event->getComment()
-		];
+        $data = [
+            'user_id' => $event->getUserId(),
+            'action_type' => 'CommentUpdatedEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
 
-		$data = [
-			'user_id' => $event->getUserId(),
-			'action_type' => 'IntervalLogged',
-			'entity_type' => 'Task',
-			'entity_id' => $event->getAggregateId(),
-			'project_id' => null,
-			'board_id' => null,
-			'company_id' => null,
-			'metadata' => json_encode($metadata),
-			'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s')
-		];
+        self::saveToActionLogAndRedis($data);
+    }
 
-		$this->saveToActionLogAndRedis($data);
-	}
+    public static function handleStickerAttachedToTask(StickerAttachedToTaskEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
+
+        $metadata = [
+            'stickerId' => $event->getStickerId(),
+        ];
+
+        $data = [
+            'user_id' => $event->getAttachedBy(),
+            'action_type' => 'StickerAttachedToTaskEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
+
+        self::saveToActionLogAndRedis($data);
+    }
+
+    public static function handleTimerStarted(TimerStartedEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
+
+        $metadata = [
+            'intervalId' => $event->getIntervalId(),
+            'startedAt' => $event->getStartedAt(),
+        ];
+
+        $data = [
+            'user_id' => $event->getUserId(),
+            'action_type' => 'TimerStartedEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
+
+        self::saveToActionLogAndRedis($data);
+    }
+
+    public static function handleTimerStopped(TimerStoppedEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
+
+        $metadata = [
+            'intervalId' => $event->getIntervalId(),
+            'startedAt' => $event->getStartedAt(),
+            'stoppedAt' => $event->getStoppedAt(),
+            'duration' => $event->getDuration(),
+            'comment' => $event->getComment(),
+        ];
+
+        $data = [
+            'user_id' => $event->getUserId(),
+            'action_type' => 'TimerStoppedEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
+
+        self::saveToActionLogAndRedis($data);
+    }
+
+    public static function handleIntervalLogged(IntervalLoggedEvent $event): void
+    {
+        $resolved = self::resolveProjectAndCompany($event->getAggregateId());
+
+        $metadata = [
+            'intervalId' => $event->getIntervalId(),
+            'startedAt' => $event->getStartedAt(),
+            'stoppedAt' => $event->getStoppedAt(),
+            'duration' => $event->getDuration(),
+            'comment' => $event->getComment(),
+        ];
+
+        $data = [
+            'user_id' => $event->getUserId(),
+            'action_type' => 'IntervalLoggedEvent',
+            'entity_type' => 'Task',
+            'entity_id' => $event->getAggregateId(),
+            'project_id' => $resolved['project_id'],
+            'board_id'   => $resolved['board_id'],
+            'company_id' => $resolved['company_id'],
+            'metadata' => json_encode($metadata),
+            'created_at' => $event->getOccurredAt()->format('Y-m-d H:i:s'),
+        ];
+
+        self::saveToActionLogAndRedis($data);
+    }
 }

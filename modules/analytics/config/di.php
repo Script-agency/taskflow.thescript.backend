@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 use core\application\port\IEventDispatcher as GlobalEventDispatcher;
 use yii\di\Container;
-
 use modules\analytics\infrastructure\listener\TaskAnalyticsListener;
 use modules\tasks\domain\event\TaskCreatedEvent;
 use modules\tasks\domain\event\TaskMovedToColumnEvent;
+use modules\tasks\domain\event\TaskRestoredEvent;
 use modules\tasks\domain\event\TaskAssignedEvent;
 use modules\tasks\domain\event\TaskUpdatedEvent;
 use modules\tasks\domain\event\TaskSoftDeletedEvent;
@@ -23,6 +23,7 @@ $globalDispatcher = Yii::$container->get(GlobalEventDispatcher::class);
 
 $globalDispatcher->addListener(TaskCreatedEvent::class, [TaskAnalyticsListener::class, 'handleTaskCreated']);
 $globalDispatcher->addListener(TaskMovedToColumnEvent::class, [TaskAnalyticsListener::class, 'handleTaskMovedToColumn']);
+$globalDispatcher->addListener(TaskRestoredEvent::class, [TaskAnalyticsListener::class, 'handleTaskRestored']);
 $globalDispatcher->addListener(TaskAssignedEvent::class, [TaskAnalyticsListener::class, 'handleTaskAssigned']);
 $globalDispatcher->addListener(TaskUpdatedEvent::class, [TaskAnalyticsListener::class, 'handleTaskUpdated']);
 $globalDispatcher->addListener(TaskSoftDeletedEvent::class, [TaskAnalyticsListener::class, 'handleTaskSoftDeleted']);
