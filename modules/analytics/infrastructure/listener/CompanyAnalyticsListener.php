@@ -13,6 +13,9 @@ use modules\company\domain\event\CompanyInvitationAcceptedEvent;
 
 class CompanyAnalyticsListener
 {
+    /**
+     * @param array<string, mixed> $data
+     */
     private static function saveToActionLogAndRedis(array $data): void
     {
         try {

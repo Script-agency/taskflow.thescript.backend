@@ -14,6 +14,9 @@ use modules\projects\domain\event\InvitationAcceptedEvent;
 
 class ProjectAnalyticsListener
 {
+    /**
+     * @param array<string, mixed> $data
+     */
     private static function saveToActionLogAndRedis(array $data): void
     {
         try {
