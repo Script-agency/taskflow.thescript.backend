@@ -1,17 +1,22 @@
+import asyncio
 import datetime as dt
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.calculators.dwell_time import (
     ColumnDwellTimeDto,
     DwellTimeCalculator,
     format_dwell_human,
 )
-from app.infrastructure.db import TaskDwellTimeModel, async_session_factory, engine
+from app.config import settings
+from app.infrastructure.db import TaskDwellTimeModel
 from app.infrastructure.repositories import ColumnDwellStats, TaskDwellTimeRepository
 
 TEST_USER_ID = 999201
@@ -22,9 +27,9 @@ TEST_TASK_2_ID = 99202
 TEST_TASK_3_ID = 99203
 
 
-async def _cleanup_dwell_rows() -> None:
+async def _cleanup_dwell_rows(session_factory: async_sessionmaker[AsyncSession]) -> None:
     """Удаляет тестовые записи dwell time из MySQL."""
-    async with async_session_factory() as session:
+    async with session_factory() as session:
         await session.execute(
             delete(TaskDwellTimeModel).where(
                 TaskDwellTimeModel.task_id.in_(
@@ -36,14 +41,20 @@ async def _cleanup_dwell_rows() -> None:
 
 
 @pytest_asyncio.fixture
-async def clean_dwell_db() -> AsyncIterator[None]:
-    """Изолирует тестовые строки в таблице analytics_task_dwell_time."""
-    await _cleanup_dwell_rows()
+async def dwell_session_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Изолирует тесты в MySQL через локальный NullPool engine без dispose глобального engine."""
+    test_engine = create_async_engine(settings.mysql_dsn, poolclass=NullPool)
+    session_factory = async_sessionmaker(
+        bind=test_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+    await _cleanup_dwell_rows(session_factory)
     try:
-        yield
+        yield session_factory
     finally:
-        await _cleanup_dwell_rows()
-        await engine.dispose()
+        await _cleanup_dwell_rows(session_factory)
+        await test_engine.dispose()
 
 
 def test_format_dwell_human_values() -> None:
@@ -61,23 +72,24 @@ def test_format_dwell_human_values() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unit_handle_events_action_log_and_validation() -> None:
-    """Проверяет TaskCreated/TaskMoved, формат analytics_action_log, Unix timestamp и ошибки."""
+async def test_handle_event_redis_task_created() -> None:
+    """Проверяет обработку TaskCreated в формате RedisEventPublisher."""
     repo = AsyncMock(spec=TaskDwellTimeRepository)
     calc = DwellTimeCalculator(repo)
 
-    # 1. CamelCase + ISO-дата со смещением часового пояса
     await calc.handle_event(
         {
-            "event_type": "TaskCreatedEvent",
-            "taskId": 10,
-            "columnId": 1,
-            "projectId": 2,
-            "boardId": 3,
-            "createdBy": 42,
-            "occurredAt": "2026-12-06T15:00:00+05:00",
+            "event_type": "TaskCreated",
+            "entity_type": "Task",
+            "entity_id": 10,
+            "project_id": 2,
+            "board_id": 3,
+            "user_id": 42,
+            "payload": {"column_id": 1},
+            "occurred_at": "2026-12-06 10:00:00",
         },
     )
+
     repo.open_interval.assert_awaited_once_with(
         task_id=10,
         column_id=1,
@@ -87,20 +99,26 @@ async def test_unit_handle_events_action_log_and_validation() -> None:
         user_id=42,
     )
 
-    # 2. Snake_case + aware datetime (UTC)
-    repo.reset_mock()
+
+@pytest.mark.asyncio
+async def test_handle_event_redis_task_moved_aware_iso() -> None:
+    """Проверяет обработку TaskMovedToColumn с aware ISO timestamp."""
+    repo = AsyncMock(spec=TaskDwellTimeRepository)
+    calc = DwellTimeCalculator(repo)
+
     await calc.handle_event(
         {
-            "event_type": "task_moved",
-            "task_id": 10,
-            "old_column_id": 1,
-            "new_column_id": 2,
+            "event_type": "TaskMovedToColumn",
+            "entity_type": "Task",
+            "entity_id": 10,
             "project_id": 2,
             "board_id": 3,
-            "moved_by": 42,
-            "occurred_at": dt.datetime(2026, 12, 6, 12, 0, 0, tzinfo=dt.UTC),
+            "user_id": 42,
+            "payload": {"oldColumnId": 1, "newColumnId": 2},
+            "occurred_at": "2026-12-06T17:00:00+05:00",
         },
     )
+
     repo.close_interval.assert_awaited_once_with(
         task_id=10,
         column_id=1,
@@ -115,21 +133,26 @@ async def test_unit_handle_events_action_log_and_validation() -> None:
         user_id=42,
     )
 
-    # 3. Формат analytics_action_log: entity_id + вложенный metadata + Unix timestamp
-    repo.reset_mock()
-    ts_created = int(dt.datetime(2026, 12, 6, 10, 30, 0, tzinfo=dt.UTC).timestamp())
+
+@pytest.mark.asyncio
+async def test_handle_event_action_log_task_created() -> None:
+    """Проверяет обработку TaskCreated в формате строки analytics_action_log."""
+    repo = AsyncMock(spec=TaskDwellTimeRepository)
+    calc = DwellTimeCalculator(repo)
+
     await calc.handle_event(
         {
-            "action_type": "task.created",
-            "entity_type": "task",
+            "action_type": "TaskCreated",
+            "entity_type": "Task",
             "entity_id": 15,
             "project_id": 2,
             "board_id": 3,
             "user_id": 7,
-            "metadata": {"columnId": 10},
-            "timestamp": ts_created,
+            "metadata": {"column_id": 10},
+            "created_at": dt.datetime(2026, 12, 6, 10, 30, 0, tzinfo=dt.UTC),
         },
     )
+
     repo.open_interval.assert_awaited_once_with(
         task_id=15,
         column_id=10,
@@ -139,23 +162,26 @@ async def test_unit_handle_events_action_log_and_validation() -> None:
         user_id=7,
     )
 
-    repo.reset_mock()
+
+@pytest.mark.asyncio
+async def test_handle_event_action_log_task_moved() -> None:
+    """Проверяет обработку TaskMovedToColumn в формате строки analytics_action_log."""
+    repo = AsyncMock(spec=TaskDwellTimeRepository)
+    calc = DwellTimeCalculator(repo)
+
     await calc.handle_event(
         {
-            "action_type": "task.moved",
-            "entity_type": "task",
+            "action_type": "TaskMovedToColumn",
+            "entity_type": "Task",
             "entity_id": 15,
             "project_id": 2,
             "board_id": 3,
             "user_id": 7,
-            "metadata": {
-                "oldColumnId": 10,
-                "newColumnId": 11,
-                "movedBy": 99,
-            },
-            "created_at": "2026-12-06T12:30:00Z",
+            "metadata": {"oldColumnId": 10, "newColumnId": 11},
+            "created_at": "2026-12-06 12:30:00",
         },
     )
+
     repo.close_interval.assert_awaited_once_with(
         task_id=15,
         column_id=10,
@@ -167,12 +193,28 @@ async def test_unit_handle_events_action_log_and_validation() -> None:
         project_id=2,
         board_id=3,
         entered_at=dt.datetime(2026, 12, 6, 12, 30, 0),
-        user_id=99,
+        user_id=7,
     )
 
-    # 4. Перемещение в ту же колонку не вызывает close_interval
-    repo.reset_mock()
-    closed, _ = await calc.handle_task_moved(
+
+@pytest.mark.asyncio
+async def test_handle_task_moved_same_column_does_not_open_or_close_interval() -> None:
+    """Перемещение в ту же колонку не закрывает и не открывает интервал заново."""
+    repo = AsyncMock(spec=TaskDwellTimeRepository)
+    existing_interval = TaskDwellTimeModel(
+        task_id=10,
+        column_id=2,
+        project_id=2,
+        board_id=3,
+        entered_at=dt.datetime(2026, 12, 6, 10, 0, 0),
+        left_at=None,
+        dwell_seconds=None,
+        user_id=42,
+    )
+    repo.get_open_interval.return_value = existing_interval
+    calc = DwellTimeCalculator(repo)
+
+    closed, current = await calc.handle_task_moved(
         task_id=10,
         old_column_id=2,
         new_column_id=2,
@@ -180,70 +222,155 @@ async def test_unit_handle_events_action_log_and_validation() -> None:
         board_id=3,
         moved_at=dt.datetime(2026, 12, 6, 13, 0, 0),
     )
-    assert closed is None
-    repo.close_interval.assert_not_awaited()
-    repo.open_interval.assert_awaited_once()
 
-    # 5. Ошибки валидации: нет event_type, неподдерживаемое событие, не-task entity_type,
-    #    отсутствующие поля, битые числа и даты
-    with pytest.raises(ValueError, match="Missing required field: event_type"):
-        await calc.handle_event({"task_id": 10})
-    with pytest.raises(ValueError, match="Unsupported dwell_time event"):
-        await calc.handle_event(
-            {
-                "event_type": "comment_added",
-                "task_id": 10,
-                "project_id": 2,
-                "board_id": 3,
-            },
-        )
-    with pytest.raises(ValueError, match="Missing required field: task_id"):
-        await calc.handle_event(
-            {
-                "action_type": "task.created",
-                "entity_type": "project",
-                "entity_id": 99,
-                "project_id": 2,
-                "board_id": 3,
-                "metadata": {"columnId": 10},
-            },
-        )
-    with pytest.raises(ValueError, match="Missing required field: old_column_id"):
-        await calc.handle_event(
-            {
-                "event_type": "TaskMovedToColumnEvent",
-                "taskId": 10,
-                "newColumnId": 2,
-                "projectId": 2,
-                "boardId": 3,
-            },
-        )
-    with pytest.raises(ValueError, match="Invalid integer field"):
-        await calc.handle_event(
-            {
-                "event_type": "TaskCreatedEvent",
-                "taskId": "not-an-int",
-                "columnId": 1,
-                "projectId": 2,
-                "boardId": 3,
-            },
-        )
-    with pytest.raises(ValueError, match="Invalid datetime value"):
-        await calc.handle_event(
-            {
-                "event_type": "TaskCreatedEvent",
-                "taskId": 10,
-                "columnId": 1,
-                "projectId": 2,
-                "boardId": 3,
-                "occurredAt": "not-a-date",
-            },
-        )
+    assert closed is None
+    assert current is existing_interval
+    repo.get_open_interval.assert_awaited_once_with(task_id=10, column_id=2)
+    repo.close_interval.assert_not_awaited()
+    repo.open_interval.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_unit_final_vs_open_nonfinal_defaults_empty_and_scopes() -> None:
-    """Проверяет нефинальную колонку с NULL avg, финальную колонку, пустой ответ и периоды."""
+async def test_handle_event_same_column_move_is_noop() -> None:
+    """В handle_event перемещение в ту же колонку игнорируется без записи в БД."""
+    repo = AsyncMock(spec=TaskDwellTimeRepository)
+    calc = DwellTimeCalculator(repo)
+
+    await calc.handle_event(
+        {
+            "event_type": "TaskMovedToColumn",
+            "entity_type": "Task",
+            "entity_id": 10,
+            "project_id": 2,
+            "board_id": 3,
+            "user_id": 42,
+            "payload": {"oldColumnId": 5, "newColumnId": 5},
+            "occurred_at": "2026-12-06 13:00:00",
+        },
+    )
+
+    repo.close_interval.assert_not_awaited()
+    repo.open_interval.assert_not_awaited()
+    repo.get_open_interval.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_handle_event_missing_timestamp_raises() -> None:
+    """Отсутствие occurred_at и created_at в handle_event запрещено (без подмены на now())."""
+    repo = AsyncMock(spec=TaskDwellTimeRepository)
+    calc = DwellTimeCalculator(repo)
+
+    with pytest.raises(ValueError, match="Missing required field: occurred_at"):
+        await calc.handle_event(
+            {
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": 10,
+                "project_id": 2,
+                "board_id": 3,
+                "payload": {"column_id": 1},
+            },
+        )
+
+    repo.open_interval.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "error_pattern"),
+    [
+        (
+            {"entity_id": 10, "occurred_at": "2026-12-06 10:00:00"},
+            "Missing required field: event_type",
+        ),
+        (
+            {
+                "event_type": "CommentAdded",
+                "entity_type": "Task",
+                "entity_id": 10,
+                "project_id": 2,
+                "board_id": 3,
+                "occurred_at": "2026-12-06 10:00:00",
+            },
+            "Unsupported dwell_time event",
+        ),
+        (
+            {
+                "event_type": "task.created",
+                "entity_type": "Task",
+                "entity_id": 10,
+                "project_id": 2,
+                "board_id": 3,
+                "payload": {"column_id": 1},
+                "occurred_at": "2026-12-06 10:00:00",
+            },
+            "Unsupported dwell_time event",
+        ),
+        (
+            {
+                "action_type": "TaskCreated",
+                "entity_type": "Project",
+                "entity_id": 99,
+                "project_id": 2,
+                "board_id": 3,
+                "metadata": {"column_id": 10},
+                "created_at": "2026-12-06 10:00:00",
+            },
+            "Unsupported entity_type",
+        ),
+        (
+            {
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "entity_id": 10,
+                "project_id": 2,
+                "board_id": 3,
+                "payload": {"newColumnId": 2},
+                "occurred_at": "2026-12-06 10:00:00",
+            },
+            "Missing required field: oldColumnId",
+        ),
+        (
+            {
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": "not-an-int",
+                "project_id": 2,
+                "board_id": 3,
+                "payload": {"column_id": 1},
+                "occurred_at": "2026-12-06 10:00:00",
+            },
+            "Invalid integer field",
+        ),
+        (
+            {
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": 10,
+                "project_id": 2,
+                "board_id": 3,
+                "payload": {"column_id": 1},
+                "occurred_at": "not-a-date",
+            },
+            "Invalid datetime value",
+        ),
+    ],
+)
+async def test_handle_event_validation_errors(
+    payload: dict[str, Any],
+    error_pattern: str,
+) -> None:
+    """Проверяет валидацию контракта событий в handle_event."""
+    repo = AsyncMock(spec=TaskDwellTimeRepository)
+    calc = DwellTimeCalculator(repo)
+
+    with pytest.raises(ValueError, match=error_pattern):
+        await calc.handle_event(payload)
+
+
+@pytest.mark.asyncio
+async def test_build_report_includes_zero_task_columns_from_column_names() -> None:
+    """Колонки из column_names без записей в БД включаются в отчёт с task_count=0."""
     repo = AsyncMock(spec=TaskDwellTimeRepository)
     repo.get_average_by_column.return_value = [
         ColumnDwellStats(
@@ -252,67 +379,23 @@ async def test_unit_final_vs_open_nonfinal_defaults_empty_and_scopes() -> None:
             task_count=4,
             total_dwell_seconds=345600,
         ),
-        # Нефинальная колонка только с открытыми интервалами -> 0 / "0 sec" (НЕ "final"!)
         ColumnDwellStats(
             column_id=11,
             avg_dwell_seconds=None,
             task_count=2,
             total_dwell_seconds=None,
         ),
-        # Финальная колонка даже с закрытым интервалом -> None / "final"
-        ColumnDwellStats(
-            column_id=12,
-            avg_dwell_seconds=3600.0,
-            task_count=10,
-            total_dwell_seconds=36000,
-        ),
     ]
     calc = DwellTimeCalculator(repo)
-    names = {10: "To Do", 11: "In Progress", 12: "Done"}
-    p_start = dt.date(2026, 12, 1)
-    p_end = dt.date(2026, 12, 31)
+    names = {10: "To Do", 11: "In Progress", 12: "Review", 13: "Done"}
 
-    by_task = await calc.calculate_by_task(
-        100,
-        period_start=p_start,
-        period_end=p_end,
-        final_column_ids={12},
+    report = await calc.calculate_by_board(
+        200,
+        final_column_ids={13},
         column_names=names,
     )
-    repo.get_average_by_column.assert_awaited_with(
-        task_id=100,
-        period_start=p_start,
-        period_end=p_end,
-    )
 
-    # Проверяем дефолтные имена колонок (column_names=None) и нормализацию aware datetime периода
-    by_board = await calc.calculate_by_board(
-        200,
-        period_start=dt.datetime(2026, 12, 1, 5, 0, 0, tzinfo=dt.UTC),
-        period_end=dt.datetime(2026, 12, 31, 23, 59, 0, tzinfo=dt.UTC),
-        final_column_ids={12},
-    )
-    repo.get_average_by_column.assert_awaited_with(
-        board_id=200,
-        period_start=dt.datetime(2026, 12, 1, 5, 0, 0),
-        period_end=dt.datetime(2026, 12, 31, 23, 59, 0),
-    )
-    assert [item.column_name for item in by_board] == ["Column 10", "Column 11", "Column 12"]
-
-    await calc.calculate_by_project(300, period_start=p_start, final_column_ids={12})
-    repo.get_average_by_column.assert_awaited_with(
-        project_id=300,
-        period_start=p_start,
-        period_end=None,
-    )
-
-    await calc.calculate_by_system(period_end=p_end, final_column_ids={12})
-    repo.get_average_by_column.assert_awaited_with(
-        period_start=None,
-        period_end=p_end,
-    )
-
-    assert by_task == [
+    assert report == [
         ColumnDwellTimeDto(
             column_id=10,
             column_name="To Do",
@@ -331,146 +414,148 @@ async def test_unit_final_vs_open_nonfinal_defaults_empty_and_scopes() -> None:
         ),
         ColumnDwellTimeDto(
             column_id=12,
+            column_name="Review",
+            avg_dwell_seconds=0,
+            avg_dwell_human="0 sec",
+            task_count=0,
+            total_dwell_seconds=0,
+        ),
+        ColumnDwellTimeDto(
+            column_id=13,
             column_name="Done",
             avg_dwell_seconds=None,
             avg_dwell_human="final",
-            task_count=10,
+            task_count=0,
             total_dwell_seconds=None,
         ),
     ]
-    schema_item = by_task[2].to_schema()
-    assert schema_item.columnId == 12
-    assert schema_item.columnName == "Done"
-    assert schema_item.avgDwellSeconds is None
-    assert schema_item.avgDwellHuman == "final"
-    assert schema_item.taskCount == 10
+    schema_done = report[3].to_schema()
+    assert schema_done.columnId == 13
+    assert schema_done.avgDwellSeconds is None
+    assert schema_done.avgDwellHuman == "final"
+    assert schema_done.taskCount == 0
 
-    # Пустой результат
+
+@pytest.mark.asyncio
+async def test_calculate_scopes_defaults_and_empty() -> None:
+    """Проверяет вызовы calculate_by_* по всем 4 разрезам, дефолтные имена и пустой ответ."""
+    repo = AsyncMock(spec=TaskDwellTimeRepository)
+    repo.get_average_by_column.return_value = [
+        ColumnDwellStats(
+            column_id=10,
+            avg_dwell_seconds=3600.0,
+            task_count=2,
+            total_dwell_seconds=7200,
+        ),
+        ColumnDwellStats(
+            column_id=12,
+            avg_dwell_seconds=7200.0,
+            task_count=5,
+            total_dwell_seconds=36000,
+        ),
+    ]
+    calc = DwellTimeCalculator(repo)
+    p_start = dt.date(2026, 12, 1)
+    p_end = dt.date(2026, 12, 31)
+
+    await calc.calculate_by_task(100, period_start=p_start, period_end=p_end, final_column_ids={12})
+    repo.get_average_by_column.assert_awaited_with(
+        task_id=100,
+        period_start=p_start,
+        period_end=p_end,
+    )
+
+    by_board = await calc.calculate_by_board(
+        200,
+        period_start=dt.datetime(2026, 12, 1, 5, 0, 0, tzinfo=dt.UTC),
+        period_end=dt.datetime(2026, 12, 31, 23, 59, 0, tzinfo=dt.UTC),
+        final_column_ids={12},
+    )
+    repo.get_average_by_column.assert_awaited_with(
+        board_id=200,
+        period_start=dt.datetime(2026, 12, 1, 5, 0, 0),
+        period_end=dt.datetime(2026, 12, 31, 23, 59, 0),
+    )
+    assert [item.column_name for item in by_board] == ["Column 10", "Column 12"]
+    assert by_board[1].avg_dwell_seconds is None
+    assert by_board[1].avg_dwell_human == "final"
+
+    await calc.calculate_by_project(300, period_start=p_start, final_column_ids={12})
+    repo.get_average_by_column.assert_awaited_with(
+        project_id=300,
+        period_start=p_start,
+        period_end=None,
+    )
+
+    await calc.calculate_by_system(period_end=p_end, final_column_ids={12})
+    repo.get_average_by_column.assert_awaited_with(
+        period_start=None,
+        period_end=p_end,
+    )
+
     repo.get_average_by_column.return_value = []
     assert await calc.calculate_by_project(999) == []
 
 
 @pytest.mark.asyncio
-async def test_integration_sequential_moves_replay_open_nonfinal_and_periods(
-    clean_dwell_db: None,
+async def test_integration_handle_event_moves_replay_and_periods(
+    dwell_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Сквозной тест: перемещения, replay-идемпотентность, открытая нефинальная колонка и период."""
-    t_old_10 = dt.datetime(2026, 12, 1, 10, 0, 0)
-    t_old_11 = dt.datetime(2026, 12, 1, 11, 0, 0)
-    t_10 = dt.datetime(2026, 12, 6, 10, 0, 0)
-    t_12 = dt.datetime(2026, 12, 6, 12, 0, 0)
-    t_14 = dt.datetime(2026, 12, 6, 14, 0, 0)
-    t_15 = dt.datetime(2026, 12, 6, 15, 0, 0)
-    t_19 = dt.datetime(2026, 12, 6, 19, 0, 0)
-    t_21 = dt.datetime(2026, 12, 6, 21, 0, 0)
+    """Сквозной тест handle_event на реальном MySQL: перемещения, replay, колонки и периоды."""
     names = {10: "To Do", 11: "In Progress", 12: "Done", 13: "Backlog"}
 
-    async with async_session_factory() as session:
-        repo = TaskDwellTimeRepository(session)
-        calc = DwellTimeCalculator(repo)
+    def _created(task_id: int, column_id: int, occurred_at: str) -> dict[str, Any]:
+        return {
+            "event_type": "TaskCreated",
+            "entity_type": "Task",
+            "entity_id": task_id,
+            "project_id": TEST_PROJECT_ID,
+            "board_id": TEST_BOARD_ID,
+            "user_id": TEST_USER_ID,
+            "payload": {"column_id": column_id},
+            "occurred_at": occurred_at,
+        }
+
+    def _moved(
+        task_id: int,
+        old_col: int,
+        new_col: int,
+        occurred_at: str,
+    ) -> dict[str, Any]:
+        return {
+            "event_type": "TaskMovedToColumn",
+            "entity_type": "Task",
+            "entity_id": task_id,
+            "project_id": TEST_PROJECT_ID,
+            "board_id": TEST_BOARD_ID,
+            "user_id": TEST_USER_ID,
+            "payload": {"oldColumnId": old_col, "newColumnId": new_col},
+            "occurred_at": occurred_at,
+        }
+
+    async with dwell_session_factory() as session:
+        calc = DwellTimeCalculator(TaskDwellTimeRepository(session))
 
         # Задача 1: To Do (2ч) -> In Progress (3ч) -> To Do (4ч) -> In Progress (2ч) -> Done
-        await calc.handle_task_created(
-            task_id=TEST_TASK_1_ID,
-            column_id=10,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            entered_at=t_10,
-            user_id=TEST_USER_ID,
-        )
-        # Повторная доставка (replay) TaskCreatedEvent не создаёт дубликат
-        await calc.handle_task_created(
-            task_id=TEST_TASK_1_ID,
-            column_id=10,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            entered_at=t_10,
-            user_id=TEST_USER_ID,
-        )
-        closed_1, _ = await calc.handle_task_moved(
-            task_id=TEST_TASK_1_ID,
-            old_column_id=10,
-            new_column_id=11,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            moved_at=t_12,
-            user_id=TEST_USER_ID,
-        )
-        # Повторная доставка (replay) TaskMovedToColumnEvent идемпотентна
-        closed_1_replay, _ = await calc.handle_task_moved(
-            task_id=TEST_TASK_1_ID,
-            old_column_id=10,
-            new_column_id=11,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            moved_at=t_12,
-            user_id=TEST_USER_ID,
-        )
-        closed_2, _ = await calc.handle_task_moved(
-            task_id=TEST_TASK_1_ID,
-            old_column_id=11,
-            new_column_id=10,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            moved_at=t_15,
-            user_id=TEST_USER_ID,
-        )
-        closed_3, _ = await calc.handle_task_moved(
-            task_id=TEST_TASK_1_ID,
-            old_column_id=10,
-            new_column_id=11,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            moved_at=t_19,
-            user_id=TEST_USER_ID,
-        )
-        closed_4, opened_done = await calc.handle_task_moved(
-            task_id=TEST_TASK_1_ID,
-            old_column_id=11,
-            new_column_id=12,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            moved_at=t_21,
-            user_id=TEST_USER_ID,
-        )
+        await calc.handle_event(_created(TEST_TASK_1_ID, 10, "2026-12-06 10:00:00"))
+        # Replay TaskCreated идемпотентен
+        await calc.handle_event(_created(TEST_TASK_1_ID, 10, "2026-12-06 10:00:00"))
+        await calc.handle_event(_moved(TEST_TASK_1_ID, 10, 11, "2026-12-06 12:00:00"))
+        # Replay TaskMovedToColumn идемпотентен
+        await calc.handle_event(_moved(TEST_TASK_1_ID, 10, 11, "2026-12-06 12:00:00"))
+        # No-op перемещение в ту же колонку не портит интервалы
+        await calc.handle_event(_moved(TEST_TASK_1_ID, 11, 11, "2026-12-06 13:00:00"))
+        await calc.handle_event(_moved(TEST_TASK_1_ID, 11, 10, "2026-12-06 15:00:00"))
+        await calc.handle_event(_moved(TEST_TASK_1_ID, 10, 11, "2026-12-06 19:00:00"))
+        await calc.handle_event(_moved(TEST_TASK_1_ID, 11, 12, "2026-12-06 21:00:00"))
 
         # Задача 2: To Do (4ч) -> Done
-        await calc.handle_task_created(
-            task_id=TEST_TASK_2_ID,
-            column_id=10,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            entered_at=t_10,
-            user_id=TEST_USER_ID,
-        )
-        await calc.handle_task_moved(
-            task_id=TEST_TASK_2_ID,
-            old_column_id=10,
-            new_column_id=12,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            moved_at=t_14,
-            user_id=TEST_USER_ID,
-        )
+        await calc.handle_event(_created(TEST_TASK_2_ID, 10, "2026-12-06 10:00:00"))
+        await calc.handle_event(_moved(TEST_TASK_2_ID, 10, 12, "2026-12-06 14:00:00"))
 
-        # Задача 3: 1 декабря была в To Do (1ч), затем перемещена в нефинальную Backlog (13)
-        await calc.handle_task_created(
-            task_id=TEST_TASK_3_ID,
-            column_id=10,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            entered_at=t_old_10,
-            user_id=TEST_USER_ID,
-        )
-        await calc.handle_task_moved(
-            task_id=TEST_TASK_3_ID,
-            old_column_id=10,
-            new_column_id=13,
-            project_id=TEST_PROJECT_ID,
-            board_id=TEST_BOARD_ID,
-            moved_at=t_old_11,
-            user_id=TEST_USER_ID,
-        )
+        # Задача 3: 1 декабря в To Do (1ч), затем открыта в Backlog (13)
+        await calc.handle_event(_created(TEST_TASK_3_ID, 10, "2026-12-01 10:00:00"))
+        await calc.handle_event(_moved(TEST_TASK_3_ID, 10, 13, "2026-12-01 11:00:00"))
 
         task_1_rows_count = await session.scalar(
             select(func.count(TaskDwellTimeModel.id)).where(
@@ -496,8 +581,7 @@ async def test_integration_sequential_moves_replay_open_nonfinal_and_periods(
                 column_names=names,
             )
         }
-        # Фильтр по 6 декабря исключает интервал задачи 3 от 1 декабря
-        board_dec6 = {
+        board_dec6_with_names = {
             item.column_id: item
             for item in await calc.calculate_by_board(
                 TEST_BOARD_ID,
@@ -505,6 +589,15 @@ async def test_integration_sequential_moves_replay_open_nonfinal_and_periods(
                 period_end=dt.date(2026, 12, 6),
                 final_column_ids={12},
                 column_names=names,
+            )
+        }
+        board_dec6_no_names = {
+            item.column_id: item
+            for item in await calc.calculate_by_board(
+                TEST_BOARD_ID,
+                period_start=dt.date(2026, 12, 6),
+                period_end=dt.date(2026, 12, 6),
+                final_column_ids={12},
             )
         }
         project_all = {
@@ -530,16 +623,10 @@ async def test_integration_sequential_moves_replay_open_nonfinal_and_periods(
                 period_end=dt.date(2026, 12, 1),
             )
 
-    assert closed_1 is not None and closed_1.dwell_seconds == 7200
-    assert closed_1_replay is not None and closed_1_replay.id == closed_1.id
-    assert closed_2 is not None and closed_2.dwell_seconds == 10800
-    assert closed_3 is not None and closed_3.dwell_seconds == 14400
-    assert closed_4 is not None and closed_4.dwell_seconds == 7200
-    assert opened_done.left_at is None
     assert task_1_rows_count == 5
     assert len(open_rows) == 1 and open_rows[0].column_id == 12
 
-    # Разрез task для задачи 1: To Do (2ч + 4ч = 6ч, avg 3ч), In Progress (3ч + 2ч = 5ч, avg 2.5ч)
+    # Задача 1: To Do (2ч + 4ч = 6ч, avg 3ч), In Progress (3ч + 2ч = 5ч, avg 2.5ч)
     assert task_report[10].total_dwell_seconds == 21600
     assert task_report[10].avg_dwell_seconds == 10800
     assert task_report[10].avg_dwell_human == "3 hours"
@@ -548,18 +635,71 @@ async def test_integration_sequential_moves_replay_open_nonfinal_and_periods(
     assert task_report[11].avg_dwell_human == "2 hours"
     assert task_report[12].avg_dwell_seconds is None
     assert task_report[12].avg_dwell_human == "final"
+    assert task_report[13].task_count == 0
+    assert task_report[13].avg_dwell_seconds == 0
 
-    # Разрез board за 6 декабря (To Do: 2ч, 4ч, 4ч -> avg 12000 сек; 2 уникальные задачи)
-    assert board_dec6[10].avg_dwell_seconds == 12000
-    assert board_dec6[10].task_count == 2
-    assert 13 not in board_dec6
-    assert board_dec6[12].avg_dwell_seconds is None
-    assert board_dec6[12].avg_dwell_human == "final"
+    # За 6 декабря: To Do (2ч, 4ч, 4ч -> avg 12000 сек; 2 задачи).
+    # Колонка 13 (Backlog) без записей за 6 декабря попадает в отчёт с task_count=0 при column_names
+    assert board_dec6_with_names[10].avg_dwell_seconds == 12000
+    assert board_dec6_with_names[10].task_count == 2
+    assert board_dec6_with_names[13].task_count == 0
+    assert board_dec6_with_names[13].avg_dwell_human == "0 sec"
+    assert 13 not in board_dec6_no_names
 
-    # Разрез project за всё время: нефинальная колонка 13 только с открытым интервалом -> 0 / 0 sec
     assert project_all[10].task_count == 3
     assert project_all[13].avg_dwell_seconds == 0
     assert project_all[13].avg_dwell_human == "0 sec"
-    assert project_all[13].total_dwell_seconds == 0
     assert project_all[13].task_count == 1
     assert 10 in system_report and system_report[12].avg_dwell_human == "final"
+
+
+@pytest.mark.asyncio
+async def test_integration_concurrent_handle_event_no_duplicates(
+    dwell_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Две параллельные сессии обрабатывают одинаковые PHP-события без дублей в MySQL."""
+    created_payload = {
+        "event_type": "TaskCreated",
+        "entity_type": "Task",
+        "entity_id": TEST_TASK_1_ID,
+        "project_id": TEST_PROJECT_ID,
+        "board_id": TEST_BOARD_ID,
+        "user_id": TEST_USER_ID,
+        "payload": {"column_id": 10},
+        "occurred_at": "2026-12-06 10:00:00",
+    }
+    moved_payload = {
+        "event_type": "TaskMovedToColumn",
+        "entity_type": "Task",
+        "entity_id": TEST_TASK_1_ID,
+        "project_id": TEST_PROJECT_ID,
+        "board_id": TEST_BOARD_ID,
+        "user_id": TEST_USER_ID,
+        "payload": {"oldColumnId": 10, "newColumnId": 11},
+        "occurred_at": "2026-12-06 12:00:00",
+    }
+
+    async def _run_event(payload: Mapping[str, Any]) -> None:
+        async with dwell_session_factory() as session:
+            calc = DwellTimeCalculator(TaskDwellTimeRepository(session))
+            await calc.handle_event(payload)
+
+    await asyncio.gather(_run_event(created_payload), _run_event(created_payload))
+    await asyncio.gather(_run_event(moved_payload), _run_event(moved_payload))
+
+    async with dwell_session_factory() as read_session:
+        rows = list(
+            (
+                await read_session.scalars(
+                    select(TaskDwellTimeModel)
+                    .where(TaskDwellTimeModel.task_id == TEST_TASK_1_ID)
+                    .order_by(TaskDwellTimeModel.entered_at.asc(), TaskDwellTimeModel.id.asc()),
+                )
+            ).all(),
+        )
+
+    assert len(rows) == 2
+    assert rows[0].column_id == 10
+    assert rows[0].dwell_seconds == 7200
+    assert rows[1].column_id == 11
+    assert rows[1].left_at is None

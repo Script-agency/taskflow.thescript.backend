@@ -57,12 +57,13 @@ _MARKER_DATES: tuple[dt.date, ...] = (
     _TASK_STATE_MARKER_DATE,
 )
 _SQL_CHUNK_SIZE = 500
+_SYNTHETIC_FINAL_COLUMN_ID = 0
 
 _DWELL_CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreatedEvent", "task.created", "task_created"},
+    {"TaskCreated", "TaskCreatedEvent", "task.created", "task_created"},
 )
 _DWELL_MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumnEvent", "task.moved", "task_moved"},
+    {"TaskMovedToColumn", "TaskMovedToColumnEvent", "task.moved", "task_moved"},
 )
 _DWELL_COMPLETED_EVENTS: frozenset[str] = frozenset(
     {"TaskCompletedEvent", "task.completed", "task_completed"},
@@ -72,6 +73,7 @@ _TASK_REOPENED_EVENTS: frozenset[str] = frozenset(
 )
 _TASK_DELETED_EVENTS: frozenset[str] = frozenset(
     {
+        "TaskSoftDeleted",
         "TaskDeletedEvent",
         "TaskSoftDeletedEvent",
         "task.deleted",
@@ -80,10 +82,11 @@ _TASK_DELETED_EVENTS: frozenset[str] = frozenset(
     },
 )
 _TASK_RESTORED_EVENTS: frozenset[str] = frozenset(
-    {"TaskRestoredEvent", "task.restored", "task_restored"},
+    {"TaskRestored", "TaskRestoredEvent", "task.restored", "task_restored"},
 )
 _TASK_ASSIGNED_EVENTS: frozenset[str] = frozenset(
     {
+        "TaskAssigned",
         "TaskAssignedEvent",
         "TaskReassignedEvent",
         "task.assigned",
@@ -94,10 +97,16 @@ _TASK_ASSIGNED_EVENTS: frozenset[str] = frozenset(
     },
 )
 _TASK_UPDATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskUpdatedEvent", "task.updated", "task_updated"},
+    {"TaskUpdated", "TaskUpdatedEvent", "task.updated", "task_updated"},
 )
 _STICKER_ATTACHED_EVENTS: frozenset[str] = frozenset(
-    {"StickerAttachedToTaskEvent", "sticker.attached", "sticker_attached", "task.sticker_attached"},
+    {
+        "StickerAttachedToTask",
+        "StickerAttachedToTaskEvent",
+        "sticker.attached",
+        "sticker_attached",
+        "task.sticker_attached",
+    },
 )
 _TASK_LOAD_SUPPORTED_EVENTS: frozenset[str] = frozenset(
     {
@@ -109,14 +118,17 @@ _TASK_LOAD_SUPPORTED_EVENTS: frozenset[str] = frozenset(
         *_TASK_RESTORED_EVENTS,
         *_TASK_ASSIGNED_EVENTS,
         *_TASK_UPDATED_EVENTS,
+        "ProjectMemberAdded",
         "ProjectMemberAddedEvent",
         "project.member_added",
         "project.member.added",
         "project_member_added",
+        "ProjectMemberRemoved",
         "ProjectMemberRemovedEvent",
         "project.member_removed",
         "project.member.removed",
         "project_member_removed",
+        "CompanyMemberAdded",
         "CompanyMemberAddedEvent",
         "CompanyMemberRoleUpdatedEvent",
         "company.member_added",
@@ -125,11 +137,27 @@ _TASK_LOAD_SUPPORTED_EVENTS: frozenset[str] = frozenset(
         "company.member_role_updated",
         "company.member.role_updated",
         "company_member_role_updated",
+        "CompanyMemberRemoved",
         "CompanyMemberRemovedEvent",
         "company.member_removed",
         "company.member.removed",
         "company_member_removed",
     },
+)
+_PHP_TO_LEGACY_EVENT_NAME: Mapping[str, str] = {
+    "TaskCreated": "task.created",
+    "TaskMovedToColumn": "task.moved",
+    "TaskSoftDeleted": "task.deleted",
+    "TaskRestored": "task.restored",
+    "TaskAssigned": "task.assigned",
+    "TaskUpdated": "task.updated",
+    "ProjectMemberAdded": "project.member_added",
+    "ProjectMemberRemoved": "project.member_removed",
+    "CompanyMemberAdded": "company.member_added",
+    "CompanyMemberRemoved": "company.member_removed",
+}
+_PHP_PROJECT_MEMBERSHIP_EVENTS: frozenset[str] = frozenset(
+    {"ProjectMemberAdded", "ProjectMemberRemoved"},
 )
 
 _NON_NEGATIVE_SUMMARY_KEYS: frozenset[str] = frozenset(
@@ -242,29 +270,45 @@ class _TrackedKtuTask:
     completed_at: dt.datetime | None = None
     updated_at: dt.datetime | None = None
 
-    def to_ktu_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def to_ktu_dict(
+        self,
+        *,
+        known_final_column_ids: set[int] | None = None,
+    ) -> dict[str, Any]:
+        """Формирует задачу в контракте TaskDto + StickerDto для KtuCalculator."""
+        final_ids = known_final_column_ids or set()
+        effective_column_id = self.column_id
+        if self.is_completed and (
+            effective_column_id is None or effective_column_id not in final_ids
+        ):
+            effective_column_id = _SYNTHETIC_FINAL_COLUMN_ID
+
+        stickers: list[dict[str, Any]] = [dict(s) for s in self.stickers]
+        existing_sticker_names = {
+            name.strip().lower()
+            for s in stickers
+            if isinstance(name := s.get("name"), str) and name.strip()
+        }
+        if self.story_points is not None and "sp" not in existing_sticker_names:
+            stickers.append({"name": "SP", "data": {"value": self.story_points}})
+        if self.complexity is not None and "complexity" not in existing_sticker_names:
+            stickers.append({"name": "complexity", "data": {"value": self.complexity}})
+        if self.difficulty is not None and "difficulty" not in existing_sticker_names:
+            stickers.append({"name": "difficulty", "data": {"value": self.difficulty}})
+
+        return {
             "id": self.task_id,
             "projectId": self.project_id,
             "assignedTo": self.assignee_id,
-            "columnId": self.column_id,
-            "isCompleted": self.is_completed,
+            "columnId": effective_column_id,
             "deletedAt": self.updated_at.isoformat()
             if self.is_deleted and self.updated_at
             else ("deleted" if self.is_deleted else None),
             "createdAt": self.created_at,
             "completedAt": self.completed_at,
             "updatedAt": self.updated_at,
+            "stickers": stickers,
         }
-        if self.stickers:
-            payload["stickers"] = self.stickers
-        if self.story_points is not None:
-            payload["storyPoints"] = self.story_points
-        if self.complexity is not None:
-            payload["complexity"] = self.complexity
-        if self.difficulty is not None:
-            payload["difficulty"] = self.difficulty
-        return payload
 
 
 @dataclass
@@ -415,6 +459,29 @@ def _compute_conversion_rate(total_tasks: int, completed_tasks: int) -> Decimal:
     raw_rate = (Decimal(completed_tasks) / Decimal(total_tasks)) * Decimal("100")
     rate = min(max(raw_rate, Decimal("0")), Decimal("100"))
     return rate.quantize(Decimal("0.01"))
+
+
+def _adapt_payload_for_legacy_calculators(
+    payload: Mapping[str, Any],
+    *,
+    action_type: str,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Временный адаптер PHP-имён событий для task_load.py и summary.py до их обновления."""
+    adapted = dict(payload)
+    mapped_event = _PHP_TO_LEGACY_EVENT_NAME.get(action_type)
+    if mapped_event is not None:
+        adapted["event_type"] = mapped_event
+        adapted["action_type"] = mapped_event
+    if action_type in _PHP_PROJECT_MEMBERSHIP_EVENTS and metadata is not None:
+        if not any(
+            k in adapted or k in metadata
+            for k in ("member_user_id", "memberUserId", "target_user_id", "targetUserId")
+        ):
+            member_uid = _extract_int(metadata, "user_id", "userId")
+            if member_uid is not None:
+                adapted["member_user_id"] = member_uid
+    return adapted
 
 
 def action_log_to_payload(row: ActionLogModel) -> dict[str, Any]:
@@ -1728,7 +1795,11 @@ class RebuildService:
                 )
 
                 if action_type in _TASK_LOAD_SUPPORTED_EVENTS:
-                    tl_payload = dict(enriched_payload)
+                    tl_payload = _adapt_payload_for_legacy_calculators(
+                        enriched_payload,
+                        action_type=action_type,
+                        metadata=metadata,
+                    )
                     if token is not None and not any(
                         k in tl_payload or k in metadata
                         for k in (
@@ -1908,8 +1979,13 @@ class RebuildService:
                         target=local_load_users,
                     )
 
-                local_affected_scopes = await summary_calc.handle_event(
+                summary_payload = _adapt_payload_for_legacy_calculators(
                     enriched_payload,
+                    action_type=action_type,
+                    metadata=metadata,
+                )
+                local_affected_scopes = await summary_calc.handle_event(
+                    summary_payload,
                     refresh_cache=False,
                 )
         except (ValueError, PHPClientError) as exc:
@@ -1969,7 +2045,14 @@ class RebuildService:
         if action_type in _DWELL_CREATED_EVENTS:
             col_id = _extract_int(payload, "column_id", "columnId", metadata=metadata)
             if col_id is not None and row.project_id is not None and row.board_id is not None:
-                await dwell_calc.handle_event(payload)
+                await dwell_calc.handle_task_created(
+                    task_id=task_id,
+                    column_id=col_id,
+                    project_id=row.project_id,
+                    board_id=row.board_id,
+                    entered_at=row.created_at,
+                    user_id=row.user_id,
+                )
             return
 
         if action_type in _DWELL_MOVED_EVENTS:
@@ -1997,7 +2080,15 @@ class RebuildService:
                 and row.project_id is not None
                 and row.board_id is not None
             ):
-                await dwell_calc.handle_event(payload)
+                await dwell_calc.handle_task_moved(
+                    task_id=task_id,
+                    old_column_id=old_col,
+                    new_column_id=new_col,
+                    project_id=row.project_id,
+                    board_id=row.board_id,
+                    moved_at=row.created_at,
+                    user_id=row.user_id,
+                )
             elif new_col is not None and row.project_id is not None and row.board_id is not None:
                 await self._close_latest_open_interval(
                     session=session,
@@ -2279,7 +2370,7 @@ class RebuildService:
                     sticker_entry["data"] = metadata["data"]
                 elif "sp" in metadata or "storyPoints" in metadata:
                     sticker_entry["data"] = {
-                        "sp": metadata.get("sp") or metadata.get("storyPoints"),
+                        "value": metadata.get("sp") or metadata.get("storyPoints"),
                     }
                 elif "value" in metadata:
                     sticker_entry["data"] = {"value": metadata["value"]}
@@ -2944,9 +3035,14 @@ class RebuildService:
                             token=token,
                         )
                     try:
+                        summary_payload = _adapt_payload_for_legacy_calculators(
+                            payload,
+                            action_type=row.action_type,
+                            metadata=metadata,
+                        )
                         async with session.begin_nested():
                             replayed_scopes = await summary_calc.handle_event(
-                                payload,
+                                summary_payload,
                                 refresh_cache=False,
                             )
                         for st, sid, _ev_date in replayed_scopes:
@@ -3191,7 +3287,7 @@ class RebuildService:
         project_final_columns: dict[int, set[int]],
         batch_size: int,
         token: str | None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[_TrackedKtuTask]:
         month_tasks: dict[tuple[int, int], _TrackedKtuTask] = {}
         last_dt: dt.datetime | None = None
         last_id: int | None = None
@@ -3233,7 +3329,7 @@ class RebuildService:
                 )
             last_dt = batch[-1].created_at
             last_id = batch[-1].id
-        return [task.to_ktu_dict() for task in month_tasks.values()]
+        return list(month_tasks.values())
 
     async def _recalculate_ktu(
         self,
@@ -3287,7 +3383,7 @@ class RebuildService:
                     period_end is not None and period_end < p_end
                 )
                 if is_partial_month:
-                    project_tasks = await self._build_full_month_tracked_tasks(
+                    tracked_list = await self._build_full_month_tracked_tasks(
                         session,
                         project_id=pid,
                         month_end=p_end,
@@ -3297,14 +3393,17 @@ class RebuildService:
                         token=token,
                     )
                 else:
-                    project_tasks = [
-                        task.to_ktu_dict()
-                        for (task_pid, _tid), task in tracked_tasks.items()
-                        if task_pid == pid
+                    tracked_list = [
+                        task for (task_pid, _tid), task in tracked_tasks.items() if task_pid == pid
                     ]
                 final_ids = set(project_final_columns.get(pid, ())) | set(
                     final_columns_cache.get(("project", pid), ()),
                 )
+                project_tasks = [
+                    task.to_ktu_dict(known_final_column_ids=final_ids) for task in tracked_list
+                ]
+                if any(t.get("columnId") == _SYNTHETIC_FINAL_COLUMN_ID for t in project_tasks):
+                    final_ids.add(_SYNTHETIC_FINAL_COLUMN_ID)
                 await ktu_calc.calculate_from_tasks(
                     project_id=pid,
                     tasks=project_tasks,
