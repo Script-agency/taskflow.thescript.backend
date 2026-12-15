@@ -19,7 +19,7 @@ class RedisEventPublisher
         'board_id',
         'company_id',
         'payload',
-        'occurred_at'
+        'occurred_at',
     ];
 
     private array $notNullKeys = [
@@ -28,7 +28,7 @@ class RedisEventPublisher
         'entity_type',
         'entity_id',
         'user_id',
-        'occurred_at'
+        'occurred_at',
     ];
 
     private Redis $redis;
@@ -55,19 +55,35 @@ class RedisEventPublisher
         $this->fallbackLogFile = $fallbackLogFile;
     }
 
+    /**
+     * @param array<string, mixed> $eventData
+     */
     public function publish(array $eventData): bool
     {
-        $eventData["event_id"] = $this->uuidV4();
+        $eventDataCorrected = $eventData;
+        $eventDataCorrected['event_id'] = $this->uuidV4();
+
+        if (array_key_exists('action_type', $eventDataCorrected)) {
+            $eventDataCorrected['event_type'] = $eventDataCorrected['action_type'];
+        }
+
+        if (array_key_exists('created_at', $eventDataCorrected)) {
+            $eventDataCorrected['occurred_at'] = $eventDataCorrected['created_at'];
+        }
+
+        if (array_key_exists('metadata', $eventDataCorrected)) {
+            $eventDataCorrected['payload'] = $eventDataCorrected['metadata'];
+        }
 
         $missingKeys = array_filter(
             $this->requiredKeys,
-            fn(string $key): bool => !array_key_exists($key, $eventData)
+            fn (string $key): bool => !array_key_exists($key, $eventDataCorrected),
         );
 
         $nullKeys = array_filter(
             $this->notNullKeys,
-            fn(string $key): bool => array_key_exists($key, $eventData)
-                && $eventData[$key] === null
+            fn (string $key): bool => array_key_exists($key, $eventDataCorrected)
+                && $eventDataCorrected[$key] === null,
         );
 
         $invalidKeys = array_values(array_unique([
@@ -80,20 +96,20 @@ class RedisEventPublisher
             return false;
         }
 
-        $message = json_encode($eventData, JSON_UNESCAPED_UNICODE);
+        $message = json_encode($eventDataCorrected, JSON_UNESCAPED_UNICODE);
         if ($message === false) {
-            $this->writeFallbackLog($eventData, 'JSON_ENCODE_ERROR');
+            $this->writeFallbackLog($eventDataCorrected, 'JSON_ENCODE_ERROR');
             return false;
         }
 
         try {
             $result = $this->redis->xadd($this->streamKey, '*', ['data' => $message]);
             if ($result === false) {
-                $this->writeFallbackLog($eventData, 'XADD_FAILED');
+                $this->writeFallbackLog($eventDataCorrected, 'XADD_FAILED');
             }
             return $result !== false;
         } catch (Exception $e) {
-            $this->writeFallbackLog($eventData, $e->getMessage());
+            $this->writeFallbackLog($eventDataCorrected, $e->getMessage());
             return false;
         }
     }

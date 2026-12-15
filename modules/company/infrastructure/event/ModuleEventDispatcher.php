@@ -35,12 +35,12 @@ class ModuleEventDispatcher implements IEventDispatcher
 
     public function dispatch(ICompanyDomainEvent $event): void
     {
-        if ($this->processed->contains($event)) {
+        if ($this->processed->offsetExists($event)) {
             return;
         }
 
         $this->events->push($event);
-        $this->processed->attach($event);
+        $this->processed->offsetSet($event);
 
         $eventClass = get_class($event);
         if (isset($this->listeners[$eventClass])) {

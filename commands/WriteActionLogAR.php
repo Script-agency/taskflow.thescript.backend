@@ -8,7 +8,6 @@ use Throwable;
 use yii\console\Controller;
 use yii\console\ExitCode;
 use yii\helpers\Console;
-
 use modules\analytics\infrastructure\persistence\ActionLogAR;
 use modules\analytics\infrastructure\queue\RedisEventPublisher;
 
@@ -32,7 +31,7 @@ class WriteActionLogAR extends Controller
         $log->project_id = 0;
         $log->board_id = 0;
         $log->company_id = 0;
-        $log->metadata = json_encode(["test"=>"test"]);
+        $log->metadata = json_encode(["test" => "test"]);
         $log->created_at = date('Y-m-d H:i:s');
 
         if (!$log->save()) {
@@ -49,8 +48,8 @@ class WriteActionLogAR extends Controller
             'project_id' => $log->project_id,
             'board_id' => $log->board_id,
             'company_id' => $log->company_id,
-            'payload' => json_encode(["test"=>"test"]),
-            'occurred_at' => date('Y-m-d H:i:s')
+            'payload' => json_encode(["test" => "test"]),
+            'occurred_at' => date('Y-m-d H:i:s'),
         ];
 
         if (!$publisher->publish($eventData)) {
