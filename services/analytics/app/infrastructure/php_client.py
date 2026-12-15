@@ -1,143 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import re
 from typing import Any
 
 import httpx
 
 from app.config import settings
-
-_SP_NAME_RE = re.compile(r"^(?:sp|story[\s_-]*points?)$", re.IGNORECASE)
-_SP_VALUE_RE = re.compile(
-    r"(?:(?:^|[\s:=-])(?:sp|story[\s_-]*points?)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)"
-    r"|(\d+(?:[.,]\d+)?)\s*(?:sp|story[\s_-]*points?)(?:\b|$))",
-    re.IGNORECASE,
-)
-_COMPLEXITY_NAME_RE = re.compile(
-    r"^(?:complexity|сложность)(?:\s*[:=\-]\s*(.+)|\s+(\S+))?$",
-    re.IGNORECASE,
-)
-_DIFFICULTY_NAME_RE = re.compile(
-    r"^difficulty(?:\s*[:=\-]\s*(.+)|\s+(\S+))?$",
-    re.IGNORECASE,
-)
-
-
-def _normalize_number(num: int | float) -> int | float:
-    if isinstance(num, float) and num.is_integer():
-        return int(num)
-    return num
-
-
-def _to_number(value: Any) -> int | float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return _normalize_number(value)
-    if isinstance(value, str):
-        cleaned = value.strip().replace(",", ".")
-        if not cleaned:
-            return None
-        try:
-            num = float(cleaned)
-        except ValueError:
-            return None
-        return _normalize_number(num)
-    return None
-
-
-def _coerce_metric_value(value: Any) -> int | float | str | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    num = _to_number(value)
-    if num is not None:
-        return num
-    if isinstance(value, str):
-        cleaned = value.strip()
-        return cleaned or None
-    return None
-
-
-def _parse_sticker_data(raw_data: Any) -> Any:
-    if isinstance(raw_data, str):
-        try:
-            return json.loads(raw_data)
-        except json.JSONDecodeError:
-            return raw_data
-    return raw_data
-
-
-def _extract_sticker_sp(sticker: dict[str, Any]) -> int | float | None:
-    name = str(sticker.get("name") or "").strip()
-    data = _parse_sticker_data(sticker.get("data"))
-    lower_data = {str(k).lower(): v for k, v in data.items()} if isinstance(data, dict) else {}
-
-    for key in ("sp", "storypoints", "story_points"):
-        if key in lower_data:
-            num = _to_number(lower_data[key])
-            if num is not None:
-                return num
-
-    name_match = _SP_VALUE_RE.search(name)
-    is_sp_sticker = bool(_SP_NAME_RE.match(name) or name_match)
-    if not is_sp_sticker:
-        return None
-
-    for key in ("value", "points", "amount", "score", "weight", "count"):
-        if key in lower_data:
-            num = _to_number(lower_data[key])
-            if num is not None:
-                return num
-
-    if not isinstance(data, dict):
-        num = _to_number(data)
-        if num is not None:
-            return num
-
-    if name_match:
-        return _to_number(name_match.group(1) or name_match.group(2))
-
-    return None
-
-
-def _extract_value_from_sticker_data(data: Any, lower_data: dict[str, Any]) -> Any:
-    for key in ("value", "level", "score", "weight", "rating"):
-        if key in lower_data and lower_data[key] is not None:
-            return lower_data[key]
-    if not isinstance(data, dict) and data is not None:
-        return data
-    return None
-
-
-def _extract_sticker_complexity_difficulty(
-    sticker: dict[str, Any],
-) -> tuple[int | float | str | None, int | float | str | None]:
-    name = str(sticker.get("name") or "").strip()
-    data = _parse_sticker_data(sticker.get("data"))
-    lower_data = {str(k).lower(): v for k, v in data.items()} if isinstance(data, dict) else {}
-
-    complexity = _coerce_metric_value(lower_data.get("complexity"))
-    difficulty = _coerce_metric_value(lower_data.get("difficulty"))
-
-    comp_match = _COMPLEXITY_NAME_RE.match(name)
-    if comp_match and complexity is None:
-        raw_val = _extract_value_from_sticker_data(data, lower_data)
-        if raw_val is None:
-            raw_val = comp_match.group(1) or comp_match.group(2)
-        complexity = _coerce_metric_value(raw_val)
-        if name.lower().startswith("сложность") and difficulty is None:
-            difficulty = complexity
-
-    diff_match = _DIFFICULTY_NAME_RE.match(name)
-    if diff_match and difficulty is None:
-        raw_val = _extract_value_from_sticker_data(data, lower_data)
-        if raw_val is None:
-            raw_val = diff_match.group(1) or diff_match.group(2)
-        difficulty = _coerce_metric_value(raw_val)
-
-    return complexity, difficulty
 
 
 class PHPClientError(Exception):
@@ -503,36 +371,7 @@ class PHPClient:
                     except PHPNotFoundError:
                         stickers = []
 
-                sp_values: list[int | float] = []
-                complexity = _coerce_metric_value(item.get("complexity"))
-                difficulty = _coerce_metric_value(item.get("difficulty"))
-
-                for sticker in stickers:
-                    sp_val = _extract_sticker_sp(sticker)
-                    if sp_val is not None:
-                        sp_values.append(sp_val)
-                    s_comp, s_diff = _extract_sticker_complexity_difficulty(sticker)
-                    if complexity is None and s_comp is not None:
-                        complexity = s_comp
-                    if difficulty is None and s_diff is not None:
-                        difficulty = s_diff
-
-                if sp_values:
-                    story_points: int | float | None = _normalize_number(
-                        round(sum(float(v) for v in sp_values), 6)
-                    )
-                else:
-                    raw_sp = item.get("storyPoints")
-                    if raw_sp is None:
-                        raw_sp = item.get("story_points")
-                    if raw_sp is None:
-                        raw_sp = item.get("sp")
-                    story_points = _to_number(raw_sp)
-
                 item["stickers"] = stickers
-                item["storyPoints"] = story_points
-                item["complexity"] = complexity
-                item["difficulty"] = difficulty
 
                 priority_id = item.get("priorityId")
                 if priority_id is not None and int(priority_id) in priorities_by_id:

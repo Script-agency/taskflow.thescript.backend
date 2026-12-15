@@ -446,3 +446,265 @@ async def test_real_worker_processes_events_with_repositories_and_acks_in_redis(
         await seed_client._get_client().delete(stream)
         await seed_client.close()
         await engine.dispose()
+
+
+def test_event_processor_routes_cover_all_php_events() -> None:
+    expected_php_events = {
+        "TaskCreated",
+        "TaskMovedToColumn",
+        "TaskAssigned",
+        "TaskUpdated",
+        "TaskSoftDeleted",
+        "TaskRestored",
+        "CommentAdded",
+        "CommentUpdated",
+        "StickerAttachedToTask",
+        "TimerStarted",
+        "TimerStopped",
+        "IntervalLogged",
+        "ProjectCreated",
+        "ProjectMemberAdded",
+        "ProjectMemberRemoved",
+        "BoardCreated",
+        "InvitationAccepted",
+        "CompanyCreated",
+        "CompanyMemberAdded",
+        "CompanyMemberRemoved",
+        "CompanyInvitationAccepted",
+    }
+    assert expected_php_events.issubset(EVENT_CALCULATOR_ROUTES.keys())
+    assert EVENT_CALCULATOR_ROUTES["TaskCreated"] == ("dwell_time", "task_load", "summary")
+    assert EVENT_CALCULATOR_ROUTES["TaskUpdated"] == ("task_load", "summary")
+    assert EVENT_CALCULATOR_ROUTES["CommentAdded"] == ("summary",)
+    for ktu_event in (
+        "TaskMovedToColumn",
+        "StickerAttachedToTask",
+        "TaskAssigned",
+        "TaskSoftDeleted",
+        "TaskRestored",
+    ):
+        assert "ktu" in EVENT_CALCULATOR_ROUTES[ktu_event]
+
+
+@pytest.mark.asyncio
+async def test_php_events_sync_dwell_task_load_summary_and_ktu() -> None:
+    """Verify EventProcessor syncs PHP events across dwell_time, task_load, summary, and ktu."""
+    import httpx
+
+    from app.infrastructure.php_client import PHPClient
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    test_project_id = 989_201
+    test_board_id = 989_202
+    test_task_id = 989_203
+    test_creator_id = 989_204
+    test_assignee_id = 989_205
+    test_col_todo = 989_210
+    test_col_done = 989_211
+    event_day = dt.date(2031, 8, 15)
+
+    async def php_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/board/{test_board_id}/column":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": test_col_todo, "name": "To Do", "isFinal": False},
+                        {"id": test_col_done, "name": "Done", "isFinal": True},
+                    ],
+                },
+            )
+        if request.url.path == f"/project/{test_project_id}/board":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": test_board_id, "projectId": test_project_id}]},
+            )
+        if request.url.path == f"/project/{test_project_id}/member":
+            return httpx.Response(
+                200,
+                json=[
+                    {"userId": test_creator_id, "role": "owner"},
+                    {"userId": test_assignee_id, "role": "developer"},
+                ],
+            )
+        if request.url.path == "/task-priority":
+            return httpx.Response(200, json={"items": []})
+        if request.url.path == "/task" and request.url.params.get("boardId") == str(test_board_id):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": test_task_id,
+                            "boardId": test_board_id,
+                            "columnId": test_col_done,
+                            "assignedTo": test_assignee_id,
+                            "createdAt": "2031-08-15T10:00:00Z",
+                            "updatedAt": "2031-08-15T10:30:00Z",
+                        },
+                    ],
+                },
+            )
+        if request.url.path == f"/task/{test_task_id}/sticker":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 1, "name": "SP", "data": {"value": 5}}]},
+            )
+        return httpx.Response(404, json={"error": "Not found"})
+
+    php_client = PHPClient(
+        base_url="http://webserver",
+        transport=httpx.MockTransport(php_handler),
+    )
+    await php_client.connect()
+    processor = build_default_event_processor(engine, php_client=php_client)
+
+    try:
+        executed_create = await processor.process_event(
+            {
+                "event_id": "php-sync-1",
+                "action_log_id": 7001,
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": test_task_id,
+                "user_id": test_creator_id,
+                "project_id": test_project_id,
+                "board_id": test_board_id,
+                "company_id": None,
+                "payload": {"column_id": test_col_todo},
+                "occurred_at": "2031-08-15 10:00:00",
+            },
+        )
+        assert executed_create == ["dwell_time", "task_load", "summary"]
+
+        await processor.process_event(
+            {
+                "event_id": "php-sync-2",
+                "action_log_id": 7002,
+                "event_type": "TaskAssigned",
+                "entity_type": "Task",
+                "entity_id": test_task_id,
+                "user_id": test_creator_id,
+                "project_id": test_project_id,
+                "board_id": test_board_id,
+                "company_id": None,
+                "payload": {"assignedTo": test_assignee_id},
+                "occurred_at": "2031-08-15 10:05:00",
+            },
+        )
+        await processor.process_event(
+            {
+                "event_id": "php-sync-3",
+                "action_log_id": 7003,
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "entity_id": test_task_id,
+                "user_id": test_assignee_id,
+                "project_id": test_project_id,
+                "board_id": test_board_id,
+                "company_id": None,
+                "payload": {"oldColumnId": test_col_todo, "newColumnId": test_col_done},
+                "occurred_at": "2031-08-15 10:20:00",
+            },
+        )
+        await processor.process_event(
+            {
+                "event_id": "php-sync-4",
+                "action_log_id": 7004,
+                "event_type": "StickerAttachedToTask",
+                "entity_type": "Task",
+                "entity_id": test_task_id,
+                "user_id": test_assignee_id,
+                "project_id": test_project_id,
+                "board_id": test_board_id,
+                "company_id": None,
+                "payload": {"stickerId": 1},
+                "occurred_at": "2031-08-15 10:25:00",
+            },
+        )
+        await processor.process_event(
+            {
+                "event_id": "php-sync-5",
+                "action_log_id": 7005,
+                "event_type": "ProjectMemberAdded",
+                "entity_type": "Project",
+                "entity_id": test_project_id,
+                "user_id": test_creator_id,
+                "project_id": test_project_id,
+                "board_id": None,
+                "company_id": None,
+                "payload": {"user_id": test_assignee_id, "role": "developer"},
+                "occurred_at": "2031-08-15 10:30:00",
+            },
+        )
+
+        async with session_factory() as session:
+            dwell_stats = await TaskDwellTimeRepository(session).get_average_by_column(
+                project_id=test_project_id,
+            )
+            by_col = {row.column_id: row.avg_dwell_seconds for row in dwell_stats}
+            assert by_col[test_col_todo] == pytest.approx(1200.0)
+
+            assignee_loads = await UserTaskLoadRepository(session).get_dynamics(
+                user_id=test_assignee_id,
+                project_id=test_project_id,
+                period_start=event_day,
+                period_end=event_day,
+            )
+            assert len(assignee_loads) == 1
+            assert assignee_loads[0].total_tasks == 1
+            assert assignee_loads[0].completed_tasks == 1
+            assert assignee_loads[0].active_tasks == 0
+
+            ktu_rows = await KtuRepository(session).get_by_project(
+                project_id=test_project_id,
+                period_start=dt.date(2031, 8, 1),
+                period_end=dt.date(2031, 8, 31),
+            )
+            ktu_by_user = {row.user_id: row.ktu_value for row in ktu_rows}
+            assert ktu_by_user[test_assignee_id] == Decimal("100.00")
+            assert ktu_by_user[test_creator_id] == Decimal("0.00")
+
+            user_summary_rows = await AnalyticsSummaryRepository(session).get_summary(
+                scope_type="user",
+                scope_id=test_assignee_id,
+                period_start=None,
+                period_end=None,
+            )
+            metrics = {r.metric_key: int(r.metric_value) for r in user_summary_rows}
+            assert metrics["active_projects_count"] == 1
+            assert metrics["accessible_boards_count"] == 1
+    finally:
+        async with session_factory() as cleanup_session:
+            await cleanup_session.execute(
+                delete(TaskDwellTimeModel).where(TaskDwellTimeModel.project_id == test_project_id),
+            )
+            await cleanup_session.execute(
+                delete(UserTaskLoadModel).where(
+                    UserTaskLoadModel.user_id.in_([test_creator_id, test_assignee_id]),
+                ),
+            )
+            await cleanup_session.execute(
+                delete(KtuRecordModel).where(KtuRecordModel.project_id == test_project_id),
+            )
+            await cleanup_session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.period_start == event_day,
+                    AnalyticsSummaryModel.period_end == event_day,
+                ),
+            )
+            await cleanup_session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.scope_type == "user",
+                    AnalyticsSummaryModel.scope_id.in_([test_creator_id, test_assignee_id]),
+                ),
+            )
+            await cleanup_session.commit()
+        await php_client.close()
+        await engine.dispose()

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import hashlib
+import json
 import random
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -53,10 +54,12 @@ _MARKER_DATES: tuple[dt.date, ...] = (
 )
 
 _CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreatedEvent", "task.created", "task_created"},
+    {"TaskCreated", "TaskCreatedEvent", "task.created", "task_created"},
 )
 _ASSIGNED_EVENTS: frozenset[str] = frozenset(
     {
+        "TaskAssigned",
+        "TaskReassigned",
         "TaskAssignedEvent",
         "TaskReassignedEvent",
         "task.assigned",
@@ -67,16 +70,18 @@ _ASSIGNED_EVENTS: frozenset[str] = frozenset(
     },
 )
 _MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumnEvent", "task.moved", "task_moved"},
+    {"TaskMovedToColumn", "TaskMovedToColumnEvent", "task.moved", "task_moved"},
 )
 _COMPLETED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCompletedEvent", "task.completed", "task_completed"},
+    {"TaskCompleted", "TaskCompletedEvent", "task.completed", "task_completed"},
 )
 _REOPENED_EVENTS: frozenset[str] = frozenset(
-    {"TaskReopenedEvent", "task.reopened", "task_reopened"},
+    {"TaskReopened", "TaskReopenedEvent", "task.reopened", "task_reopened"},
 )
 _DELETED_EVENTS: frozenset[str] = frozenset(
     {
+        "TaskDeleted",
+        "TaskSoftDeleted",
         "TaskDeletedEvent",
         "TaskSoftDeletedEvent",
         "task.deleted",
@@ -85,7 +90,7 @@ _DELETED_EVENTS: frozenset[str] = frozenset(
     },
 )
 _RESTORED_EVENTS: frozenset[str] = frozenset(
-    {"TaskRestoredEvent", "task.restored", "task_restored"},
+    {"TaskRestored", "TaskRestoredEvent", "task.restored", "task_restored"},
 )
 _REBUILD_EVENTS: frozenset[str] = frozenset(
     {"rebuild_requested", "analytics.rebuild_requested"},
@@ -229,6 +234,22 @@ def _normalize_datetime(value: dt.datetime | dt.date | str | int | float | None)
 
 def _dt_to_unix_ts(value: dt.datetime) -> int:
     return int(value.replace(tzinfo=dt.UTC).timestamp())
+
+
+def _extract_metadata_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for key in ("payload", "metadata"):
+        raw = payload.get(key)
+        if isinstance(raw, Mapping):
+            merged.update(raw)
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                decoded = json.loads(raw)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, Mapping):
+                merged.update(decoded)
+    return merged
 
 
 def _extract_int_from_mapping(source: Mapping[str, Any], *keys: str) -> int | None:
@@ -1644,7 +1665,14 @@ class SummaryCalculator:
                 await self._mark_event_processed(event_id, event_dt)
             return rebuilt_affected
 
-        task_id = _extract_int(payload, "task_id", "taskId", metadata=metadata)
+        entity_type = payload.get("entity_type") or payload.get("entityType")
+        is_task_entity = isinstance(entity_type, str) and entity_type.strip().lower() == "task"
+        task_keys = (
+            ("task_id", "taskId", "entity_id", "entityId")
+            if is_task_entity
+            else ("task_id", "taskId")
+        )
+        task_id = _extract_int(payload, *task_keys, metadata=metadata)
         company_id = _extract_int(payload, "company_id", "companyId", metadata=metadata)
         project_id = _extract_int(payload, "project_id", "projectId", metadata=metadata)
         board_id = _extract_int(payload, "board_id", "boardId", metadata=metadata)
@@ -1910,9 +1938,9 @@ class SummaryCalculator:
             )
             action_user_id = actor_user_id if actor_user_id is not None else task_owner_id
 
-            if action_user_id is not None:
+            if action_user_id is not None and action_user_id > 0:
                 _add_deltas("user", action_user_id, action_deltas)
-            if task_owner_id is not None and task_deltas:
+            if task_owner_id is not None and task_owner_id > 0 and task_deltas:
                 _add_deltas("user", task_owner_id, task_deltas)
 
         affected: list[tuple[ScopeType, int, dt.date]] = []
@@ -1940,10 +1968,7 @@ class SummaryCalculator:
         *,
         refresh_cache: bool = True,
     ) -> list[tuple[ScopeType, int, dt.date]]:
-        raw_metadata = payload.get("metadata")
-        metadata: Mapping[str, Any] | None = (
-            raw_metadata if isinstance(raw_metadata, Mapping) else None
-        )
+        metadata: dict[str, Any] = _extract_metadata_dict(payload)
         event_id = _extract_event_id(payload, metadata=metadata)
 
         session = self._get_async_session()
