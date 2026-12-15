@@ -1183,23 +1183,22 @@ async def test_rebuild_endpoint_end_to_end_mysql(
             [
                 ActionLogModel(
                     user_id=TEST_MEMBER_ID,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TEST_TASK_ID,
                     project_id=TEST_PROJECT_1_ID,
                     board_id=TEST_BOARD_ID,
                     company_id=TEST_COMPANY_ID,
                     metadata_={
-                        "columnId": TEST_COL_TODO,
-                        "assigneeId": TEST_MEMBER_ID,
-                        "storyPoints": 5,
+                        "column_id": TEST_COL_TODO,
+                        "assignedTo": TEST_MEMBER_ID,
                     },
                     created_at=t_09,
                 ),
                 ActionLogModel(
                     user_id=TEST_MEMBER_ID,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TEST_TASK_ID,
                     project_id=TEST_PROJECT_1_ID,
                     board_id=TEST_BOARD_ID,
@@ -1207,7 +1206,6 @@ async def test_rebuild_endpoint_end_to_end_mysql(
                     metadata_={
                         "oldColumnId": TEST_COL_TODO,
                         "newColumnId": TEST_COL_DONE,
-                        "isFinal": True,
                     },
                     created_at=t_10,
                 ),

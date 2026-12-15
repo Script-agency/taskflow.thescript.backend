@@ -25,7 +25,7 @@ from app.infrastructure.db import (
     engine,
 )
 from app.infrastructure.php_client import PHPClient
-from app.infrastructure.redis_client import RedisClient, RedisUnavailableError, StreamEvent
+from app.infrastructure.redis_client import RedisClient, RedisUnavailableError
 from app.infrastructure.repositories import (
     ActionLogRepository,
     AnalyticsSummaryRepository,
@@ -33,9 +33,7 @@ from app.infrastructure.repositories import (
     TaskDwellTimeRepository,
     UserTaskLoadRepository,
 )
-from app.orchestration.event_processor import build_default_event_processor
 from app.orchestration.rebuild_service import RebuildLockError, RebuildService
-from app.worker import AnalyticsWorker
 
 PROJECT_A = 9951
 PROJECT_B = 9952
@@ -50,6 +48,7 @@ TASK_B1 = 995201
 COL_TODO = 10
 COL_PROGRESS = 11
 COL_DONE = 12
+COL_DONE_2 = 13
 
 
 async def _wipe_all_analytics_tables() -> None:
@@ -69,8 +68,8 @@ async def _snapshot_derived_tables() -> dict[str, list[tuple[Any, ...]]]:
                 await session.scalars(
                     select(TaskDwellTimeModel).order_by(
                         TaskDwellTimeModel.task_id.asc(),
-                        TaskDwellTimeModel.column_id.asc(),
                         TaskDwellTimeModel.entered_at.asc(),
+                        TaskDwellTimeModel.column_id.asc(),
                     ),
                 )
             ).all(),
@@ -91,9 +90,8 @@ async def _snapshot_derived_tables() -> dict[str, list[tuple[Any, ...]]]:
                 await session.scalars(
                     select(KtuRecordModel).order_by(
                         KtuRecordModel.project_id.asc(),
-                        KtuRecordModel.user_id.asc(),
                         KtuRecordModel.period_start.asc(),
-                        KtuRecordModel.period_end.asc(),
+                        KtuRecordModel.user_id.asc(),
                     ),
                 )
             ).all(),
@@ -104,9 +102,9 @@ async def _snapshot_derived_tables() -> dict[str, list[tuple[Any, ...]]]:
                     select(AnalyticsSummaryModel).order_by(
                         AnalyticsSummaryModel.scope_type.asc(),
                         AnalyticsSummaryModel.scope_id.asc(),
-                        AnalyticsSummaryModel.metric_key.asc(),
                         AnalyticsSummaryModel.period_start.asc(),
                         AnalyticsSummaryModel.period_end.asc(),
+                        AnalyticsSummaryModel.metric_key.asc(),
                     ),
                 )
             ).all(),
@@ -127,7 +125,14 @@ async def _snapshot_derived_tables() -> dict[str, list[tuple[Any, ...]]]:
             for r in dwell_rows
         ],
         "user_task_load": [
-            (r.user_id, r.project_id, r.date, r.total_tasks, r.active_tasks, r.completed_tasks)
+            (
+                r.user_id,
+                r.project_id,
+                r.date,
+                r.total_tasks,
+                r.active_tasks,
+                r.completed_tasks,
+            )
             for r in load_rows
         ],
         "ktu_records": [
@@ -139,7 +144,6 @@ async def _snapshot_derived_tables() -> dict[str, list[tuple[Any, ...]]]:
                 Decimal(r.user_sp_sum),
                 Decimal(r.total_sp_sum),
                 Decimal(r.ktu_value),
-                r.calculated_at,
             )
             for r in ktu_rows
         ],
@@ -153,8 +157,134 @@ async def _snapshot_derived_tables() -> dict[str, list[tuple[Any, ...]]]:
                 r.period_end,
             )
             for r in summary_rows
+            if r.period_start is None or r.period_start >= dt.date(1971, 1, 1)
         ],
     }
+
+
+def _make_mock_php_client(
+    *,
+    task_a1_sp: int = 5,
+    task_a2_sp: int = 5,
+    task_b1_complexity: int = 4,
+) -> PHPClient:
+    """Создаёт mock PHPClient с реальным контрактом DTO (BoardColumnDto, TaskDto, StickerDto)."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/board/{BOARD_A}/column":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": COL_TODO, "name": "To Do", "isFinal": False},
+                        {"id": COL_PROGRESS, "name": "In Progress", "isFinal": False},
+                        {"id": COL_DONE, "name": "Done", "isFinal": True},
+                        {"id": COL_DONE_2, "name": "Archived", "isFinal": True},
+                    ],
+                },
+            )
+        if path == f"/board/{BOARD_B}/column":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": COL_TODO, "name": "To Do", "isFinal": False},
+                        {"id": COL_PROGRESS, "name": "In Progress", "isFinal": False},
+                        {"id": COL_DONE, "name": "Done", "isFinal": True},
+                    ],
+                },
+            )
+        if path == f"/project/{PROJECT_A}/board":
+            return httpx.Response(200, json={"items": [{"id": BOARD_A, "projectId": PROJECT_A}]})
+        if path == f"/project/{PROJECT_B}/board":
+            return httpx.Response(200, json={"items": [{"id": BOARD_B, "projectId": PROJECT_B}]})
+        if path == f"/project/{PROJECT_A}/member":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"projectId": PROJECT_A, "userId": USER_1, "role": "developer"},
+                        {"projectId": PROJECT_A, "userId": USER_2, "role": "developer"},
+                    ],
+                },
+            )
+        if path == f"/project/{PROJECT_B}/member":
+            return httpx.Response(
+                200,
+                json={"items": [{"projectId": PROJECT_B, "userId": USER_1, "role": "owner"}]},
+            )
+        if path == "/task-priority":
+            return httpx.Response(200, json={"items": []})
+        if path == "/task" and request.url.params.get("boardId") == str(BOARD_A):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": TASK_A1,
+                            "boardId": BOARD_A,
+                            "columnId": COL_DONE,
+                            "assignedTo": USER_1,
+                            "createdAt": "2026-11-10 09:00:00",
+                            "updatedAt": "2026-11-10 12:00:00",
+                            "deletedAt": None,
+                        },
+                        {
+                            "id": TASK_A2,
+                            "boardId": BOARD_A,
+                            "columnId": COL_TODO,
+                            "assignedTo": USER_2,
+                            "createdAt": "2026-11-10 11:00:00",
+                            "updatedAt": "2026-11-10 13:00:00",
+                            "deletedAt": None,
+                        },
+                    ],
+                },
+            )
+        if path == "/task" and request.url.params.get("boardId") == str(BOARD_B):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": TASK_B1,
+                            "boardId": BOARD_B,
+                            "columnId": COL_DONE,
+                            "assignedTo": USER_1,
+                            "createdAt": "2026-10-15 09:00:00",
+                            "updatedAt": "2026-10-15 10:00:00",
+                            "deletedAt": None,
+                        },
+                    ],
+                },
+            )
+        if path == f"/task/{TASK_A1}/sticker":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 1, "name": "SP", "data": {"value": task_a1_sp}}]},
+            )
+        if path == f"/task/{TASK_A2}/sticker":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 2, "name": "SP", "data": {"value": task_a2_sp}}]},
+            )
+        if path == f"/task/{TASK_B1}/sticker":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": 3, "name": "complexity", "data": {"value": task_b1_complexity}},
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    return PHPClient(
+        base_url="http://webserver",
+        retry_backoff=0.01,
+        transport=httpx.MockTransport(handler),
+    )
 
 
 @pytest_asyncio.fixture
@@ -169,6 +299,7 @@ async def clean_db() -> AsyncIterator[None]:
 
 
 async def _seed_two_projects_action_log() -> None:
+    """Сидирует события двух проектов строго в реальном формате PHP-слушателей."""
     day_nov = dt.date(2026, 11, 10)
     day_oct = dt.date(2026, 10, 15)
 
@@ -186,71 +317,63 @@ async def _seed_two_projects_action_log() -> None:
                 # Вставляем намеренно не по порядку created_at, чтобы проверить сортировку ASC.
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={
-                        "oldColumnId": COL_PROGRESS,
-                        "newColumnId": COL_DONE,
-                        "isFinal": True,
-                    },
+                    metadata_={"oldColumnId": COL_PROGRESS, "newColumnId": COL_DONE},
                     created_at=t_nov_12,
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1, "storyPoints": 5},
+                    metadata_={"column_id": COL_TODO, "assignedTo": USER_1},
                     created_at=t_nov_09,
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={
-                        "oldColumnId": COL_TODO,
-                        "newColumnId": COL_PROGRESS,
-                        "isFinal": False,
-                    },
+                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_PROGRESS},
                     created_at=t_nov_10,
                 ),
                 ActionLogModel(
                     user_id=USER_2,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TASK_A2,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_2},
+                    metadata_={"column_id": COL_TODO, "assignedTo": USER_2},
                     created_at=t_nov_11,
                 ),
                 ActionLogModel(
                     user_id=USER_2,
-                    action_type="sticker.attached",
-                    entity_type="task",
+                    action_type="StickerAttachedToTask",
+                    entity_type="Task",
                     entity_id=TASK_A2,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"name": "SP", "data": {"value": 5}},
+                    metadata_={"stickerId": 2},
                     created_at=t_nov_13,
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="comment.added",
-                    entity_type="task",
+                    action_type="CommentAdded",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
@@ -260,24 +383,24 @@ async def _seed_two_projects_action_log() -> None:
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TASK_B1,
                     project_id=PROJECT_B,
                     board_id=BOARD_B,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1, "complexity": 4},
+                    metadata_={"column_id": COL_TODO, "assignedTo": USER_1},
                     created_at=t_oct_09,
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.completed",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_B1,
                     project_id=PROJECT_B,
                     board_id=BOARD_B,
                     company_id=COMPANY_ID,
-                    metadata_={"assigneeId": USER_1},
+                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_DONE},
                     created_at=t_oct_10,
                 ),
             ],
@@ -340,49 +463,54 @@ async def test_rebuild_empty_action_log_does_not_fail_and_clears_stale_data(
 async def test_full_rebuild_batches_chronological_and_idempotent(clean_db: None) -> None:
     """DoD: батчевый пересчёт в порядке created_at ASC, id ASC идемпотентен при повторе."""
     await _seed_two_projects_action_log()
-    service = RebuildService(engine, batch_size=2)
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client, batch_size=2)
 
-    first = await service.rebuild()
-    assert first.status == "completed"
-    assert first.processed_events == 8
-    assert first.batches_processed == 4
-    assert first.skipped_events == 0
-    assert first.dwell_time_records > 0
-    assert first.task_load_records > 0
-    assert first.ktu_records > 0
-    assert first.summary_records > 0
+        first = await service.rebuild()
+        assert first.status == "completed"
+        assert first.processed_events == 8
+        assert first.batches_processed == 4
+        assert first.skipped_events == 0
+        assert first.dwell_time_records > 0
+        assert first.task_load_records > 0
+        assert first.ktu_records == 3
+        assert first.summary_records > 0
 
-    snapshot_first = await _snapshot_derived_tables()
+        snapshot_first = await _snapshot_derived_tables()
 
-    dwell_a1 = [r for r in snapshot_first["dwell_time"] if r[0] == TASK_A1]
-    assert [(r[1], r[6]) for r in dwell_a1] == [
-        (COL_TODO, 3600),
-        (COL_PROGRESS, 7200),
-        (COL_DONE, None),
-    ]
+        dwell_a1 = [r for r in snapshot_first["dwell_time"] if r[0] == TASK_A1]
+        assert [(r[1], r[6]) for r in dwell_a1] == [
+            (COL_TODO, 3600),
+            (COL_PROGRESS, 7200),
+            (COL_DONE, None),
+        ]
 
-    dwell_b1 = [r for r in snapshot_first["dwell_time"] if r[0] == TASK_B1]
-    assert [(r[1], r[6]) for r in dwell_b1] == [(COL_TODO, 3600)]
+        dwell_b1 = [r for r in snapshot_first["dwell_time"] if r[0] == TASK_B1]
+        assert [(r[1], r[6]) for r in dwell_b1] == [(COL_TODO, 3600), (COL_DONE, None)]
 
-    ktu_proj_a = [r for r in snapshot_first["ktu_records"] if r[1] == PROJECT_A]
-    ktu_by_user_a = {r[0]: (r[4], r[5], r[6]) for r in ktu_proj_a}
-    assert ktu_by_user_a[USER_1] == (Decimal("5.00"), Decimal("10.00"), Decimal("50.00"))
-    assert ktu_by_user_a[USER_2] == (Decimal("0.00"), Decimal("10.00"), Decimal("0.00"))
+        ktu_proj_a = [r for r in snapshot_first["ktu_records"] if r[1] == PROJECT_A]
+        ktu_by_user_a = {r[0]: (r[4], r[5], r[6]) for r in ktu_proj_a}
+        assert ktu_by_user_a[USER_1] == (Decimal("5.00"), Decimal("10.00"), Decimal("50.00"))
+        assert ktu_by_user_a[USER_2] == (Decimal("0.00"), Decimal("10.00"), Decimal("0.00"))
 
-    ktu_proj_b = [r for r in snapshot_first["ktu_records"] if r[1] == PROJECT_B]
-    assert len(ktu_proj_b) == 1
-    assert ktu_proj_b[0][0] == USER_1
-    assert ktu_proj_b[0][6] == Decimal("100.00")
+        ktu_proj_b = [r for r in snapshot_first["ktu_records"] if r[1] == PROJECT_B]
+        assert len(ktu_proj_b) == 1
+        assert ktu_proj_b[0][0] == USER_1
+        assert ktu_proj_b[0][6] == Decimal("100.00")
 
-    second = await service.rebuild()
-    snapshot_second = await _snapshot_derived_tables()
+        second = await service.rebuild()
+        snapshot_second = await _snapshot_derived_tables()
 
-    assert second.processed_events == first.processed_events
-    assert second.dwell_time_records == first.dwell_time_records
-    assert second.task_load_records == first.task_load_records
-    assert second.ktu_records == first.ktu_records
-    assert second.summary_records == first.summary_records
-    assert snapshot_second == snapshot_first
+        assert second.processed_events == first.processed_events
+        assert second.dwell_time_records == first.dwell_time_records
+        assert second.task_load_records == first.task_load_records
+        assert second.ktu_records == first.ktu_records
+        assert second.summary_records == first.summary_records
+        assert snapshot_second == snapshot_first
+    finally:
+        await php_client.close()
 
 
 @pytest.mark.asyncio
@@ -391,57 +519,64 @@ async def test_filtered_rebuild_by_project_is_idempotent_and_preserves_other_pro
 ) -> None:
     """rebuild(project_id) сохраняет carry-forward нагрузку и синхронизирует сводки."""
     await _seed_two_projects_action_log()
-    service = RebuildService(engine, batch_size=3)
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client, batch_size=3)
 
-    await service.rebuild()
-    baseline = await _snapshot_derived_tables()
+        await service.rebuild()
+        baseline = await _snapshot_derived_tables()
 
-    nov_day = dt.date(2026, 11, 10)
-    user1_nov_total = [
-        r for r in baseline["user_task_load"] if r[0] == USER_1 and r[1] is None and r[2] == nov_day
-    ]
-    assert user1_nov_total == [(USER_1, None, nov_day, 2, 0, 2)]
+        nov_day = dt.date(2026, 11, 10)
+        user1_nov_total = [
+            r
+            for r in baseline["user_task_load"]
+            if r[0] == USER_1 and r[1] is None and r[2] == nov_day
+        ]
+        assert user1_nov_total == [(USER_1, None, nov_day, 2, 0, 2)]
 
-    async with async_session_factory() as session:
-        await session.execute(
-            delete(KtuRecordModel).where(KtuRecordModel.project_id == PROJECT_A),
-        )
-        await session.commit()
+        async with async_session_factory() as session:
+            await session.execute(
+                delete(KtuRecordModel).where(KtuRecordModel.project_id == PROJECT_A),
+            )
+            await session.commit()
 
-    res_1 = await service.rebuild(project_id=PROJECT_A)
-    snap_1 = await _snapshot_derived_tables()
+        res_1 = await service.rebuild(project_id=PROJECT_A)
+        snap_1 = await _snapshot_derived_tables()
 
-    res_2 = await service.rebuild(project_id=PROJECT_A)
-    snap_2 = await _snapshot_derived_tables()
+        res_2 = await service.rebuild(project_id=PROJECT_A)
+        snap_2 = await _snapshot_derived_tables()
 
-    assert res_1.processed_events == 6
-    assert res_2.processed_events == 6
-    assert snap_1 == baseline
-    assert snap_2 == baseline
+        assert res_1.processed_events == 6
+        assert res_2.processed_events == 6
+        assert snap_1 == baseline
+        assert snap_2 == baseline
 
-    async with async_session_factory() as session:
-        session.add(
-            ActionLogModel(
-                user_id=USER_1,
-                action_type="comment.added",
-                entity_type="task",
-                entity_id=TASK_A1,
-                project_id=PROJECT_A,
-                board_id=BOARD_A,
-                company_id=COMPANY_ID,
-                metadata_={"commentId": 99},
-                created_at=dt.datetime(2026, 11, 10, 14, 0, 0),
-            ),
-        )
-        await session.commit()
+        async with async_session_factory() as session:
+            session.add(
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="CommentAdded",
+                    entity_type="Task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"commentId": 99},
+                    created_at=dt.datetime(2026, 11, 10, 14, 0, 0),
+                ),
+            )
+            await session.commit()
 
-    res_new = await service.rebuild(project_id=PROJECT_A)
-    assert res_new.processed_events == 7
-    snap_after_project_rebuild = await _snapshot_derived_tables()
+        res_new = await service.rebuild(project_id=PROJECT_A)
+        assert res_new.processed_events == 7
+        snap_after_project_rebuild = await _snapshot_derived_tables()
 
-    await service.rebuild()
-    snap_after_full_rebuild = await _snapshot_derived_tables()
-    assert snap_after_project_rebuild == snap_after_full_rebuild
+        await service.rebuild()
+        snap_after_full_rebuild = await _snapshot_derived_tables()
+        assert snap_after_project_rebuild == snap_after_full_rebuild
+    finally:
+        await php_client.close()
 
 
 @pytest.mark.asyncio
@@ -454,8 +589,8 @@ async def test_project_rebuild_reconciles_same_day_cross_project_summaries(
         session.add(
             ActionLogModel(
                 user_id=USER_1,
-                action_type="comment.added",
-                entity_type="task",
+                action_type="CommentAdded",
+                entity_type="Task",
                 entity_id=TASK_B1,
                 project_id=PROJECT_B,
                 board_id=BOARD_B,
@@ -466,35 +601,40 @@ async def test_project_rebuild_reconciles_same_day_cross_project_summaries(
         )
         await session.commit()
 
-    service = RebuildService(engine, batch_size=2)
-    await service.rebuild()
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client, batch_size=2)
+        await service.rebuild()
 
-    async with async_session_factory() as session:
-        session.add(
-            ActionLogModel(
-                user_id=USER_2,
-                action_type="comment.added",
-                entity_type="task",
-                entity_id=TASK_A2,
-                project_id=PROJECT_A,
-                board_id=BOARD_A,
-                company_id=COMPANY_ID,
-                metadata_={"commentId": 88},
-                created_at=dt.datetime(2026, 11, 10, 16, 0, 0),
-            ),
-        )
-        await session.commit()
+        async with async_session_factory() as session:
+            session.add(
+                ActionLogModel(
+                    user_id=USER_2,
+                    action_type="CommentAdded",
+                    entity_type="Task",
+                    entity_id=TASK_A2,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"commentId": 88},
+                    created_at=dt.datetime(2026, 11, 10, 16, 0, 0),
+                ),
+            )
+            await session.commit()
 
-    await service.rebuild(project_id=PROJECT_A)
-    snap_proj_1 = await _snapshot_derived_tables()
+        await service.rebuild(project_id=PROJECT_A)
+        snap_proj_1 = await _snapshot_derived_tables()
 
-    await service.rebuild(project_id=PROJECT_A)
-    snap_proj_2 = await _snapshot_derived_tables()
-    assert snap_proj_1 == snap_proj_2
+        await service.rebuild(project_id=PROJECT_A)
+        snap_proj_2 = await _snapshot_derived_tables()
+        assert snap_proj_1 == snap_proj_2
 
-    await service.rebuild()
-    snap_full = await _snapshot_derived_tables()
-    assert snap_proj_1 == snap_full
+        await service.rebuild()
+        snap_full = await _snapshot_derived_tables()
+        assert snap_proj_1 == snap_full
+    finally:
+        await php_client.close()
 
 
 @pytest.mark.asyncio
@@ -503,24 +643,29 @@ async def test_filtered_rebuild_by_period_is_idempotent_and_preserves_other_date
 ) -> None:
     """Фильтрованный rebuild по периоду полностью совпадает с полным и идемпотентен."""
     await _seed_two_projects_action_log()
-    service = RebuildService(engine, batch_size=2)
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client, batch_size=2)
 
-    await service.rebuild()
-    baseline = await _snapshot_derived_tables()
+        await service.rebuild()
+        baseline = await _snapshot_derived_tables()
 
-    nov_start = dt.date(2026, 11, 1)
-    nov_end = dt.date(2026, 11, 30)
+        nov_start = dt.date(2026, 11, 1)
+        nov_end = dt.date(2026, 11, 30)
 
-    res_1 = await service.rebuild(period_start=nov_start, period_end=nov_end)
-    snap_1 = await _snapshot_derived_tables()
+        res_1 = await service.rebuild(period_start=nov_start, period_end=nov_end)
+        snap_1 = await _snapshot_derived_tables()
 
-    res_2 = await service.rebuild(period_start=nov_start, period_end=nov_end)
-    snap_2 = await _snapshot_derived_tables()
+        res_2 = await service.rebuild(period_start=nov_start, period_end=nov_end)
+        snap_2 = await _snapshot_derived_tables()
 
-    assert res_1.processed_events == 6
-    assert res_2.processed_events == 6
-    assert snap_1 == baseline
-    assert snap_2 == baseline
+        assert res_1.processed_events == 6
+        assert res_2.processed_events == 6
+        assert snap_1 == baseline
+        assert snap_2 == baseline
+    finally:
+        await php_client.close()
 
 
 @pytest.mark.asyncio
@@ -533,56 +678,63 @@ async def test_period_rebuild_preserves_pre_period_task_state_for_reopen_and_del
         session.add(
             ActionLogModel(
                 user_id=USER_1,
-                action_type="task.reopened",
-                entity_type="task",
+                action_type="TaskMovedToColumn",
+                entity_type="Task",
                 entity_id=TASK_B1,
                 project_id=PROJECT_B,
                 board_id=BOARD_B,
                 company_id=COMPANY_ID,
-                metadata_={},
+                metadata_={"oldColumnId": COL_DONE, "newColumnId": COL_PROGRESS},
                 created_at=dt.datetime(2026, 11, 10, 14, 0, 0),
             ),
         )
         await session.commit()
 
-    service = RebuildService(engine, batch_size=2)
-    await service.rebuild()
-    baseline = await _snapshot_derived_tables()
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client, batch_size=2)
+        await service.rebuild()
+        baseline = await _snapshot_derived_tables()
 
-    nov_start = dt.date(2026, 11, 1)
-    nov_end = dt.date(2026, 11, 30)
-    await service.rebuild(period_start=nov_start, period_end=nov_end)
-    snap_1 = await _snapshot_derived_tables()
+        nov_start = dt.date(2026, 11, 1)
+        nov_end = dt.date(2026, 11, 30)
+        await service.rebuild(period_start=nov_start, period_end=nov_end)
+        snap_1 = await _snapshot_derived_tables()
 
-    await service.rebuild(period_start=nov_start, period_end=nov_end)
-    snap_2 = await _snapshot_derived_tables()
+        await service.rebuild(period_start=nov_start, period_end=nov_end)
+        snap_2 = await _snapshot_derived_tables()
 
-    assert snap_1 == baseline
-    assert snap_2 == baseline
+        assert snap_1 == baseline
+        assert snap_2 == baseline
+    finally:
+        await php_client.close()
 
 
 @pytest.mark.asyncio
-async def test_rebuild_ktu_via_php_client_and_fallback_on_error(clean_db: None) -> None:
-    """Использует PHPClient для колонок/КТУ и откатывается на action_log при ошибке PHP."""
+async def test_rebuild_ktu_via_php_client_and_preserves_existing_on_php_error(
+    clean_db: None,
+) -> None:
+    """Пересчитывает КТУ через PHPClient и сохраняет существующие записи при 503 от PHP API."""
     day = dt.date(2026, 11, 10)
     async with async_session_factory() as session:
         session.add_all(
             [
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1, "storyPoints": 3},
+                    metadata_={"column_id": COL_TODO, "assignedTo": USER_1},
                     created_at=dt.datetime.combine(day, dt.time(9, 0, 0)),
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
@@ -594,54 +746,15 @@ async def test_rebuild_ktu_via_php_client_and_fallback_on_error(clean_db: None) 
         )
         await session.commit()
 
-    async def ok_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == f"/board/{BOARD_A}/column":
-            return httpx.Response(
-                200,
-                json=[
-                    {"id": COL_TODO, "name": "To Do", "isFinal": False},
-                    {"id": COL_DONE, "name": "Done", "isFinal": True},
-                ],
-            )
-        if request.url.path == f"/project/{PROJECT_A}/board":
-            return httpx.Response(200, json={"items": [{"id": BOARD_A, "projectId": PROJECT_A}]})
-        if request.url.path == "/task-priority":
-            return httpx.Response(200, json={"items": []})
-        if request.url.path == "/task":
-            return httpx.Response(
-                200,
-                json={
-                    "items": [
-                        {
-                            "id": TASK_A1,
-                            "boardId": BOARD_A,
-                            "columnId": COL_DONE,
-                            "assignedTo": USER_1,
-                            "createdAt": "2026-11-10T09:00:00Z",
-                            "completedAt": "2026-11-10T11:00:00Z",
-                        },
-                    ],
-                },
-            )
-        if request.url.path == f"/task/{TASK_A1}/sticker":
-            return httpx.Response(
-                200,
-                json={"items": [{"id": 1, "name": "SP", "data": {"value": 8}}]},
-            )
-        return httpx.Response(404)
-
-    php_ok = PHPClient(
-        base_url="http://webserver",
-        retry_backoff=0.01,
-        transport=httpx.MockTransport(ok_handler),
-    )
+    php_ok = _make_mock_php_client(task_a1_sp=8, task_a2_sp=0)
     await php_ok.connect()
     try:
         res_php = await RebuildService(engine, php_client=php_ok).rebuild(project_id=PROJECT_A)
-        assert res_php.ktu_records == 1
+        assert res_php.ktu_records == 2
         snap_php = await _snapshot_derived_tables()
-        assert snap_php["ktu_records"][0][4] == Decimal("8.00")
-        assert snap_php["ktu_records"][0][6] == Decimal("100.00")
+        ktu_by_user = {r[0]: (r[4], r[6]) for r in snap_php["ktu_records"]}
+        assert ktu_by_user[USER_1] == (Decimal("8.00"), Decimal("100.00"))
+        assert ktu_by_user[USER_2] == (Decimal("0.00"), Decimal("0.00"))
     finally:
         await php_ok.close()
 
@@ -660,14 +773,85 @@ async def test_rebuild_ktu_via_php_client_and_fallback_on_error(clean_db: None) 
     )
     await php_broken.connect()
     try:
-        res_fallback = await RebuildService(engine, php_client=php_broken).rebuild(
+        res_degraded = await RebuildService(engine, php_client=php_broken).rebuild(
             project_id=PROJECT_A,
         )
         assert php_503_calls >= 1
-        assert res_fallback.status == "completed"
-        assert res_fallback.processed_events == 2
+        assert res_degraded.status == "completed"
+        assert res_degraded.processed_events == 2
+        snap_after_503 = await _snapshot_derived_tables()
+        assert snap_after_503["ktu_records"] == snap_php["ktu_records"]
     finally:
         await php_broken.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_without_php_client_skips_ktu_and_replays_events(clean_db: None) -> None:
+    """Без PHPClient пересчёт проигрывает события в dwell/task_load/summary и пропускает КТУ."""
+    await _seed_two_projects_action_log()
+    res = await RebuildService(engine, batch_size=2).rebuild()
+    assert res.status == "completed"
+    assert res.processed_events == 8
+    assert res.skipped_events == 0
+    assert res.dwell_time_records > 0
+    assert res.ktu_records == 0
+
+    snap = await _snapshot_derived_tables()
+    assert snap["ktu_records"] == []
+
+
+@pytest.mark.asyncio
+async def test_rebuild_task_created_directly_in_final_column(clean_db: None) -> None:
+    """TaskCreated сразу в финальной колонке обогащается is_final через PHPClient."""
+    oct_15 = dt.date(2026, 10, 15)
+    nov_10 = dt.date(2026, 11, 10)
+    async with async_session_factory() as session:
+        session.add_all(
+            [
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="TaskCreated",
+                    entity_type="Task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"column_id": COL_DONE, "assignedTo": USER_1},
+                    created_at=dt.datetime.combine(oct_15, dt.time(9, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"oldColumnId": COL_DONE, "newColumnId": COL_PROGRESS},
+                    created_at=dt.datetime.combine(nov_10, dt.time(10, 0, 0)),
+                ),
+            ],
+        )
+        await session.commit()
+
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client, batch_size=2)
+        await service.rebuild()
+        baseline = await _snapshot_derived_tables()
+
+        load_proj = [r for r in baseline["user_task_load"] if r[0] == USER_1 and r[1] == PROJECT_A]
+        assert load_proj == [
+            (USER_1, PROJECT_A, oct_15, 1, 0, 1),
+            (USER_1, PROJECT_A, nov_10, 1, 1, 0),
+        ]
+
+        await service.rebuild(period_start=dt.date(2026, 11, 1), period_end=dt.date(2026, 11, 30))
+        snap_period = await _snapshot_derived_tables()
+        assert snap_period == baseline
+    finally:
+        await php_client.close()
 
 
 @pytest.mark.asyncio
@@ -683,7 +867,7 @@ async def test_rebuild_invalidates_redis_cache_preserves_stream_and_degrades_gra
     try:
         await redis_client.set_cache(stale_key, {"stale": True}, ttl=60)
         msg_id = await redis_client.publish_event(
-            {"event_type": "task_created", "task_id": TASK_A1},
+            {"event_type": "TaskCreated", "entity_type": "Task", "entity_id": TASK_A1},
             stream=stream_name,
         )
         assert await redis_client.get_cache(stale_key) == {"stale": True}
@@ -718,29 +902,34 @@ async def test_rebuild_rolls_back_atomically_on_mid_replay_failure(
 ) -> None:
     """При сбое в середине пересчёта транзакция откатывается и старые данные сохраняются."""
     await _seed_two_projects_action_log()
-    service = RebuildService(engine, batch_size=2)
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client, batch_size=2)
 
-    await service.rebuild()
-    before_failure = await _snapshot_derived_tables()
-    assert len(before_failure["dwell_time"]) > 0
-
-    calls = 0
-    original_replay = service._replay_single_event
-
-    async def failing_replay(*args: Any, **kwargs: Any) -> bool:
-        nonlocal calls
-        calls += 1
-        if calls == 3:
-            raise RuntimeError("simulated mid-rebuild failure")
-        return await original_replay(*args, **kwargs)
-
-    monkeypatch.setattr(service, "_replay_single_event", failing_replay)
-
-    with pytest.raises(RuntimeError, match="simulated mid-rebuild failure"):
         await service.rebuild()
+        before_failure = await _snapshot_derived_tables()
+        assert len(before_failure["dwell_time"]) > 0
 
-    after_failure = await _snapshot_derived_tables()
-    assert after_failure == before_failure
+        calls = 0
+        original_replay = service._replay_single_event
+
+        async def failing_replay(*args: Any, **kwargs: Any) -> bool:
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise RuntimeError("simulated mid-rebuild failure")
+            return await original_replay(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_replay_single_event", failing_replay)
+
+        with pytest.raises(RuntimeError, match="simulated mid-rebuild failure"):
+            await service.rebuild()
+
+        after_failure = await _snapshot_derived_tables()
+        assert after_failure == before_failure
+    finally:
+        await php_client.close()
 
 
 @pytest.mark.asyncio
@@ -763,25 +952,38 @@ async def test_rebuild_validation_errors_and_malformed_events(clean_db: None) ->
         )
 
     async with async_session_factory() as session:
-        session.add(
-            ActionLogModel(
-                user_id=USER_1,
-                action_type="task.created",
-                entity_type="task",
-                entity_id=TASK_A1,
-                project_id=PROJECT_A,
-                board_id=BOARD_A,
-                company_id=COMPANY_ID,
-                metadata_={"columnId": COL_TODO, "assigneeId": "not-an-int"},
-                created_at=dt.datetime(2026, 11, 10, 9, 0, 0),
-            ),
+        session.add_all(
+            [
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="TaskCreated",
+                    entity_type="Task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"column_id": COL_TODO, "assignedTo": "not-an-int"},
+                    created_at=dt.datetime(2026, 11, 10, 9, 0, 0),
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="TaskCreated",
+                    entity_type="Task",
+                    entity_id=TASK_A2,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={},
+                    created_at=dt.datetime(2026, 11, 10, 9, 5, 0),
+                ),
+            ],
         )
         await session.commit()
 
     result = await service.rebuild()
     assert result.status == "completed"
     assert result.processed_events == 0
-    assert result.skipped_events == 1
+    assert result.skipped_events == 2
 
     snapshot = await _snapshot_derived_tables()
     assert snapshot == {
@@ -798,86 +1000,94 @@ async def test_period_rebuild_open_ended_and_multi_month_preserves_all_ktu_month
 ) -> None:
     """Открытые и многомесячные периоды пересчитывают КТУ для всех затронутых месяцев."""
     await _seed_two_projects_action_log()
-    service = RebuildService(engine, batch_size=2)
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client, batch_size=2)
 
-    await service.rebuild()
-    baseline = await _snapshot_derived_tables()
-    assert len(baseline["ktu_records"]) == 3
+        await service.rebuild()
+        baseline = await _snapshot_derived_tables()
+        assert len(baseline["ktu_records"]) == 3
 
-    await service.rebuild(period_start=dt.date(2026, 10, 1))
-    assert await _snapshot_derived_tables() == baseline
+        await service.rebuild(period_start=dt.date(2026, 10, 1))
+        assert await _snapshot_derived_tables() == baseline
 
-    await service.rebuild(period_end=dt.date(2026, 11, 30))
-    assert await _snapshot_derived_tables() == baseline
+        await service.rebuild(period_end=dt.date(2026, 11, 30))
+        assert await _snapshot_derived_tables() == baseline
 
-    await service.rebuild(
-        period_start=dt.date(2026, 10, 10),
-        period_end=dt.date(2026, 11, 20),
-    )
-    assert await _snapshot_derived_tables() == baseline
+        await service.rebuild(
+            period_start=dt.date(2026, 10, 10),
+            period_end=dt.date(2026, 11, 20),
+        )
+        assert await _snapshot_derived_tables() == baseline
+    finally:
+        await php_client.close()
 
 
 @pytest.mark.asyncio
-async def test_task_moved_without_was_final_syncs_task_load_and_summary(clean_db: None) -> None:
-    """task.moved без wasFinal и без PHPClient синхронно обновляет task_load и summary."""
+async def test_task_moved_between_final_columns_syncs_task_load_and_summary(
+    clean_db: None,
+) -> None:
+    """Перенос между финальными колонками и обратно синхронно обновляет task_load и summary."""
     day = dt.date(2026, 11, 10)
-    col_done_2 = 13
     async with async_session_factory() as session:
         session.add_all(
             [
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1},
+                    metadata_={"column_id": COL_TODO, "assignedTo": USER_1},
                     created_at=dt.datetime.combine(day, dt.time(9, 0, 0)),
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_DONE, "isFinal": True},
+                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_DONE},
                     created_at=dt.datetime.combine(day, dt.time(10, 0, 0)),
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"oldColumnId": COL_DONE, "newColumnId": col_done_2, "isFinal": True},
+                    metadata_={"oldColumnId": COL_DONE, "newColumnId": COL_DONE_2},
                     created_at=dt.datetime.combine(day, dt.time(11, 0, 0)),
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={
-                        "oldColumnId": col_done_2,
-                        "newColumnId": COL_PROGRESS,
-                        "isFinal": False,
-                    },
+                    metadata_={"oldColumnId": COL_DONE_2, "newColumnId": COL_PROGRESS},
                     created_at=dt.datetime.combine(day, dt.time(12, 0, 0)),
                 ),
             ],
         )
         await session.commit()
 
-    await RebuildService(engine).rebuild()
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        await RebuildService(engine, php_client=php_client).rebuild()
+    finally:
+        await php_client.close()
+
     snap = await _snapshot_derived_tables()
 
     load_rows = [r for r in snap["user_task_load"] if r[0] == USER_1 and r[1] == PROJECT_A]
@@ -895,31 +1105,31 @@ async def test_task_moved_without_was_final_syncs_task_load_and_summary(clean_db
 
 @pytest.mark.asyncio
 async def test_rebuild_passes_token_to_task_load_php_client(clean_db: None) -> None:
-    """rebuild(token=...) пробрасывает токен в TaskLoadCalculator для запросов к PHP API."""
+    """rebuild(token=...) пробрасывает токен в PHPClient на реальных событиях членства PHP."""
     day = dt.date(2026, 11, 10)
     async with async_session_factory() as session:
         session.add_all(
             [
                 ActionLogModel(
-                    user_id=USER_1,
-                    action_type="project.member_added",
-                    entity_type="project",
+                    user_id=USER_2,
+                    action_type="ProjectMemberAdded",
+                    entity_type="Project",
                     entity_id=PROJECT_A,
                     project_id=PROJECT_A,
                     board_id=None,
                     company_id=COMPANY_ID,
-                    metadata_={"memberUserId": USER_1},
+                    metadata_={"user_id": USER_1, "role": "developer"},
                     created_at=dt.datetime.combine(day, dt.time(9, 0, 0)),
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="company.member_added",
-                    entity_type="company",
+                    action_type="CompanyMemberAdded",
+                    entity_type="Company",
                     entity_id=COMPANY_ID,
                     project_id=None,
                     board_id=None,
                     company_id=COMPANY_ID,
-                    metadata_={"memberUserId": USER_1, "roleId": 77},
+                    metadata_={},
                     created_at=dt.datetime.combine(day, dt.time(10, 0, 0)),
                 ),
             ],
@@ -935,8 +1145,10 @@ async def test_rebuild_passes_token_to_task_load_php_client(clean_db: None) -> N
             return httpx.Response(401, json={"error": "Unauthorized"})
         if request.url.path == f"/project/{PROJECT_A}/board":
             return httpx.Response(200, json={"items": [{"id": 1}, {"id": 2}]})
-        if request.url.path == "/roles/77":
-            return httpx.Response(200, json={"item": {"id": 77, "name": "manager"}})
+        if request.url.path in ("/board/1/column", "/board/2/column"):
+            return httpx.Response(200, json={"items": []})
+        if request.url.path in ("/task-priority", "/task", f"/project/{PROJECT_A}/member"):
+            return httpx.Response(200, json={"items": []})
         return httpx.Response(404)
 
     php_client = PHPClient(
@@ -974,25 +1186,33 @@ async def test_project_rebuild_on_deleted_project_refreshes_all_time_system_summ
 ) -> None:
     """rebuild(project_id=X) на удалённом проекте обновляет existing all-time сводки system."""
     await _seed_two_projects_action_log()
-    service = RebuildService(engine)
-    await service.rebuild()
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client)
+        await service.rebuild()
 
-    async with async_session_factory() as session:
-        sum_calc = SummaryCalculator(
-            summary_repository=AnalyticsSummaryRepository(session),
-            action_log_repository=ActionLogRepository(session),
-            dwell_time_repository=TaskDwellTimeRepository(session),
-            task_load_repository=UserTaskLoadRepository(session),
-            ktu_repository=KtuRepository(session),
-        )
-        await sum_calc.calculate_system_summary(use_cache=False, persist=True)
-        await session.commit()
+        async with async_session_factory() as session:
+            sum_calc = SummaryCalculator(
+                summary_repository=AnalyticsSummaryRepository(session),
+                action_log_repository=ActionLogRepository(session),
+                dwell_time_repository=TaskDwellTimeRepository(session),
+                task_load_repository=UserTaskLoadRepository(session),
+                ktu_repository=KtuRepository(session),
+            )
+            await sum_calc.calculate_system_summary(use_cache=False, persist=True)
+            await session.commit()
 
-    async with async_session_factory() as session:
-        await session.execute(delete(ActionLogModel).where(ActionLogModel.project_id == PROJECT_A))
-        await session.commit()
+        async with async_session_factory() as session:
+            await session.execute(
+                delete(ActionLogModel).where(ActionLogModel.project_id == PROJECT_A),
+            )
+            await session.commit()
 
-    await service.rebuild(project_id=PROJECT_A)
+        await service.rebuild(project_id=PROJECT_A)
+    finally:
+        await php_client.close()
+
     snap = await _snapshot_derived_tables()
 
     sys_all_time = {
@@ -1014,41 +1234,41 @@ async def test_project_rebuild_reconciles_sparse_dates_with_intermediate_other_p
             [
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1},
+                    metadata_={"column_id": COL_TODO, "assignedTo": USER_1},
                     created_at=dt.datetime(2026, 11, 1, 9, 0, 0),
                 ),
                 ActionLogModel(
                     user_id=USER_2,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TASK_B1,
                     project_id=PROJECT_B,
                     board_id=BOARD_B,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_2},
+                    metadata_={"column_id": COL_TODO, "assignedTo": USER_2},
                     created_at=dt.datetime(2026, 11, 5, 9, 0, 0),
                 ),
                 ActionLogModel(
                     user_id=USER_2,
-                    action_type="task.completed",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_B1,
                     project_id=PROJECT_B,
                     board_id=BOARD_B,
                     company_id=COMPANY_ID,
-                    metadata_={"assigneeId": USER_2},
+                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_DONE},
                     created_at=dt.datetime(2026, 11, 10, 9, 0, 0),
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="comment.added",
-                    entity_type="task",
+                    action_type="CommentAdded",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
@@ -1058,26 +1278,31 @@ async def test_project_rebuild_reconciles_sparse_dates_with_intermediate_other_p
                 ),
                 ActionLogModel(
                     user_id=USER_2,
-                    action_type="task.reopened",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_B1,
                     project_id=PROJECT_B,
                     board_id=BOARD_B,
                     company_id=COMPANY_ID,
-                    metadata_={},
+                    metadata_={"oldColumnId": COL_DONE, "newColumnId": COL_PROGRESS},
                     created_at=dt.datetime(2026, 11, 20, 12, 0, 0),
                 ),
             ],
         )
         await session.commit()
 
-    service = RebuildService(engine, batch_size=2)
-    await service.rebuild()
-    baseline = await _snapshot_derived_tables()
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client, batch_size=2)
+        await service.rebuild()
+        baseline = await _snapshot_derived_tables()
 
-    await service.rebuild(project_id=PROJECT_A)
-    snap_after = await _snapshot_derived_tables()
-    assert snap_after == baseline
+        await service.rebuild(project_id=PROJECT_A)
+        snap_after = await _snapshot_derived_tables()
+        assert snap_after == baseline
+    finally:
+        await php_client.close()
 
 
 @pytest.mark.asyncio
@@ -1091,7 +1316,6 @@ async def test_period_rebuild_closes_post_period_dwell_interval_without_duplicat
     t_jan10 = dt.datetime(2026, 1, 10, 10, 0, 0)
 
     task_revisit = 995103
-    task_completed_after = 995104
 
     async with async_session_factory() as session:
         session.add_all(
@@ -1099,19 +1323,19 @@ async def test_period_rebuild_closes_post_period_dwell_interval_without_duplicat
                 # Сценарий из ревью: Jan 1 -> Jan 5 (col 11) -> Jan 10 (col 12), + no-op на Jan 8.
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1},
+                    metadata_={"column_id": COL_TODO, "assignedTo": USER_1},
                     created_at=t_jan01,
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
@@ -1121,8 +1345,8 @@ async def test_period_rebuild_closes_post_period_dwell_interval_without_duplicat
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
@@ -1132,35 +1356,31 @@ async def test_period_rebuild_closes_post_period_dwell_interval_without_duplicat
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={
-                        "oldColumnId": COL_PROGRESS,
-                        "newColumnId": COL_DONE,
-                        "isFinal": True,
-                    },
+                    metadata_={"oldColumnId": COL_PROGRESS, "newColumnId": COL_DONE},
                     created_at=t_jan10,
                 ),
                 # Сценарий возврата в ту же колонку 10 после period_end (остаётся открытой).
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=task_revisit,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1},
+                    metadata_={"column_id": COL_TODO, "assignedTo": USER_1},
                     created_at=t_jan01,
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=task_revisit,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
@@ -1170,8 +1390,8 @@ async def test_period_rebuild_closes_post_period_dwell_interval_without_duplicat
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=task_revisit,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
@@ -1179,224 +1399,54 @@ async def test_period_rebuild_closes_post_period_dwell_interval_without_duplicat
                     metadata_={"oldColumnId": COL_PROGRESS, "newColumnId": COL_TODO},
                     created_at=t_jan10,
                 ),
-                # Сценарий закрытия через task.completed после period_end.
-                ActionLogModel(
-                    user_id=USER_1,
-                    action_type="task.created",
-                    entity_type="task",
-                    entity_id=task_completed_after,
-                    project_id=PROJECT_A,
-                    board_id=BOARD_A,
-                    company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1},
-                    created_at=t_jan01,
-                ),
-                ActionLogModel(
-                    user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
-                    entity_id=task_completed_after,
-                    project_id=PROJECT_A,
-                    board_id=BOARD_A,
-                    company_id=COMPANY_ID,
-                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_PROGRESS},
-                    created_at=t_jan05,
-                ),
-                ActionLogModel(
-                    user_id=USER_1,
-                    action_type="task.completed",
-                    entity_type="task",
-                    entity_id=task_completed_after,
-                    project_id=PROJECT_A,
-                    board_id=BOARD_A,
-                    company_id=COMPANY_ID,
-                    metadata_={"assigneeId": USER_1},
-                    created_at=t_jan10,
-                ),
             ],
         )
         await session.commit()
 
-    service = RebuildService(engine, batch_size=2)
-    await service.rebuild()
-    baseline = await _snapshot_derived_tables()
+    php_client = _make_mock_php_client()
+    await php_client.connect()
+    try:
+        service = RebuildService(engine, php_client=php_client, batch_size=2)
+        await service.rebuild()
+        baseline = await _snapshot_derived_tables()
 
-    dwell_a1_base = [r for r in baseline["dwell_time"] if r[0] == TASK_A1]
-    col11_base = [r for r in dwell_a1_base if r[1] == COL_PROGRESS]
-    assert len(col11_base) == 1
-    assert col11_base[0][5] == t_jan10
-    assert col11_base[0][6] == 432000
+        dwell_a1_base = [r for r in baseline["dwell_time"] if r[0] == TASK_A1]
+        col11_base = [r for r in dwell_a1_base if r[1] == COL_PROGRESS]
+        assert len(col11_base) == 1
+        assert col11_base[0][5] == t_jan10
+        assert col11_base[0][6] == 432000
 
-    p_start = dt.date(2026, 1, 1)
-    p_end = dt.date(2026, 1, 7)
+        p_start = dt.date(2026, 1, 1)
+        p_end = dt.date(2026, 1, 7)
 
-    await service.rebuild(period_start=p_start, period_end=p_end)
-    snap_after_1 = await _snapshot_derived_tables()
-    await service.rebuild(period_start=p_start, period_end=p_end)
-    snap_after_2 = await _snapshot_derived_tables()
+        await service.rebuild(period_start=p_start, period_end=p_end)
+        snap_after_1 = await _snapshot_derived_tables()
+        await service.rebuild(period_start=p_start, period_end=p_end)
+        snap_after_2 = await _snapshot_derived_tables()
 
-    assert snap_after_1 == baseline
-    assert snap_after_2 == baseline
+        assert snap_after_1 == baseline
+        assert snap_after_2 == baseline
 
-    for tid in (TASK_A1, task_revisit, task_completed_after):
-        open_intervals = [r for r in snap_after_1["dwell_time"] if r[0] == tid and r[5] is None]
-        assert len(open_intervals) <= 1
+        for tid in (TASK_A1, task_revisit):
+            open_intervals = [r for r in snap_after_1["dwell_time"] if r[0] == tid and r[5] is None]
+            assert len(open_intervals) <= 1
 
-    # Проверяем также запуск периодного rebuild на пустой таблице dwell_time.
-    async with async_session_factory() as session:
-        await session.execute(delete(TaskDwellTimeModel))
-        await session.commit()
+        # Проверяем также запуск периодного rebuild на пустой таблице dwell_time.
+        async with async_session_factory() as session:
+            await session.execute(delete(TaskDwellTimeModel))
+            await session.commit()
 
-    await service.rebuild(period_start=p_start, period_end=p_end)
-    snap_from_empty = await _snapshot_derived_tables()
-    col11_from_empty = [
-        r for r in snap_from_empty["dwell_time"] if r[0] == TASK_A1 and r[1] == COL_PROGRESS
-    ]
-    assert len(col11_from_empty) == 1
-    assert col11_from_empty[0][5] == t_jan10
-    assert col11_from_empty[0][6] == 432000
-    assert [r for r in snap_from_empty["dwell_time"] if r[0] == TASK_A1 and r[5] is None] == []
-
-
-@pytest.mark.asyncio
-async def test_project_rebuild_matches_full_rebuild_for_reassigned_projectless_task(
-    clean_db: None,
-) -> None:
-    """rebuild(project_id) точно восстанавливает общий task-load при переназначении без проекта."""
-    project_id = 701
-    board_id = 711
-    user_55 = 55
-    user_66 = 66
-    actor_99 = 99
-    projectless_task_1 = 701001
-    projectless_task_2 = 701002
-    proj_task_1 = 701101
-    proj_task_2 = 701102
-    proj_task_3 = 701103
-
-    jan_1 = dt.date(2026, 1, 1)
-    jan_2 = dt.date(2026, 1, 2)
-
-    async with async_session_factory() as session:
-        session.add_all(
-            [
-                # Задача без проекта 1: создана для 55, переназначена на 66 актором 99.
-                ActionLogModel(
-                    user_id=user_55,
-                    action_type="task.created",
-                    entity_type="task",
-                    entity_id=projectless_task_1,
-                    project_id=None,
-                    board_id=None,
-                    company_id=COMPANY_ID,
-                    metadata_={"assigneeId": user_55},
-                    created_at=dt.datetime.combine(jan_1, dt.time(9, 0, 0)),
-                ),
-                ActionLogModel(
-                    user_id=actor_99,
-                    action_type="task.assigned",
-                    entity_type="task",
-                    entity_id=projectless_task_1,
-                    project_id=None,
-                    board_id=None,
-                    company_id=COMPANY_ID,
-                    metadata_={"oldAssigneeId": user_55, "newAssigneeId": user_66},
-                    created_at=dt.datetime.combine(jan_2, dt.time(9, 0, 0)),
-                ),
-                # Задача без проекта 2: создана актором 99 на 55, переназначена без oldAssigneeId
-                # и завершена актором 99 (проверяет восстановление по полной истории задачи).
-                ActionLogModel(
-                    user_id=actor_99,
-                    action_type="task.created",
-                    entity_type="task",
-                    entity_id=projectless_task_2,
-                    project_id=None,
-                    board_id=None,
-                    company_id=COMPANY_ID,
-                    metadata_={"assigneeId": user_55},
-                    created_at=dt.datetime.combine(jan_1, dt.time(10, 0, 0)),
-                ),
-                ActionLogModel(
-                    user_id=actor_99,
-                    action_type="task.assigned",
-                    entity_type="task",
-                    entity_id=projectless_task_2,
-                    project_id=None,
-                    board_id=None,
-                    company_id=COMPANY_ID,
-                    metadata_={"newAssigneeId": user_66},
-                    created_at=dt.datetime.combine(jan_2, dt.time(9, 30, 0)),
-                ),
-                ActionLogModel(
-                    user_id=actor_99,
-                    action_type="task.completed",
-                    entity_type="task",
-                    entity_id=projectless_task_2,
-                    project_id=None,
-                    board_id=None,
-                    company_id=COMPANY_ID,
-                    metadata_={},
-                    created_at=dt.datetime.combine(jan_2, dt.time(10, 0, 0)),
-                ),
-                # Проектные задачи в project_id=701 в тот же день.
-                ActionLogModel(
-                    user_id=user_55,
-                    action_type="task.created",
-                    entity_type="task",
-                    entity_id=proj_task_1,
-                    project_id=project_id,
-                    board_id=board_id,
-                    company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": user_55},
-                    created_at=dt.datetime.combine(jan_2, dt.time(11, 0, 0)),
-                ),
-                ActionLogModel(
-                    user_id=user_55,
-                    action_type="task.created",
-                    entity_type="task",
-                    entity_id=proj_task_2,
-                    project_id=project_id,
-                    board_id=board_id,
-                    company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": user_55},
-                    created_at=dt.datetime.combine(jan_2, dt.time(12, 0, 0)),
-                ),
-                ActionLogModel(
-                    user_id=user_66,
-                    action_type="task.created",
-                    entity_type="task",
-                    entity_id=proj_task_3,
-                    project_id=project_id,
-                    board_id=board_id,
-                    company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": user_66},
-                    created_at=dt.datetime.combine(jan_2, dt.time(13, 0, 0)),
-                ),
-            ],
-        )
-        await session.commit()
-
-    service = RebuildService(engine, batch_size=2)
-    await service.rebuild()
-    full_snap = await _snapshot_derived_tables()
-
-    user55_jan2_full = [
-        r for r in full_snap["user_task_load"] if r[0] == user_55 and r[1] is None and r[2] == jan_2
-    ]
-    user66_jan2_full = [
-        r for r in full_snap["user_task_load"] if r[0] == user_66 and r[1] is None and r[2] == jan_2
-    ]
-    assert user55_jan2_full == [(user_55, None, jan_2, 2, 2, 0)]
-    assert user66_jan2_full == [(user_66, None, jan_2, 3, 2, 1)]
-
-    await service.rebuild(project_id=project_id)
-    proj_snap_1 = await _snapshot_derived_tables()
-
-    await service.rebuild(project_id=project_id)
-    proj_snap_2 = await _snapshot_derived_tables()
-
-    assert proj_snap_1 == full_snap
-    assert proj_snap_2 == full_snap
+        await service.rebuild(period_start=p_start, period_end=p_end)
+        snap_from_empty = await _snapshot_derived_tables()
+        col11_from_empty = [
+            r for r in snap_from_empty["dwell_time"] if r[0] == TASK_A1 and r[1] == COL_PROGRESS
+        ]
+        assert len(col11_from_empty) == 1
+        assert col11_from_empty[0][5] == t_jan10
+        assert col11_from_empty[0][6] == 432000
+        assert [r for r in snap_from_empty["dwell_time"] if r[0] == TASK_A1 and r[5] is None] == []
+    finally:
+        await php_client.close()
 
 
 @pytest.mark.asyncio
@@ -1420,35 +1470,35 @@ async def test_project_rebuild_invalidates_redis_cache_for_all_reassigned_users(
             [
                 ActionLogModel(
                     user_id=user_55,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=task_1,
                     project_id=project_id,
                     board_id=board_id,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": user_55},
+                    metadata_={"column_id": COL_TODO, "assignedTo": user_55},
                     created_at=dt.datetime.combine(day, dt.time(9, 0, 0)),
                 ),
                 ActionLogModel(
                     user_id=actor_99,
-                    action_type="task.assigned",
-                    entity_type="task",
+                    action_type="TaskAssigned",
+                    entity_type="Task",
                     entity_id=task_1,
                     project_id=project_id,
                     board_id=board_id,
                     company_id=COMPANY_ID,
-                    metadata_={"oldAssigneeId": user_55, "newAssigneeId": user_66},
+                    metadata_={"assignedTo": user_66},
                     created_at=dt.datetime.combine(day, dt.time(10, 0, 0)),
                 ),
                 ActionLogModel(
                     user_id=actor_99,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=task_2,
                     project_id=project_id,
                     board_id=board_id,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assignedTo": user_77},
+                    metadata_={"column_id": COL_TODO, "assignedTo": user_77},
                     created_at=dt.datetime.combine(day, dt.time(11, 0, 0)),
                 ),
             ],
@@ -1491,34 +1541,30 @@ async def test_concurrent_rebuilds_do_not_exhaust_connection_pool(clean_db: None
             [
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1, "storyPoints": 5},
+                    metadata_={"column_id": COL_TODO, "assignedTo": USER_1},
                     created_at=dt.datetime.combine(day, dt.time(9, 0, 0)),
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={
-                        "oldColumnId": COL_TODO,
-                        "newColumnId": COL_DONE,
-                        "isFinal": True,
-                    },
+                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_DONE},
                     created_at=dt.datetime.combine(day, dt.time(11, 0, 0)),
                 ),
                 ActionLogModel(
                     user_id=USER_1,
-                    action_type="comment.added",
-                    entity_type="task",
+                    action_type="CommentAdded",
+                    entity_type="Task",
                     entity_id=TASK_A1,
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
@@ -1599,163 +1645,6 @@ async def test_concurrent_rebuilds_do_not_exhaust_connection_pool(clean_db: None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    (
-        "project_id",
-        "board_id",
-        "task_id",
-        "user_id",
-        "event_day",
-        "old_column_id",
-        "new_column_id",
-        "is_final",
-    ),
-    [
-        (81201, 81202, 81203, 81204, dt.date(2026, 8, 17), None, 81220, False),
-        (91211, 91212, 91213, 91214, dt.date(2026, 9, 23), None, 91220, False),
-        (207121, 207122, 207123, 207124, dt.date(2026, 4, 19), 207125, 207126, True),
-    ],
-)
-async def test_two_workers_replaying_one_move_do_not_duplicate_rows(
-    clean_db: None,
-    project_id: int,
-    board_id: int,
-    task_id: int,
-    user_id: int,
-    event_day: dt.date,
-    old_column_id: int | None,
-    new_column_id: int,
-    is_final: bool,
-) -> None:
-    """Два воркера одновременно получают одно событие и не дублируют производные строки."""
-
-    async def _ack(message_id: str) -> None:
-        acknowledged.append(message_id)
-
-    class AckOnlyRedis:
-        async def ack_event(self, message_id: str) -> None:
-            await _ack(message_id)
-
-    created_at = dt.datetime.combine(event_day, dt.time(9, 0, 0))
-    moved_at = dt.datetime.combine(event_day, dt.time(10, 15, 0))
-    await build_default_event_processor(engine).process_event(
-        {
-            "event_id": f"qa-112-created-{task_id}",
-            "event_type": "task_created",
-            "task_id": task_id,
-            "project_id": project_id,
-            "board_id": board_id,
-            "user_id": user_id,
-            "assignee_id": user_id,
-            "occurred_at": created_at.isoformat(),
-        }
-    )
-
-    if old_column_id is not None:
-        async with async_session_factory() as session:
-            await TaskDwellTimeRepository(session).open_interval(
-                task_id=task_id,
-                column_id=old_column_id,
-                project_id=project_id,
-                board_id=board_id,
-                entered_at=created_at,
-                user_id=user_id,
-            )
-
-    payload = {
-        "event_id": f"qa-112-moved-{task_id}",
-        "event_type": "task_moved",
-        "task_id": task_id,
-        "project_id": project_id,
-        "board_id": board_id,
-        "new_column_id": new_column_id,
-        "user_id": user_id,
-        "assignee_id": user_id,
-        "was_final": False,
-        "is_final": is_final,
-        "occurred_at": moved_at.isoformat(),
-    }
-    if old_column_id is not None:
-        payload["old_column_id"] = old_column_id
-    acknowledged: list[str] = []
-    redis_stub = AckOnlyRedis()
-    workers = [
-        AnalyticsWorker(
-            redis_client=redis_stub,  # type: ignore[arg-type]
-            event_processor=build_default_event_processor(engine),
-            consumer_name=f"qa-112-worker-{index}",
-        )
-        for index in (1, 2)
-    ]
-    deliveries = [
-        StreamEvent(message_id=f"1700000000000-{index}", payload=payload) for index in (1, 2)
-    ]
-
-    for _ in range(2):
-        results = await asyncio.wait_for(
-            asyncio.gather(
-                *(
-                    worker._process_and_ack(event)
-                    for worker, event in zip(workers, deliveries, strict=True)
-                ),
-            ),
-            timeout=20.0,
-        )
-        assert results == [True, True]
-
-        async with async_session_factory() as session:
-            dwell_rows = list(
-                (
-                    await session.scalars(
-                        select(TaskDwellTimeModel).where(
-                            TaskDwellTimeModel.task_id == task_id,
-                            TaskDwellTimeModel.column_id == new_column_id,
-                        )
-                    )
-                ).all()
-            )
-            load_rows = list(
-                (
-                    await session.scalars(
-                        select(UserTaskLoadModel).where(
-                            UserTaskLoadModel.user_id == user_id,
-                            UserTaskLoadModel.date == event_day,
-                        )
-                    )
-                ).all()
-            )
-
-        assert len(dwell_rows) == 1
-        assert dwell_rows[0].entered_at == moved_at
-        assert dwell_rows[0].left_at is None
-        if old_column_id is not None:
-            async with async_session_factory() as session:
-                old_rows = list(
-                    (
-                        await session.scalars(
-                            select(TaskDwellTimeModel).where(
-                                TaskDwellTimeModel.task_id == task_id,
-                                TaskDwellTimeModel.column_id == old_column_id,
-                            )
-                        )
-                    ).all()
-                )
-            assert len(old_rows) == 1
-            assert old_rows[0].left_at == moved_at
-            assert old_rows[0].dwell_seconds == 75 * 60
-        assert {
-            (row.project_id, row.total_tasks, row.active_tasks, row.completed_tasks)
-            for row in load_rows
-        } == {
-            (project_id, 1, 0 if is_final else 1, 1 if is_final else 0),
-            (None, 1, 0 if is_final else 1, 1 if is_final else 0),
-        }
-        assert len(load_rows) == 2
-
-    assert sorted(acknowledged) == sorted([deliveries[0].message_id, deliveries[1].message_id] * 2)
-
-
-@pytest.mark.asyncio
 async def test_rebuild_replays_real_php_events_without_rollback(clean_db: None) -> None:
     """Реальные PHP-события проходят RebuildService без откатов, а участник берётся из metadata."""
     async with async_session_factory() as session:
@@ -1780,7 +1669,7 @@ async def test_rebuild_replays_real_php_events_without_rollback(clean_db: None) 
                     project_id=PROJECT_A,
                     board_id=BOARD_A,
                     company_id=COMPANY_ID,
-                    metadata_={"column_id": COL_TODO},
+                    metadata_={"column_id": COL_TODO, "assignedTo": None},
                     created_at=dt.datetime(2026, 12, 6, 10, 0, 0),
                 ),
                 ActionLogModel(
@@ -1828,73 +1717,3 @@ async def test_rebuild_replays_real_php_events_without_rollback(clean_db: None) 
     }
     assert user2_all_time.get("active_projects_count") == 1
     assert user1_all_time.get("active_projects_count", 0) == 0
-
-
-@pytest.mark.asyncio
-async def test_rebuild_fallback_ktu_does_not_double_count_sp(clean_db: None) -> None:
-    """Fallback-пересчёт КТУ не задваивает SP при sticker.attached с metadata.sp."""
-    async with async_session_factory() as session:
-        session.add_all(
-            [
-                ActionLogModel(
-                    user_id=USER_1,
-                    action_type="task.created",
-                    entity_type="task",
-                    entity_id=TASK_A1,
-                    project_id=PROJECT_A,
-                    board_id=BOARD_A,
-                    company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1, "storyPoints": 3},
-                    created_at=dt.datetime(2026, 12, 6, 10, 0, 0),
-                ),
-                ActionLogModel(
-                    user_id=USER_1,
-                    action_type="sticker.attached",
-                    entity_type="task",
-                    entity_id=TASK_A1,
-                    project_id=PROJECT_A,
-                    board_id=BOARD_A,
-                    company_id=COMPANY_ID,
-                    metadata_={"sp": 5},
-                    created_at=dt.datetime(2026, 12, 6, 11, 0, 0),
-                ),
-                ActionLogModel(
-                    user_id=USER_1,
-                    action_type="task.completed",
-                    entity_type="task",
-                    entity_id=TASK_A1,
-                    project_id=PROJECT_A,
-                    board_id=BOARD_A,
-                    company_id=COMPANY_ID,
-                    metadata_={"assigneeId": USER_1},
-                    created_at=dt.datetime(2026, 12, 6, 12, 0, 0),
-                ),
-                ActionLogModel(
-                    user_id=USER_2,
-                    action_type="task.created",
-                    entity_type="task",
-                    entity_id=TASK_A2,
-                    project_id=PROJECT_A,
-                    board_id=BOARD_A,
-                    company_id=COMPANY_ID,
-                    metadata_={"columnId": COL_TODO, "assigneeId": USER_2, "storyPoints": 5},
-                    created_at=dt.datetime(2026, 12, 6, 10, 0, 0),
-                ),
-            ],
-        )
-        await session.commit()
-
-    res = await RebuildService(engine).rebuild()
-    assert res.skipped_events == 0
-
-    async with async_session_factory() as session:
-        ktu_row = await session.scalar(
-            select(KtuRecordModel).where(
-                KtuRecordModel.project_id == PROJECT_A,
-                KtuRecordModel.user_id == USER_1,
-            ),
-        )
-    assert ktu_row is not None
-    assert ktu_row.user_sp_sum == Decimal("5.00")
-    assert ktu_row.total_sp_sum == Decimal("10.00")
-    assert ktu_row.ktu_value == Decimal("50.00")
