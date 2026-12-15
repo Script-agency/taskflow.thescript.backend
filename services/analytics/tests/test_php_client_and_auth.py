@@ -147,8 +147,7 @@ async def test_get_project_tasks_metadata_fetches_boards_priorities_and_stickers
                 json={
                     "items": [
                         {"id": 1, "name": "SP", "type": "system", "data": {"value": 5}},
-                        {"id": 2, "name": "SP: 3", "type": "user", "data": None},
-                        {"id": 3, "name": "complexity", "type": "user", "data": {"value": 4}},
+                        {"id": 2, "name": "complexity", "type": "user", "data": {"value": 4}},
                     ]
                 },
             )
@@ -157,15 +156,14 @@ async def test_get_project_tasks_metadata_fetches_boards_priorities_and_stickers
                 200,
                 json={
                     "items": [
-                        {"id": 4, "name": "Story Points", "type": "user", "data": {"sp": 2.5}},
-                        {"id": 5, "name": "difficulty: 3", "type": "user", "data": None},
+                        {"id": 3, "name": "difficulty", "type": "user", "data": {"value": 3}},
                     ]
                 },
             )
         if request.url.path == "/task/103/sticker":
             return httpx.Response(
                 200,
-                json={"items": [{"id": 6, "name": "Bug", "type": "system", "data": {"time": 30}}]},
+                json={"items": [{"id": 4, "name": "Bug", "type": "system", "data": {"time": 30}}]},
             )
         return httpx.Response(404, json={"error": "Not found"})
 
@@ -181,24 +179,22 @@ async def test_get_project_tasks_metadata_fetches_boards_priorities_and_stickers
 
     assert [t["id"] for t in tasks] == [101, 102, 103]
 
-    # Task 101: summed SP stickers (5 + 3 = 8) and complexity sticker (4)
     assert tasks[0]["projectId"] == 10
     assert tasks[0]["priorityValue"] == 1
     assert tasks[0]["priorityLabel"] == "High"
-    assert tasks[0]["storyPoints"] == 8
-    assert tasks[0]["complexity"] == 4
-    assert tasks[0]["difficulty"] is None
-    assert len(tasks[0]["stickers"]) == 3
+    assert tasks[0]["stickers"] == [
+        {"id": 1, "name": "SP", "type": "system", "data": {"value": 5}},
+        {"id": 2, "name": "complexity", "type": "user", "data": {"value": 4}},
+    ]
+    assert "storyPoints" not in tasks[0]
 
-    # Task 102: float SP from sticker.data and difficulty parsed from sticker.name
-    assert tasks[1]["storyPoints"] == 2.5
-    assert tasks[1]["complexity"] is None
-    assert tasks[1]["difficulty"] == 3
+    assert tasks[1]["stickers"] == [
+        {"id": 3, "name": "difficulty", "type": "user", "data": {"value": 3}},
+    ]
 
-    # Task 103: non-SP/complexity sticker leaves metrics as None
-    assert tasks[2]["storyPoints"] is None
-    assert tasks[2]["complexity"] is None
-    assert tasks[2]["difficulty"] is None
+    assert tasks[2]["stickers"] == [
+        {"id": 4, "name": "Bug", "type": "system", "data": {"time": 30}},
+    ]
 
     assert ("/task", {"boardId": "5"}) in requests_log
     assert ("/task", {"boardId": "6"}) in requests_log

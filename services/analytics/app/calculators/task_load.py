@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import os
 import re
 from collections import defaultdict
@@ -10,10 +11,11 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Literal
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.infrastructure.db import UserTaskLoadModel
-from app.infrastructure.php_client import PHPClient
+from app.infrastructure.db import AnalyticsSummaryModel, UserTaskLoadModel
+from app.infrastructure.php_client import PHPClient, PHPNotFoundError
 from app.infrastructure.repositories import (
     AnalyticsSummaryRepository,
     ScopeType,
@@ -33,10 +35,12 @@ __all__ = [
 Granularity = Literal["day", "week"]
 
 _CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreatedEvent", "task.created", "task_created"},
+    {"TaskCreated", "TaskCreatedEvent", "task.created", "task_created"},
 )
 _ASSIGNED_EVENTS: frozenset[str] = frozenset(
     {
+        "TaskAssigned",
+        "TaskReassigned",
         "TaskAssignedEvent",
         "TaskReassignedEvent",
         "task.assigned",
@@ -47,33 +51,75 @@ _ASSIGNED_EVENTS: frozenset[str] = frozenset(
     },
 )
 _MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumnEvent", "task.moved", "task_moved"},
+    {"TaskMovedToColumn", "TaskMovedToColumnEvent", "task.moved", "task_moved"},
 )
 _COMPLETED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCompletedEvent", "task.completed", "task_completed"},
+    {"TaskCompleted", "TaskCompletedEvent", "task.completed", "task_completed"},
 )
 _REOPENED_EVENTS: frozenset[str] = frozenset(
-    {"TaskReopenedEvent", "task.reopened", "task_reopened"},
+    {"TaskReopened", "TaskReopenedEvent", "task.reopened", "task_reopened"},
 )
 _DELETED_EVENTS: frozenset[str] = frozenset(
-    {"TaskDeletedEvent", "task.deleted", "task_deleted", "task_soft_deleted"},
+    {
+        "TaskDeleted",
+        "TaskSoftDeleted",
+        "TaskDeletedEvent",
+        "TaskSoftDeletedEvent",
+        "task.deleted",
+        "task_deleted",
+        "task_soft_deleted",
+    },
 )
 _RESTORED_EVENTS: frozenset[str] = frozenset(
-    {"TaskRestoredEvent", "task.restored", "task_restored"},
+    {"TaskRestored", "TaskRestoredEvent", "task.restored", "task_restored"},
 )
 _UPDATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskUpdatedEvent", "task.updated", "task_updated"},
+    {"TaskUpdated", "TaskUpdatedEvent", "task.updated", "task_updated"},
 )
 _PROJECT_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
     {
+        "ProjectCreated",
+        "ProjectCreatedEvent",
+        "project.created",
+        "project_created",
+        "InvitationAccepted",
+        "InvitationAcceptedEvent",
+        "invitation.accepted",
+        "invitation_accepted",
+        "ProjectMemberAdded",
         "ProjectMemberAddedEvent",
         "project.member_added",
         "project.member.added",
         "project_member_added",
     },
 )
+_BOARD_CREATED_EVENTS: frozenset[str] = frozenset(
+    {
+        "BoardCreated",
+        "BoardCreatedEvent",
+        "board.created",
+        "board_created",
+    },
+)
+_COMPANY_CREATED_EVENTS: frozenset[str] = frozenset(
+    {
+        "CompanyCreated",
+        "CompanyCreatedEvent",
+        "company.created",
+        "company_created",
+    },
+)
+_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = (
+    "assignee_id",
+    "assigneeId",
+    "assigned_to",
+    "assignedTo",
+    "executor_id",
+    "executorId",
+)
 _PROJECT_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset(
     {
+        "ProjectMemberRemoved",
         "ProjectMemberRemovedEvent",
         "project.member_removed",
         "project.member.removed",
@@ -82,6 +128,8 @@ _PROJECT_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset(
 )
 _COMPANY_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
     {
+        "CompanyMemberAdded",
+        "CompanyMemberRoleUpdated",
         "CompanyMemberAddedEvent",
         "CompanyMemberRoleUpdatedEvent",
         "company.member_added",
@@ -94,6 +142,7 @@ _COMPANY_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
 )
 _COMPANY_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset(
     {
+        "CompanyMemberRemoved",
         "CompanyMemberRemovedEvent",
         "company.member_removed",
         "company.member.removed",
@@ -215,6 +264,34 @@ def _normalize_date(value: dt.datetime | dt.date | str | int | float | None) -> 
 def _validate_date_period(period_start: dt.date | None, period_end: dt.date | None) -> None:
     if period_start is not None and period_end is not None and period_start > period_end:
         raise ValueError("period_start cannot be greater than period_end")
+
+
+def _extract_metadata_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for key in ("payload", "metadata"):
+        raw = payload.get(key)
+        if isinstance(raw, Mapping):
+            merged.update(raw)
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                decoded = json.loads(raw)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, Mapping):
+                merged.update(decoded)
+    return merged
+
+
+def _has_explicit_assignee_key(
+    payload: Mapping[str, Any],
+    metadata: Mapping[str, Any] | None = None,
+) -> bool:
+    for key in _EXPLICIT_ASSIGNEE_KEYS:
+        if key in payload:
+            return True
+        if metadata is not None and key in metadata:
+            return True
+    return False
 
 
 def _extract_int_from_mapping(source: Mapping[str, Any], *keys: str) -> int | None:
@@ -828,6 +905,83 @@ class TaskLoadCalculator:
             calculated_at=event_dt,
         )
 
+    async def handle_board_created(
+        self,
+        *,
+        project_id: int,
+        boards_count: int | None = None,
+        board_ids: Collection[int] | None = None,
+        fallback_user_id: int | None = None,
+        occurred_at: dt.datetime | dt.date | str | int | float | None = None,
+        token: str | None = None,
+    ) -> list[UserProjectLoadDto]:
+        summary_repo = self._require_summary_repository()
+        event_dt = _normalize_datetime(occurred_at)
+
+        resolved_boards: int | None = None
+        if boards_count is not None:
+            resolved_boards = max(boards_count, 0)
+        elif board_ids is not None:
+            resolved_boards = len(set(board_ids))
+        elif self._php_client is not None:
+            boards = await self._php_client.get_project_boards(project_id, token=token)
+            resolved_boards = sum(1 for board in boards if _is_active_entity(board))
+
+        member_ids: set[int] = set()
+        if self._php_client is not None:
+            try:
+                members = await self._php_client.get_project_members(project_id, token=token)
+            except PHPNotFoundError:
+                members = []
+            for member in members:
+                if not _is_active_entity(member):
+                    continue
+                uid = _extract_member_user_id(member)
+                if uid is not None and uid > 0:
+                    member_ids.add(uid)
+
+        session = self._get_async_session()
+        if session is not None:
+            stmt = select(AnalyticsSummaryModel.scope_id).where(
+                AnalyticsSummaryModel.scope_type == "user",
+                AnalyticsSummaryModel.period_start.is_(None),
+                AnalyticsSummaryModel.period_end.is_(None),
+                AnalyticsSummaryModel.metric_key == f"{_PREFIX_PROJECT_MEMBER}{project_id}",
+                AnalyticsSummaryModel.metric_value > 0,
+            )
+            for uid_val in (await session.scalars(stmt)).all():
+                uid_int = int(uid_val)
+                if uid_int > 0:
+                    member_ids.add(uid_int)
+
+        if not member_ids and fallback_user_id is not None and fallback_user_id > 0:
+            member_ids.add(fallback_user_id)
+
+        results: list[UserProjectLoadDto] = []
+        for uid in sorted(member_ids):
+            target_boards = resolved_boards
+            if target_boards is None:
+                existing = await summary_repo.get_summary(
+                    scope_type="user",
+                    scope_id=uid,
+                    period_start=None,
+                    period_end=None,
+                )
+                existing_map = {row.metric_key: int(row.metric_value) for row in existing}
+                target_boards = (
+                    max(existing_map.get(f"{_PREFIX_PROJECT_BOARDS}{project_id}", 0), 0) + 1
+                )
+            dto = await self.handle_project_member_added(
+                user_id=uid,
+                project_id=project_id,
+                boards_count=target_boards,
+                is_active_project=True,
+                occurred_at=event_dt,
+                token=token,
+            )
+            results.append(dto)
+        return results
+
     async def handle_project_member_removed(
         self,
         *,
@@ -1032,10 +1186,7 @@ class TaskLoadCalculator:
             await self._mark_event_processed(event_id, event_dt)
 
     async def handle_event(self, payload: Mapping[str, Any]) -> None:
-        raw_metadata = payload.get("metadata")
-        metadata: Mapping[str, Any] | None = (
-            raw_metadata if isinstance(raw_metadata, Mapping) else None
-        )
+        metadata: dict[str, Any] = _extract_metadata_dict(payload)
         event_id = _extract_event_id(payload, metadata=metadata)
 
         session = self._get_async_session()
@@ -1059,10 +1210,7 @@ class TaskLoadCalculator:
         if not isinstance(raw_event, str) or not raw_event:
             raise ValueError("Missing required field: event_type")
 
-        raw_metadata = payload.get("metadata")
-        metadata: Mapping[str, Any] | None = (
-            raw_metadata if isinstance(raw_metadata, Mapping) else None
-        )
+        metadata: dict[str, Any] = _extract_metadata_dict(payload)
         event_dt = _extract_event_timestamp(payload, metadata=metadata)
         event_date = event_dt.date()
         project_id: int | None
@@ -1083,23 +1231,131 @@ class TaskLoadCalculator:
         if raw_event in _REBUILD_EVENTS:
             return
 
-        if raw_event in _PROJECT_MEMBER_ADDED_EVENTS:
+        if raw_event in _BOARD_CREATED_EVENTS:
+            project_id = _require_int(
+                payload,
+                "project_id",
+                "project_id",
+                "projectId",
+                metadata=metadata,
+            )
+            boards_count = _extract_int(
+                payload,
+                "boards_count",
+                "boardsCount",
+                "accessible_boards_count",
+                "accessibleBoardsCount",
+                metadata=metadata,
+            )
+            board_ids = _extract_int_list(
+                payload, "board_ids", "boardIds", "boards", metadata=metadata
+            )
+            fallback_uid = _extract_int(
+                payload,
+                "user_id",
+                "userId",
+                "created_by",
+                "createdBy",
+                metadata=metadata,
+            )
+            await self.handle_board_created(
+                project_id=project_id,
+                boards_count=boards_count,
+                board_ids=board_ids,
+                fallback_user_id=fallback_uid,
+                occurred_at=event_dt,
+                token=token,
+            )
+            return
+
+        if raw_event in _COMPANY_CREATED_EVENTS:
             user_id = _require_int(
                 payload,
                 "user_id",
+                "owner_id",
+                "ownerId",
+                "user_id",
+                "userId",
+                metadata=metadata,
+            )
+            entity_type = payload.get("entity_type") or payload.get("entityType")
+            is_company_entity = (
+                isinstance(entity_type, str) and entity_type.strip().lower() == "company"
+            )
+            company_keys = (
+                ("company_id", "companyId", "entity_id", "entityId")
+                if is_company_entity
+                else ("company_id", "companyId")
+            )
+            company_id = _require_int(
+                payload,
+                "company_id",
+                *company_keys,
+                metadata=metadata,
+            )
+            role_name = _extract_str(
+                payload,
+                "role",
+                "role_name",
+                "roleName",
+                metadata=metadata,
+            )
+            role_id = _extract_int(
+                payload,
+                "role_id",
+                "roleId",
+                metadata=metadata,
+            )
+            await self.handle_company_member_added(
+                user_id=user_id,
+                company_id=company_id,
+                role=role_name or ("owner" if role_id is None else None),
+                role_id=role_id,
+                occurred_at=event_dt,
+                token=token,
+            )
+            return
+
+        if raw_event in _PROJECT_MEMBER_ADDED_EVENTS:
+            member_from_meta = _extract_int_from_mapping(
+                metadata,
                 "member_user_id",
                 "memberUserId",
                 "target_user_id",
                 "targetUserId",
                 "user_id",
                 "userId",
-                metadata=metadata,
+            )
+            user_id = (
+                member_from_meta
+                if member_from_meta is not None
+                else _require_int(
+                    payload,
+                    "user_id",
+                    "member_user_id",
+                    "memberUserId",
+                    "target_user_id",
+                    "targetUserId",
+                    "owner_id",
+                    "ownerId",
+                    "user_id",
+                    "userId",
+                    metadata=metadata,
+                )
+            )
+            entity_type = payload.get("entity_type") or payload.get("entityType")
+            is_project_entity = (
+                isinstance(entity_type, str) and entity_type.strip().lower() == "project"
+            )
+            project_keys = (
+                ("project_id", "projectId", "entity_id", "entityId")
+                if is_project_entity
+                else ("project_id", "projectId")
             )
             project_id = _require_int(
                 payload,
                 "project_id",
-                "project_id",
-                "projectId",
+                *project_keys,
                 metadata=metadata,
             )
             boards_count = _extract_int(
@@ -1133,16 +1389,29 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _PROJECT_MEMBER_REMOVED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "user_id",
+            member_from_meta = _extract_int_from_mapping(
+                metadata,
                 "member_user_id",
                 "memberUserId",
                 "target_user_id",
                 "targetUserId",
                 "user_id",
                 "userId",
-                metadata=metadata,
+            )
+            user_id = (
+                member_from_meta
+                if member_from_meta is not None
+                else _require_int(
+                    payload,
+                    "user_id",
+                    "member_user_id",
+                    "memberUserId",
+                    "target_user_id",
+                    "targetUserId",
+                    "user_id",
+                    "userId",
+                    metadata=metadata,
+                )
             )
             project_id = _require_int(
                 payload,
@@ -1245,17 +1514,24 @@ class TaskLoadCalculator:
         )
 
         if raw_event in _CREATED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "assignee_id or user_id",
-                "assignee_id",
-                "assigneeId",
-                "executor_id",
-                "executorId",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
+            if raw_event == "TaskCreated" or _has_explicit_assignee_key(payload, metadata):
+                created_assignee = _extract_int(
+                    payload,
+                    *_EXPLICIT_ASSIGNEE_KEYS,
+                    metadata=metadata,
+                )
+                if created_assignee is None or created_assignee <= 0:
+                    return
+                user_id = created_assignee
+            else:
+                user_id = _require_int(
+                    payload,
+                    "assignee_id or user_id",
+                    *_EXPLICIT_ASSIGNEE_KEYS,
+                    "user_id",
+                    "userId",
+                    metadata=metadata,
+                )
             await self.handle_task_created(
                 user_id=user_id,
                 project_id=project_id,
@@ -1283,6 +1559,8 @@ class TaskLoadCalculator:
                 "newAssigneeId",
                 "assignee_id",
                 "assigneeId",
+                "assigned_to",
+                "assignedTo",
                 "new_executor_id",
                 "newExecutorId",
                 "executor_id",
@@ -1301,17 +1579,20 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _MOVED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "assignee_id or user_id",
-                "assignee_id",
-                "assigneeId",
-                "executor_id",
-                "executorId",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
+            if _has_explicit_assignee_key(payload, metadata):
+                moved_uid = _extract_int(payload, *_EXPLICIT_ASSIGNEE_KEYS, metadata=metadata)
+                if moved_uid is None or moved_uid <= 0:
+                    return
+                user_id = moved_uid
+            else:
+                user_id = _require_int(
+                    payload,
+                    "assignee_id or user_id",
+                    *_EXPLICIT_ASSIGNEE_KEYS,
+                    "user_id",
+                    "userId",
+                    metadata=metadata,
+                )
             old_column_id = _extract_int(
                 payload,
                 "old_column_id",
@@ -1352,15 +1633,16 @@ class TaskLoadCalculator:
                 "isFinalColumn",
                 metadata=metadata,
             )
-            await self.handle_task_moved(
-                user_id=user_id,
-                project_id=project_id,
-                event_date=event_date,
-                old_column_id=old_column_id,
-                new_column_id=new_column_id,
-                was_final=was_final,
-                is_final=is_final,
-            )
+            if user_id > 0:
+                await self.handle_task_moved(
+                    user_id=user_id,
+                    project_id=project_id,
+                    event_date=event_date,
+                    old_column_id=old_column_id,
+                    new_column_id=new_column_id,
+                    was_final=was_final,
+                    is_final=is_final,
+                )
             return
 
         if raw_event in _COMPLETED_EVENTS:
@@ -1402,17 +1684,20 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _DELETED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "assignee_id or user_id",
-                "assignee_id",
-                "assigneeId",
-                "executor_id",
-                "executorId",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
+            if _has_explicit_assignee_key(payload, metadata):
+                deleted_uid = _extract_int(payload, *_EXPLICIT_ASSIGNEE_KEYS, metadata=metadata)
+                if deleted_uid is None or deleted_uid <= 0:
+                    return
+                user_id = deleted_uid
+            else:
+                user_id = _require_int(
+                    payload,
+                    "assignee_id or user_id",
+                    *_EXPLICIT_ASSIGNEE_KEYS,
+                    "user_id",
+                    "userId",
+                    metadata=metadata,
+                )
             await self.handle_task_deleted(
                 user_id=user_id,
                 project_id=project_id,
@@ -1422,17 +1707,20 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _RESTORED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "assignee_id or user_id",
-                "assignee_id",
-                "assigneeId",
-                "executor_id",
-                "executorId",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
+            if _has_explicit_assignee_key(payload, metadata):
+                restored_uid = _extract_int(payload, *_EXPLICIT_ASSIGNEE_KEYS, metadata=metadata)
+                if restored_uid is None or restored_uid <= 0:
+                    return
+                user_id = restored_uid
+            else:
+                user_id = _require_int(
+                    payload,
+                    "assignee_id or user_id",
+                    *_EXPLICIT_ASSIGNEE_KEYS,
+                    "user_id",
+                    "userId",
+                    metadata=metadata,
+                )
             await self.handle_task_restored(
                 user_id=user_id,
                 project_id=project_id,

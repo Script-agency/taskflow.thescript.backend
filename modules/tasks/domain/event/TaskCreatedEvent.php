@@ -11,6 +11,7 @@ class TaskCreatedEvent implements ITaskDomainEvent
 {
     private int $taskId;
     private int $createdBy;
+    private ?int $assignedTo;
     private int $columnId;
     private DateTimeImmutable $occurredAt;
 
@@ -18,6 +19,7 @@ class TaskCreatedEvent implements ITaskDomainEvent
     {
         $this->taskId       = $task->getId()->value();
         $this->createdBy    = $task->getCreatedBy()->value();
+        $this->assignedTo   = $task->getAssignedTo()?->value();
         $this->columnId     = $task->getColumnId()->value();
         $this->occurredAt   = new DateTimeImmutable();
     }
@@ -30,6 +32,11 @@ class TaskCreatedEvent implements ITaskDomainEvent
     public function getCreatedBy(): int
     {
         return $this->createdBy;
+    }
+
+    public function getAssignedTo(): ?int
+    {
+        return $this->assignedTo;
     }
 
     public function getColumnId(): int

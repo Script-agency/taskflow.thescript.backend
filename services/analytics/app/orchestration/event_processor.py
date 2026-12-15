@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import calendar
 import datetime as dt
 import hashlib
+import json
 import logging
 import os
 import random
@@ -16,11 +16,13 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from app.calculators.dwell_time import DwellTimeCalculator
+from app.calculators.ktu import KtuCalculator, resolve_ktu_period
 from app.calculators.summary import SummaryCalculator
 from app.calculators.task_load import TaskLoadCalculator
 from app.config import settings
 from app.infrastructure.db import AnalyticsSummaryModel, TaskDwellTimeModel
-from app.infrastructure.php_client import PHPClient, PHPClientError
+from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
 from app.infrastructure.redis_client import RedisClient
 from app.infrastructure.repositories import (
     ActionLogRepository,
@@ -34,7 +36,47 @@ logger = logging.getLogger(__name__)
 
 CalculatorHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
+_PHP_KTU_RECALC_EVENTS: frozenset[str] = frozenset(
+    {
+        "TaskMovedToColumn",
+        "StickerAttachedToTask",
+        "TaskAssigned",
+        "TaskSoftDeleted",
+        "TaskRestored",
+        "ProjectMemberAdded",
+        "ProjectMemberRemoved",
+        "InvitationAccepted",
+    }
+)
+
+_PHP_SUMMARY_ONLY_EVENTS: tuple[str, ...] = (
+    "CommentAdded",
+    "CommentUpdated",
+    "TimerStarted",
+    "TimerStopped",
+    "IntervalLogged",
+    "CompanyInvitationAccepted",
+)
+
 EVENT_CALCULATOR_ROUTES: dict[str, tuple[str, ...]] = {
+    # PHP RedisEventPublisher / ActionLogAR events
+    "TaskCreated": ("dwell_time", "task_load", "summary"),
+    "TaskMovedToColumn": ("dwell_time", "task_load", "ktu", "summary"),
+    "TaskAssigned": ("task_load", "ktu", "summary"),
+    "TaskUpdated": ("task_load", "summary"),
+    "TaskSoftDeleted": ("task_load", "ktu", "summary"),
+    "TaskRestored": ("task_load", "ktu", "summary"),
+    "StickerAttachedToTask": ("ktu", "summary"),
+    "ProjectCreated": ("task_load", "summary"),
+    "ProjectMemberAdded": ("task_load", "ktu", "summary"),
+    "ProjectMemberRemoved": ("task_load", "ktu", "summary"),
+    "InvitationAccepted": ("task_load", "ktu", "summary"),
+    "BoardCreated": ("task_load", "summary"),
+    "CompanyCreated": ("task_load", "summary"),
+    "CompanyMemberAdded": ("task_load", "summary"),
+    "CompanyMemberRemoved": ("task_load", "summary"),
+    **{event_name: ("summary",) for event_name in _PHP_SUMMARY_ONLY_EVENTS},
+    # Legacy / internal event aliases
     "task_created": ("task_load", "summary"),
     "task_updated": ("task_load", "summary"),
     "task_moved": ("dwell_time", "task_load", "summary"),
@@ -52,6 +94,58 @@ EVENT_CALCULATOR_ROUTES: dict[str, tuple[str, ...]] = {
     "comment_added": ("ktu", "summary"),
     "rebuild_requested": ("dwell_time", "task_load", "ktu", "summary"),
 }
+
+
+def _parse_nested_mapping(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            decoded = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        if isinstance(decoded, dict):
+            return dict(decoded)
+    return {}
+
+
+def normalize_event_payload(
+    payload: dict[str, Any],
+    *,
+    message_id: str | None = None,
+) -> dict[str, Any]:
+    """Normalize incoming PHP event payloads into a unified dict."""
+    normalized = dict(payload)
+
+    event_type = (
+        normalized.get("event_type") or normalized.get("action_type") or normalized.get("event")
+    )
+    if isinstance(event_type, str) and event_type.strip():
+        normalized["event_type"] = event_type.strip()
+
+    meta: dict[str, Any] = {}
+    if "payload" in normalized:
+        meta.update(_parse_nested_mapping(normalized.get("payload")))
+    if "metadata" in normalized:
+        meta.update(_parse_nested_mapping(normalized.get("metadata")))
+    normalized["metadata"] = meta
+
+    for key, value in meta.items():
+        if key not in normalized or normalized[key] is None:
+            normalized[key] = value
+
+    entity_type = normalized.get("entity_type") or normalized.get("entityType")
+    if isinstance(entity_type, str) and entity_type.strip().lower() == "task":
+        if normalized.get("task_id") is None and normalized.get("taskId") is None:
+            raw_eid = normalized.get("entity_id") or normalized.get("entityId")
+            if raw_eid is not None:
+                normalized["task_id"] = raw_eid
+
+    if message_id and not normalized.get("event_id") and not normalized.get("message_id"):
+        normalized["message_id"] = message_id
+
+    return normalized
+
 
 _TASK_STATE_MARKER_DATE = dt.date(1970, 1, 3)
 _MYSQL_RETRYABLE_ERRNOS: frozenset[int] = frozenset({1205, 1213})
@@ -87,8 +181,10 @@ async def _engine_advisory_lock(
     timeout_seconds: int = 15,
 ) -> AsyncIterator[None]:
     raw_key = "|".join(str(part) for part in key_parts)
-    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:44]
-    lock_name = f"ep:{namespace}:{digest}"
+    prefix = f"ep:{namespace}:"
+    digest_len = max(16, 64 - len(prefix))
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:digest_len]
+    lock_name = f"{prefix}{digest}"[:64]
     async with db_engine.connect() as lock_conn:
         ac_conn = await lock_conn.execution_options(isolation_level="AUTOCOMMIT")
         acquired: Any = (
@@ -146,7 +242,8 @@ class EventProcessor:
             logger.warning("Skipping invalid JSON event: %s", payload.get("raw"))
             return []
 
-        event_type = payload.get("event_type") or payload.get("event")
+        effective_payload = normalize_event_payload(payload, message_id=message_id)
+        event_type = effective_payload.get("event_type")
         if not isinstance(event_type, str) or not event_type:
             raise UnroutableEventError(f"Event missing event_type: {payload}")
 
@@ -159,14 +256,6 @@ class EventProcessor:
             raise HandlerNotRegisteredError(
                 f"Calculators {missing} are not registered for event_type={event_type}"
             )
-
-        effective_payload = dict(payload)
-        if (
-            message_id
-            and not effective_payload.get("event_id")
-            and not effective_payload.get("message_id")
-        ):
-            effective_payload["message_id"] = message_id
 
         executed: list[str] = []
         for calc_name in target_calculators:
@@ -265,6 +354,39 @@ async def _load_task_state_map(session: AsyncSession, task_id: int) -> dict[str,
     return {row.metric_key: int(round(float(row.metric_value))) for row in rows}
 
 
+_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = (
+    "assignedTo",
+    "assigned_to",
+    "assignee_id",
+    "assigneeId",
+    "executor_id",
+    "executorId",
+)
+
+
+def _has_explicit_assignee_in_payload(payload: dict[str, Any]) -> bool:
+    meta = payload.get("metadata")
+    meta_dict = meta if isinstance(meta, dict) else {}
+    return any(k in payload or k in meta_dict for k in _EXPLICIT_ASSIGNEE_KEYS)
+
+
+async def _resolve_task_created_assignee(
+    php_client: PHPClient,
+    payload: dict[str, Any],
+) -> int | None:
+    task_id = _get_int(payload, "task_id", "taskId", "entity_id", "entityId")
+    if task_id is None:
+        return None
+    raw_token = payload.get("token") or payload.get("access_token") or os.getenv("PHP_API_TOKEN")
+    token = raw_token.strip() if isinstance(raw_token, str) and raw_token.strip() else None
+    try:
+        task_data = await php_client.get_task(task_id, token=token)
+    except PHPNotFoundError:
+        return None
+    assigned_to = _get_int(task_data, *_EXPLICIT_ASSIGNEE_KEYS)
+    return assigned_to if (assigned_to is not None and assigned_to > 0) else None
+
+
 async def _resolve_final_columns_for_payload(
     php_client: PHPClient,
     payload: dict[str, Any],
@@ -306,7 +428,31 @@ def build_default_event_processor(
     processor = EventProcessor()
 
     async def handle_dwell_time(payload: dict[str, Any]) -> None:
-        event_type = str(payload.get("event_type") or payload.get("event") or "")
+        event_type = str(
+            payload.get("event_type") or payload.get("action_type") or payload.get("event") or ""
+        )
+        if event_type in {"TaskCreated", "TaskMovedToColumn"}:
+            dwell_payload = dict(payload)
+            dwell_payload.setdefault("entity_type", "Task")
+            if dwell_payload.get("entity_id") is None and dwell_payload.get("task_id") is not None:
+                dwell_payload["entity_id"] = dwell_payload["task_id"]
+            for attempt in range(15):
+                try:
+                    async with session_factory() as session:
+                        repo = TaskDwellTimeRepository(session, auto_commit=False)
+                        calculator = DwellTimeCalculator(repo)
+                        try:
+                            await calculator.handle_event(dwell_payload)
+                        except ValueError as exc:
+                            raise EventProcessingError(str(exc)) from exc
+                        await session.commit()
+                    return
+                except OperationalError as exc:
+                    if _is_retryable_mysql_error(exc) and attempt < 14:
+                        await asyncio.sleep(0.015 * (attempt + 1) + random.uniform(0.0, 0.02))
+                        continue
+                    raise
+
         task_id = _get_int(payload, "task_id", "taskId")
         if event_type == "rebuild_requested" and task_id is None:
             return
@@ -412,10 +558,22 @@ def build_default_event_processor(
             resolved_php_client = owned_php_client
 
         enriched_payload = dict(payload)
-        event_type = str(payload.get("event_type") or payload.get("event") or "")
+        event_type = str(
+            payload.get("event_type") or payload.get("action_type") or payload.get("event") or ""
+        )
         task_id = _get_int(payload, "task_id", "taskId")
 
-        if event_type == "task_moved" and php_client is not None:
+        if (
+            event_type == "TaskCreated"
+            and php_client is not None
+            and not _has_explicit_assignee_in_payload(enriched_payload)
+        ):
+            enriched_payload["assignedTo"] = await _resolve_task_created_assignee(
+                php_client,
+                enriched_payload,
+            )
+
+        if event_type in {"task_moved", "TaskMovedToColumn"} and php_client is not None:
             has_final_flag = any(
                 k in payload
                 for k in (
@@ -453,28 +611,66 @@ def build_default_event_processor(
                     if new_col is not None:
                         enriched_payload["is_final"] = new_col in final_ids
 
-        lock_user_id = _get_int(
-            enriched_payload,
-            "assignee_id",
-            "assigneeId",
-            "new_assignee_id",
-            "newAssigneeId",
-            "user_id",
-            "userId",
-        )
+        raw_meta = enriched_payload.get("metadata")
+        meta_dict = raw_meta if isinstance(raw_meta, dict) else {}
+        lock_project_id: int | None = None
+        if event_type in {"BoardCreated", "BoardCreatedEvent", "board.created", "board_created"}:
+            lock_user_id = None
+            lock_project_id = _get_int(enriched_payload, "project_id", "projectId")
+        elif event_type == "TaskCreated":
+            lock_user_id = _get_int(enriched_payload, *_EXPLICIT_ASSIGNEE_KEYS)
+        elif event_type in {
+            "ProjectMemberAdded",
+            "ProjectMemberRemoved",
+            "project_member_added",
+            "project_member_removed",
+        }:
+            lock_user_id = _get_int(
+                meta_dict,
+                "member_user_id",
+                "memberUserId",
+                "target_user_id",
+                "targetUserId",
+                "user_id",
+                "userId",
+            ) or _get_int(enriched_payload, "user_id", "userId")
+        else:
+            lock_user_id = _get_int(
+                enriched_payload,
+                "assignee_id",
+                "assigneeId",
+                "new_assignee_id",
+                "newAssigneeId",
+                "assigned_to",
+                "assignedTo",
+                "user_id",
+                "userId",
+            )
 
         async def _execute_once() -> None:
             async with session_factory() as session:
-                if task_id is not None and event_type in {
+                state_events = {
                     "task_deleted",
                     "task_restored",
                     "task_completed",
                     "task_reopened",
                     "task_moved",
-                }:
+                    "task_assigned",
+                    "task_reassigned",
+                    "TaskSoftDeleted",
+                    "TaskRestored",
+                    "TaskMovedToColumn",
+                    "TaskAssigned",
+                }
+                if task_id is not None and event_type in state_events:
                     state_map = await _load_task_state_map(session, task_id)
                     if state_map:
-                        if event_type in {"task_deleted", "task_restored"} and not any(
+                        if event_type in {
+                            "task_deleted",
+                            "task_restored",
+                            "TaskSoftDeleted",
+                            "TaskRestored",
+                        } and not any(
                             k in enriched_payload
                             for k in (
                                 "is_completed",
@@ -486,12 +682,34 @@ def build_default_event_processor(
                             enriched_payload["is_completed"] = bool(
                                 state_map.get("task_state.is_completed", 0)
                             )
+                        state_assignee = state_map.get("task_state.assignee_id")
+                        resolved_state_assignee = (
+                            state_assignee
+                            if (state_assignee is not None and state_assignee > 0)
+                            else None
+                        )
                         if (
-                            "assignee_id" not in enriched_payload
-                            and "assigneeId" not in enriched_payload
+                            event_type in {"task_assigned", "task_reassigned", "TaskAssigned"}
+                            and not any(
+                                k in enriched_payload
+                                for k in (
+                                    "old_assignee_id",
+                                    "oldAssigneeId",
+                                    "previous_assignee_id",
+                                    "previousAssigneeId",
+                                    "old_user_id",
+                                    "oldUserId",
+                                )
+                            )
+                            and resolved_state_assignee is not None
+                        ):
+                            enriched_payload["old_assignee_id"] = resolved_state_assignee
+                        elif (
+                            event_type not in {"task_assigned", "task_reassigned", "TaskAssigned"}
+                            and not _has_explicit_assignee_in_payload(enriched_payload)
                             and "task_state.assignee_id" in state_map
                         ):
-                            enriched_payload["assignee_id"] = state_map["task_state.assignee_id"]
+                            enriched_payload["assignee_id"] = resolved_state_assignee
                     await session.rollback()
 
                 calculator = TaskLoadCalculator(
@@ -508,7 +726,12 @@ def build_default_event_processor(
         try:
             for attempt in range(15):
                 try:
-                    if lock_user_id is not None and isinstance(db_engine, AsyncEngine):
+                    if lock_project_id is not None and isinstance(db_engine, AsyncEngine):
+                        async with _engine_advisory_lock(
+                            db_engine, "task_load_project", lock_project_id
+                        ):
+                            await _execute_once()
+                    elif lock_user_id is not None and isinstance(db_engine, AsyncEngine):
                         async with _engine_advisory_lock(db_engine, "task_load_user", lock_user_id):
                             await _execute_once()
                     else:
@@ -524,33 +747,93 @@ def build_default_event_processor(
                 await owned_php_client.close()
 
     async def handle_ktu(payload: dict[str, Any]) -> None:
-        event_type = str(payload.get("event_type") or payload.get("event") or "")
-        user_id = _get_int(payload, "assignee_id", "assigneeId", "user_id", "userId")
+        event_type = str(
+            payload.get("event_type") or payload.get("action_type") or payload.get("event") or ""
+        )
         project_id = _get_int(payload, "project_id", "projectId")
-        if event_type == "rebuild_requested" and (user_id is None or project_id is None):
+        if event_type in _PHP_KTU_RECALC_EVENTS:
+            if project_id is None:
+                logger.warning(
+                    "Skipping KTU recalculation for %s without project_id",
+                    event_type,
+                )
+                return
+
+            event_dt = _get_event_datetime(payload)
+            default_start, default_end = resolve_ktu_period(reference_date=event_dt.date())
+            period_start = _get_date(payload, "period_start", "periodStart") or default_start
+            period_end = _get_date(payload, "period_end", "periodEnd") or default_end
+
+            owned_php_client: PHPClient | None = None
+            resolved_php_client = php_client
+            if resolved_php_client is None:
+                owned_php_client = PHPClient(
+                    base_url=os.getenv("PHP_API_URL", settings.php_api_url),
+                    verify_ssl=_get_php_api_verify_ssl(),
+                )
+                resolved_php_client = owned_php_client
+
+            raw_token = (
+                payload.get("token") or payload.get("access_token") or os.getenv("PHP_API_TOKEN")
+            )
+            token = raw_token.strip() if isinstance(raw_token, str) and raw_token.strip() else None
+
+            async def _recalc_once() -> None:
+                async with session_factory() as session:
+                    calculator = KtuCalculator(
+                        KtuRepository(session),
+                        php_client=resolved_php_client,
+                    )
+                    try:
+                        await calculator.calculate_for_project(
+                            project_id,
+                            period_start=period_start,
+                            period_end=period_end,
+                            token=token,
+                            persist=True,
+                            auto_commit=False,
+                            calculated_at=event_dt,
+                        )
+                    except (ValueError, PHPClientError) as exc:
+                        raise EventProcessingError(str(exc)) from exc
+                    await session.commit()
+
+            try:
+                for attempt in range(15):
+                    try:
+                        if isinstance(db_engine, AsyncEngine):
+                            async with _engine_advisory_lock(db_engine, "ktu_project", project_id):
+                                await _recalc_once()
+                        else:
+                            await _recalc_once()
+                        return
+                    except OperationalError as exc:
+                        if _is_retryable_mysql_error(exc) and attempt < 14:
+                            await asyncio.sleep(0.015 * (attempt + 1) + random.uniform(0.0, 0.02))
+                            continue
+                        raise
+            finally:
+                if owned_php_client is not None:
+                    await owned_php_client.close()
+
+        if event_type not in {"task_completed", "task_reopened"}:
             return
+
+        user_id = _get_int(payload, "assignee_id", "assigneeId", "user_id", "userId")
         if user_id is None or project_id is None:
             raise EventProcessingError("ktu handler requires project_id and assignee_id or user_id")
 
         event_dt = _get_event_datetime(payload)
-        event_date = event_dt.date()
-        last_day = calendar.monthrange(event_date.year, event_date.month)[1]
-        period_start = _get_date(payload, "period_start", "periodStart") or event_date.replace(
-            day=1
-        )
-        period_end = _get_date(payload, "period_end", "periodEnd") or event_date.replace(
-            day=last_day
-        )
+        default_start, default_end = resolve_ktu_period(reference_date=event_dt.date())
+        period_start = _get_date(payload, "period_start", "periodStart") or default_start
+        period_end = _get_date(payload, "period_end", "periodEnd") or default_end
 
-        default_sp = (
-            Decimal("1.00") if event_type in {"task_completed", "task_reopened"} else Decimal("0")
-        )
         sp_delta = _get_decimal(
             payload,
             "story_points",
             "storyPoints",
             "sp",
-            default=default_sp,
+            default=Decimal("1.00"),
         )
 
         for attempt in range(15):
@@ -601,6 +884,23 @@ def build_default_event_processor(
                 raise
 
     async def handle_summary(payload: dict[str, Any]) -> None:
+        summary_payload = dict(payload)
+        event_type = str(
+            summary_payload.get("event_type")
+            or summary_payload.get("action_type")
+            or summary_payload.get("event")
+            or ""
+        )
+        if (
+            event_type == "TaskCreated"
+            and php_client is not None
+            and not _has_explicit_assignee_in_payload(summary_payload)
+        ):
+            summary_payload["assignedTo"] = await _resolve_task_created_assignee(
+                php_client,
+                summary_payload,
+            )
+
         affected: list[tuple[Any, int, dt.date]] = []
         for attempt in range(15):
             try:
@@ -615,7 +915,9 @@ def build_default_event_processor(
                         redis_client=redis_client,
                     )
                     try:
-                        affected = await calculator.handle_event(payload, refresh_cache=False)
+                        affected = await calculator.handle_event(
+                            summary_payload, refresh_cache=False
+                        )
                     except ValueError as exc:
                         raise EventProcessingError(str(exc)) from exc
                 break
