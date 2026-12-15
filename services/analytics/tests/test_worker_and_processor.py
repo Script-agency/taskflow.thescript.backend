@@ -476,12 +476,21 @@ def test_event_processor_routes_cover_all_php_events() -> None:
     assert EVENT_CALCULATOR_ROUTES["TaskCreated"] == ("dwell_time", "task_load", "summary")
     assert EVENT_CALCULATOR_ROUTES["TaskUpdated"] == ("task_load", "summary")
     assert EVENT_CALCULATOR_ROUTES["CommentAdded"] == ("summary",)
+    assert EVENT_CALCULATOR_ROUTES["ProjectCreated"] == ("task_load", "summary")
+    assert EVENT_CALCULATOR_ROUTES["BoardCreated"] == ("task_load", "summary")
+    assert EVENT_CALCULATOR_ROUTES["CompanyCreated"] == ("task_load", "summary")
+    assert EVENT_CALCULATOR_ROUTES["InvitationAccepted"] == ("task_load", "ktu", "summary")
+    assert EVENT_CALCULATOR_ROUTES["ProjectMemberAdded"] == ("task_load", "ktu", "summary")
+    assert EVENT_CALCULATOR_ROUTES["ProjectMemberRemoved"] == ("task_load", "ktu", "summary")
     for ktu_event in (
         "TaskMovedToColumn",
         "StickerAttachedToTask",
         "TaskAssigned",
         "TaskSoftDeleted",
         "TaskRestored",
+        "ProjectMemberAdded",
+        "ProjectMemberRemoved",
+        "InvitationAccepted",
     ):
         assert "ktu" in EVENT_CALCULATOR_ROUTES[ktu_event]
 
@@ -703,6 +712,505 @@ async def test_php_events_sync_dwell_task_load_summary_and_ktu() -> None:
                 delete(AnalyticsSummaryModel).where(
                     AnalyticsSummaryModel.scope_type == "user",
                     AnalyticsSummaryModel.scope_id.in_([test_creator_id, test_assignee_id]),
+                ),
+            )
+            await cleanup_session.commit()
+        await php_client.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_php_task_created_assigns_to_assignee_or_leaves_unassigned() -> None:
+    """TaskCreated attributes load to actual assignedTo and skips unassigned tasks."""
+    import httpx
+
+    from app.calculators.summary import SummaryCalculator
+    from app.infrastructure.php_client import PHPClient
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    project_id = 989_301
+    board_id = 989_302
+    col_todo = 989_310
+    creator_id = 989_321
+    assignee_id = 989_322
+    task_from_payload = 989_331
+    task_from_php = 989_332
+    task_unassigned_payload = 989_333
+    task_unassigned_php = 989_334
+    event_day = dt.date(2031, 9, 10)
+
+    async def php_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/task/{task_from_php}":
+            return httpx.Response(
+                200,
+                json={"id": task_from_php, "boardId": board_id, "assignedTo": assignee_id},
+            )
+        if request.url.path == f"/task/{task_unassigned_php}":
+            return httpx.Response(
+                200,
+                json={"id": task_unassigned_php, "boardId": board_id, "assignedTo": None},
+            )
+        return httpx.Response(404, json={"error": "Not found"})
+
+    php_client = PHPClient(
+        base_url="http://webserver",
+        transport=httpx.MockTransport(php_handler),
+    )
+    await php_client.connect()
+    processor = build_default_event_processor(engine, php_client=php_client)
+
+    try:
+        await processor.process_event(
+            {
+                "event_id": "pr171-tc-1",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": task_from_payload,
+                "user_id": creator_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "payload": {"column_id": col_todo, "assignedTo": assignee_id},
+                "occurred_at": "2031-09-10 10:00:00",
+            },
+        )
+        await processor.process_event(
+            {
+                "event_id": "pr171-tc-2",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": task_from_php,
+                "user_id": creator_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "payload": {"column_id": col_todo},
+                "occurred_at": "2031-09-10 10:05:00",
+            },
+        )
+        await processor.process_event(
+            {
+                "event_id": "pr171-tc-3",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": task_unassigned_payload,
+                "user_id": creator_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "payload": {"column_id": col_todo, "assignedTo": None},
+                "occurred_at": "2031-09-10 10:10:00",
+            },
+        )
+        await processor.process_event(
+            {
+                "event_id": "pr171-tc-4",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": task_unassigned_php,
+                "user_id": creator_id,
+                "project_id": project_id,
+                "board_id": board_id,
+                "payload": {"column_id": col_todo},
+                "occurred_at": "2031-09-10 10:15:00",
+            },
+        )
+
+        async with session_factory() as session:
+            load_repo = UserTaskLoadRepository(session)
+            creator_loads = await load_repo.get_dynamics(
+                user_id=creator_id,
+                project_id=project_id,
+                period_start=event_day,
+                period_end=event_day,
+            )
+            assert creator_loads == []
+
+            assignee_loads = await load_repo.get_dynamics(
+                user_id=assignee_id,
+                project_id=project_id,
+                period_start=event_day,
+                period_end=event_day,
+            )
+            assert len(assignee_loads) == 1
+            assert assignee_loads[0].total_tasks == 2
+            assert assignee_loads[0].active_tasks == 2
+            assert assignee_loads[0].completed_tasks == 0
+
+            summary_calc = SummaryCalculator(AnalyticsSummaryRepository(session))
+            creator_summary = await summary_calc.calculate_user_summary(
+                creator_id,
+                period_start=event_day,
+                period_end=event_day,
+                use_cache=False,
+            )
+            assert creator_summary.total_tasks == 0
+            assert creator_summary.active_tasks == 0
+            assert creator_summary.total_actions == 4
+
+            assignee_summary = await summary_calc.calculate_user_summary(
+                assignee_id,
+                period_start=event_day,
+                period_end=event_day,
+                use_cache=False,
+            )
+            assert assignee_summary.total_tasks == 2
+            assert assignee_summary.active_tasks == 2
+
+            project_summary = await summary_calc.calculate_project_summary(
+                project_id,
+                period_start=event_day,
+                period_end=event_day,
+                use_cache=False,
+            )
+            assert project_summary.total_tasks == 4
+            assert project_summary.active_tasks == 4
+    finally:
+        async with session_factory() as cleanup_session:
+            await cleanup_session.execute(
+                delete(TaskDwellTimeModel).where(TaskDwellTimeModel.project_id == project_id),
+            )
+            await cleanup_session.execute(
+                delete(UserTaskLoadModel).where(
+                    UserTaskLoadModel.user_id.in_([creator_id, assignee_id]),
+                ),
+            )
+            await cleanup_session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.period_start == event_day,
+                    AnalyticsSummaryModel.period_end == event_day,
+                ),
+            )
+            await cleanup_session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.scope_type == "system",
+                    AnalyticsSummaryModel.scope_id.in_(
+                        [
+                            task_from_payload,
+                            task_from_php,
+                            task_unassigned_payload,
+                            task_unassigned_php,
+                        ]
+                    ),
+                ),
+            )
+            await cleanup_session.commit()
+        await php_client.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_php_membership_and_board_created_events_update_task_load() -> None:
+    """ProjectCreated, InvitationAccepted, CompanyCreated, and BoardCreated update task_load."""
+    import httpx
+
+    from app.calculators.task_load import TaskLoadCalculator
+    from app.infrastructure.php_client import PHPClient
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    project_id = 989_401
+    company_id = 989_402
+    owner_id = 989_411
+    invited_user_id = 989_412
+    board_1 = 989_421
+    board_2 = 989_422
+    event_day = dt.date(2031, 9, 12)
+
+    state: dict[str, list[dict[str, int | str]]] = {
+        "boards": [],
+        "members": [{"userId": owner_id, "role": "owner"}],
+    }
+
+    async def php_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/project/{project_id}/board":
+            return httpx.Response(200, json={"items": state["boards"]})
+        if request.url.path == f"/project/{project_id}/member":
+            return httpx.Response(200, json=state["members"])
+        if request.url.path == f"/board/{board_1}/column":
+            return httpx.Response(200, json={"items": []})
+        if request.url.path == f"/board/{board_2}/column":
+            return httpx.Response(200, json={"items": []})
+        if request.url.path == "/task-priority":
+            return httpx.Response(200, json={"items": []})
+        if request.url.path == "/task":
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(404, json={"error": "Not found"})
+
+    php_client = PHPClient(
+        base_url="http://webserver",
+        transport=httpx.MockTransport(php_handler),
+    )
+    await php_client.connect()
+    processor = build_default_event_processor(engine, php_client=php_client)
+
+    try:
+        await processor.process_event(
+            {
+                "event_id": "pr171-mb-1",
+                "event_type": "CompanyCreated",
+                "entity_type": "Company",
+                "entity_id": company_id,
+                "user_id": owner_id,
+                "company_id": company_id,
+                "payload": {},
+                "occurred_at": "2031-09-12 09:00:00",
+            },
+        )
+        await processor.process_event(
+            {
+                "event_id": "pr171-mb-2",
+                "event_type": "ProjectCreated",
+                "entity_type": "Project",
+                "entity_id": project_id,
+                "user_id": owner_id,
+                "project_id": project_id,
+                "payload": {},
+                "occurred_at": "2031-09-12 09:05:00",
+            },
+        )
+        state["boards"] = [{"id": board_1, "projectId": project_id}]
+        await processor.process_event(
+            {
+                "event_id": "pr171-mb-3",
+                "event_type": "BoardCreated",
+                "entity_type": "Board",
+                "entity_id": board_1,
+                "user_id": owner_id,
+                "project_id": project_id,
+                "board_id": board_1,
+                "payload": {},
+                "occurred_at": "2031-09-12 09:10:00",
+            },
+        )
+        state["members"].append({"userId": invited_user_id, "role": "member"})
+        await processor.process_event(
+            {
+                "event_id": "pr171-mb-4",
+                "event_type": "InvitationAccepted",
+                "entity_type": "Invitation",
+                "entity_id": 55501,
+                "user_id": invited_user_id,
+                "project_id": project_id,
+                "payload": {},
+                "occurred_at": "2031-09-12 09:15:00",
+            },
+        )
+        state["boards"].append({"id": board_2, "projectId": project_id})
+        await processor.process_event(
+            {
+                "event_id": "pr171-mb-5",
+                "event_type": "BoardCreated",
+                "entity_type": "Board",
+                "entity_id": board_2,
+                "user_id": owner_id,
+                "project_id": project_id,
+                "board_id": board_2,
+                "payload": {},
+                "occurred_at": "2031-09-12 09:20:00",
+            },
+        )
+
+        async with session_factory() as session:
+            calc = TaskLoadCalculator(
+                repository=UserTaskLoadRepository(session),
+                summary_repository=AnalyticsSummaryRepository(session),
+            )
+            owner_company = await calc.calculate_user_company_membership(owner_id)
+            assert owner_company.companies_count == 1
+            assert owner_company.role_distribution == {"owner": 1}
+
+            owner_proj = await calc.calculate_user_project_load(owner_id)
+            assert owner_proj.active_projects_count == 1
+            assert owner_proj.accessible_boards_count == 2
+
+            invited_proj = await calc.calculate_user_project_load(invited_user_id)
+            assert invited_proj.active_projects_count == 1
+            assert invited_proj.accessible_boards_count == 2
+    finally:
+        async with session_factory() as cleanup_session:
+            await cleanup_session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.period_start == event_day,
+                    AnalyticsSummaryModel.period_end == event_day,
+                ),
+            )
+            await cleanup_session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.scope_type == "user",
+                    AnalyticsSummaryModel.scope_id.in_([owner_id, invited_user_id]),
+                ),
+            )
+            await cleanup_session.commit()
+        await php_client.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_php_project_membership_changes_recalculate_ktu() -> None:
+    """ProjectMemberAdded, InvitationAccepted, and ProjectMemberRemoved recalculate KTU."""
+    import httpx
+
+    from app.infrastructure.php_client import PHPClient
+
+    engine = create_async_engine(MYSQL_DSN, pool_pre_ping=True)
+    session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    project_id = 989_501
+    board_id = 989_502
+    col_done = 989_511
+    task_id = 989_521
+    owner_id = 989_531
+    member_added_id = 989_532
+    member_invited_id = 989_533
+    event_day = dt.date(2031, 9, 15)
+    period_start = dt.date(2031, 9, 1)
+    period_end = dt.date(2031, 9, 30)
+
+    members_state: list[dict[str, int | str]] = [{"userId": owner_id, "role": "owner"}]
+
+    async def php_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/project/{project_id}/board":
+            return httpx.Response(200, json={"items": [{"id": board_id, "projectId": project_id}]})
+        if request.url.path == f"/board/{board_id}/column":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": col_done, "name": "Done", "isFinal": True}]},
+            )
+        if request.url.path == f"/project/{project_id}/member":
+            return httpx.Response(200, json=list(members_state))
+        if request.url.path == "/task-priority":
+            return httpx.Response(200, json={"items": []})
+        if request.url.path == "/task" and request.url.params.get("boardId") == str(board_id):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": task_id,
+                            "boardId": board_id,
+                            "columnId": col_done,
+                            "assignedTo": owner_id,
+                            "createdAt": "2031-09-15T09:00:00Z",
+                            "updatedAt": "2031-09-15T09:30:00Z",
+                        },
+                    ],
+                },
+            )
+        if request.url.path == f"/task/{task_id}/sticker":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 1, "name": "SP", "data": {"value": 8}}]},
+            )
+        return httpx.Response(404, json={"error": "Not found"})
+
+    php_client = PHPClient(
+        base_url="http://webserver",
+        transport=httpx.MockTransport(php_handler),
+    )
+    await php_client.connect()
+    processor = build_default_event_processor(engine, php_client=php_client)
+
+    try:
+        members_state.append({"userId": member_added_id, "role": "developer"})
+        await processor.process_event(
+            {
+                "event_id": "pr171-ktu-1",
+                "event_type": "ProjectMemberAdded",
+                "entity_type": "Project",
+                "entity_id": project_id,
+                "user_id": owner_id,
+                "project_id": project_id,
+                "payload": {"user_id": member_added_id, "role": "developer"},
+                "occurred_at": "2031-09-15 10:00:00",
+            },
+        )
+        async with session_factory() as session:
+            rows = await KtuRepository(session).get_by_project(
+                project_id=project_id,
+                period_start=period_start,
+                period_end=period_end,
+            )
+            by_user = {row.user_id: row.ktu_value for row in rows}
+            assert by_user == {owner_id: Decimal("100.00"), member_added_id: Decimal("0.00")}
+
+        members_state.append({"userId": member_invited_id, "role": "member"})
+        await processor.process_event(
+            {
+                "event_id": "pr171-ktu-2",
+                "event_type": "InvitationAccepted",
+                "entity_type": "Invitation",
+                "entity_id": 66601,
+                "user_id": member_invited_id,
+                "project_id": project_id,
+                "payload": {},
+                "occurred_at": "2031-09-15 10:05:00",
+            },
+        )
+        async with session_factory() as session:
+            rows = await KtuRepository(session).get_by_project(
+                project_id=project_id,
+                period_start=period_start,
+                period_end=period_end,
+            )
+            by_user = {row.user_id: row.ktu_value for row in rows}
+            assert by_user == {
+                owner_id: Decimal("100.00"),
+                member_added_id: Decimal("0.00"),
+                member_invited_id: Decimal("0.00"),
+            }
+
+        members_state[:] = [m for m in members_state if m["userId"] != member_added_id]
+        await processor.process_event(
+            {
+                "event_id": "pr171-ktu-3",
+                "event_type": "ProjectMemberRemoved",
+                "entity_type": "Project",
+                "entity_id": project_id,
+                "user_id": owner_id,
+                "project_id": project_id,
+                "payload": {"user_id": member_added_id},
+                "occurred_at": "2031-09-15 10:10:00",
+            },
+        )
+        async with session_factory() as session:
+            rows = await KtuRepository(session).get_by_project(
+                project_id=project_id,
+                period_start=period_start,
+                period_end=period_end,
+            )
+            by_user = {row.user_id: row.ktu_value for row in rows}
+            assert member_added_id not in by_user
+            assert by_user == {owner_id: Decimal("100.00"), member_invited_id: Decimal("0.00")}
+    finally:
+        async with session_factory() as cleanup_session:
+            await cleanup_session.execute(
+                delete(KtuRecordModel).where(KtuRecordModel.project_id == project_id),
+            )
+            await cleanup_session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.period_start == event_day,
+                    AnalyticsSummaryModel.period_end == event_day,
+                ),
+            )
+            await cleanup_session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.scope_type == "user",
+                    AnalyticsSummaryModel.scope_id.in_(
+                        [owner_id, member_added_id, member_invited_id]
+                    ),
                 ),
             )
             await cleanup_session.commit()

@@ -113,6 +113,7 @@ class TaskAnalyticsListener
 
         $metadata = [
             'column_id' => $event->getColumnId(),
+            'assignedTo' => $event->getAssignedTo(),
         ];
 
         $data = [

@@ -252,6 +252,28 @@ def _extract_metadata_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
+_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = (
+    "assignee_id",
+    "assigneeId",
+    "executor_id",
+    "executorId",
+    "assigned_to",
+    "assignedTo",
+)
+
+
+def _has_explicit_assignee_key(
+    payload: Mapping[str, Any],
+    metadata: Mapping[str, Any] | None = None,
+) -> bool:
+    for key in _EXPLICIT_ASSIGNEE_KEYS:
+        if key in payload:
+            return True
+        if metadata is not None and key in metadata:
+            return True
+    return False
+
+
 def _extract_int_from_mapping(source: Mapping[str, Any], *keys: str) -> int | None:
     for key in keys:
         value = source.get(key)
@@ -941,11 +963,15 @@ class SummaryCalculator:
             return _TaskState()
 
         by_key = {row.metric_key: int(round(float(row.metric_value))) for row in rows}
+        raw_assignee_id = by_key.get(_STATE_ASSIGNEE_ID)
+        resolved_assignee_id = (
+            raw_assignee_id if (raw_assignee_id is not None and raw_assignee_id > 0) else None
+        )
         return _TaskState(
             exists=True,
             is_completed=bool(by_key.get(_STATE_IS_COMPLETED, 0)),
             is_deleted=bool(by_key.get(_STATE_IS_DELETED, 0)),
-            assignee_id=by_key.get(_STATE_ASSIGNEE_ID),
+            assignee_id=resolved_assignee_id,
             created_ts=by_key.get(_STATE_CREATED_TS),
             completed_ts=by_key.get(_STATE_COMPLETED_TS),
             lifetime_counted=bool(by_key.get(_STATE_LIFETIME_COUNTED, 0)),
@@ -966,9 +992,10 @@ class SummaryCalculator:
             _STATE_IS_DELETED: 1 if state.is_deleted else 0,
             _STATE_LIFETIME_COUNTED: 1 if state.lifetime_counted else 0,
             _STATE_LIFETIME_SECONDS: max(state.lifetime_seconds, 0),
+            _STATE_ASSIGNEE_ID: (
+                state.assignee_id if state.assignee_id is not None and state.assignee_id > 0 else 0
+            ),
         }
-        if state.assignee_id is not None:
-            fields[_STATE_ASSIGNEE_ID] = state.assignee_id
         if state.created_ts is not None:
             fields[_STATE_CREATED_TS] = state.created_ts
         if state.completed_ts is not None:
@@ -1761,9 +1788,13 @@ class SummaryCalculator:
             state.is_completed = is_comp
             state.is_deleted = False
             state.created_ts = created_ts
-            if explicit_assignee_id is not None:
-                state.assignee_id = explicit_assignee_id
-            elif actor_user_id is not None:
+            if raw_event == "TaskCreated" or _has_explicit_assignee_key(payload, metadata):
+                state.assignee_id = (
+                    explicit_assignee_id
+                    if (explicit_assignee_id is not None and explicit_assignee_id > 0)
+                    else None
+                )
+            elif actor_user_id is not None and actor_user_id > 0:
                 state.assignee_id = actor_user_id
             if is_comp:
                 state.completed_ts = created_ts
@@ -1926,16 +1957,22 @@ class SummaryCalculator:
                 }
                 _add_deltas("user", new_uid, new_task_deltas)
 
-            if new_uid is not None:
+            if new_uid is not None or old_uid is not None:
                 state.exists = True
-                state.assignee_id = new_uid
+                state.assignee_id = new_uid if (new_uid is not None and new_uid > 0) else None
                 state_dirty = True
         else:
-            task_owner_id = (
-                explicit_assignee_id
-                if explicit_assignee_id is not None
-                else (state.assignee_id if state.assignee_id is not None else actor_user_id)
-            )
+            has_explicit_assignee = _has_explicit_assignee_key(payload, metadata)
+            if raw_event == "TaskCreated" or has_explicit_assignee:
+                task_owner_id = (
+                    explicit_assignee_id
+                    if (explicit_assignee_id is not None and explicit_assignee_id > 0)
+                    else None
+                )
+            elif state.exists:
+                task_owner_id = state.assignee_id
+            else:
+                task_owner_id = actor_user_id
             action_user_id = actor_user_id if actor_user_id is not None else task_owner_id
 
             if action_user_id is not None and action_user_id > 0:
