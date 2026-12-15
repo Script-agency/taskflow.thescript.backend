@@ -1268,9 +1268,12 @@ async def test_rebuild_endpoint_end_to_end_mysql(
         assert len(closed_todo) == 1
         assert closed_todo[0].dwell_seconds == 3600
 
-        assert len(ktu_rows) == 1
-        assert ktu_rows[0].user_id == TEST_MEMBER_ID
-        assert Decimal(ktu_rows[0].ktu_value) == Decimal("100.00")
+        assert len(ktu_rows) == 2
+        ktu_by_user = {row.user_id: Decimal(row.ktu_value) for row in ktu_rows}
+        assert ktu_by_user == {
+            TEST_MEMBER_ID: Decimal("100.00"),
+            TEST_COLLEAGUE_ID: Decimal("0.00"),
+        }
 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -1280,9 +1283,10 @@ async def test_rebuild_endpoint_end_to_end_mysql(
             )
             assert resp_ktu.status_code == 200
             ktu_items = resp_ktu.json()["items"]
-            assert len(ktu_items) == 1
-            assert ktu_items[0]["userId"] == TEST_MEMBER_ID
-            assert ktu_items[0]["ktuValue"] == 100.0
+            assert [(item["userId"], item["ktuValue"]) for item in ktu_items] == [
+                (TEST_MEMBER_ID, 100.0),
+                (TEST_COLLEAGUE_ID, 0.0),
+            ]
     finally:
         if had_redis_attr:
             app.state.redis = prev_redis

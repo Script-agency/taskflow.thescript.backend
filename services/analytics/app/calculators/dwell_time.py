@@ -13,12 +13,8 @@ __all__ = [
     "format_dwell_human",
 ]
 
-_CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreatedEvent", "task.created", "task_created"},
-)
-_MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumnEvent", "task.moved", "task_moved"},
-)
+_EVENT_TASK_CREATED = "TaskCreated"
+_EVENT_TASK_MOVED = "TaskMovedToColumn"
 
 
 @dataclass(frozen=True)
@@ -43,7 +39,7 @@ class ColumnDwellTimeDto:
         )
 
 
-def _normalize_datetime(value: dt.datetime | str | int | float | None) -> dt.datetime:
+def _normalize_datetime(value: dt.datetime | str | None) -> dt.datetime:
     """Приводит дату/время события к naive UTC с точностью до секунд."""
     if value is None:
         return dt.datetime.now(dt.UTC).replace(tzinfo=None, microsecond=0)
@@ -51,11 +47,6 @@ def _normalize_datetime(value: dt.datetime | str | int | float | None) -> dt.dat
         if value.tzinfo is not None:
             value = value.astimezone(dt.UTC).replace(tzinfo=None)
         return value.replace(microsecond=0)
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return dt.datetime.fromtimestamp(value, tz=dt.UTC).replace(
-            tzinfo=None,
-            microsecond=0,
-        )
     if isinstance(value, str) and value.strip():
         raw = value.strip().replace("Z", "+00:00")
         try:
@@ -77,76 +68,47 @@ def _normalize_period_bound(
     return value
 
 
-def _extract_int_from_mapping(source: Mapping[str, Any], *keys: str) -> int | None:
-    """Извлекает целое число по первому найденному ключу из одного словаря."""
-    for key in keys:
-        value = source.get(key)
-        if value is None or isinstance(value, bool):
-            continue
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str) and value.strip():
-            try:
-                return int(value.strip())
-            except ValueError as exc:
-                raise ValueError(f"Invalid integer field {key}={value!r}") from exc
-    return None
-
-
-def _extract_int(
-    payload: Mapping[str, Any],
-    *keys: str,
-    metadata: Mapping[str, Any] | None = None,
-) -> int | None:
-    """Извлекает целое число по приоритету ключей из payload с fallback на metadata."""
-    sources: tuple[Mapping[str, Any], ...] = (
-        (payload, metadata) if metadata is not None else (payload,)
-    )
-    for key in keys:
-        for source in sources:
-            value = _extract_int_from_mapping(source, key)
-            if value is not None:
-                return value
-    return None
-
-
-def _require_int(
-    payload: Mapping[str, Any],
-    field_label: str,
-    *keys: str,
-    metadata: Mapping[str, Any] | None = None,
-) -> int:
-    """Извлекает обязательное целое поле из payload/metadata или бросает ValueError."""
-    value = _extract_int(payload, *keys, metadata=metadata)
+def _parse_int(source: Mapping[str, Any], key: str) -> int | None:
+    """Извлекает опциональное целое поле по точному ключу."""
+    value = source.get(key)
     if value is None:
-        raise ValueError(f"Missing required field: {field_label}")
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid integer field {key}={value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return int(value.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer field {key}={value!r}") from exc
+    raise ValueError(f"Invalid integer field {key}={value!r}")
+
+
+def _require_int(source: Mapping[str, Any], key: str) -> int:
+    """Извлекает обязательное целое поле по точному ключу или бросает ValueError."""
+    value = _parse_int(source, key)
+    if value is None:
+        raise ValueError(f"Missing required field: {key}")
     return value
 
 
-def _extract_event_timestamp(
-    payload: Mapping[str, Any],
-    *,
-    metadata: Mapping[str, Any] | None = None,
-) -> dt.datetime:
-    """Извлекает и нормализует метку времени события из payload или metadata."""
-    timestamp_keys = (
-        "occurred_at",
-        "occurredAt",
-        "moved_at",
-        "movedAt",
-        "created_at",
-        "createdAt",
-        "timestamp",
-        "event_time",
-    )
-    sources: tuple[Mapping[str, Any], ...] = (
-        (payload, metadata) if metadata is not None else (payload,)
-    )
-    for key in timestamp_keys:
-        for source in sources:
-            if source.get(key) is not None:
-                return _normalize_datetime(source[key])
-    return _normalize_datetime(None)
+def _extract_event_timestamp(payload: Mapping[str, Any]) -> dt.datetime:
+    """Извлекает обязательное время события из occurred_at (Redis) или created_at (action_log)."""
+    raw_dt = payload.get("occurred_at")
+    if raw_dt is None:
+        raw_dt = payload.get("created_at")
+    if raw_dt is None:
+        raise ValueError("Missing required field: occurred_at")
+    return _normalize_datetime(raw_dt)
+
+
+def _extract_metadata(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Извлекает словарь метаданных события из payload (Redis) или metadata (action_log)."""
+    raw_meta = payload.get("payload")
+    if not isinstance(raw_meta, Mapping):
+        raw_meta = payload.get("metadata")
+    return raw_meta if isinstance(raw_meta, Mapping) else {}
 
 
 class DwellTimeCalculator:
@@ -163,7 +125,7 @@ class DwellTimeCalculator:
         column_id: int,
         project_id: int,
         board_id: int,
-        entered_at: dt.datetime | str | int | float | None = None,
+        entered_at: dt.datetime | str | None = None,
         user_id: int | None = None,
     ) -> TaskDwellTimeModel:
         """Создаёт запись входа задачи в начальную колонку (left_at = NULL)."""
@@ -185,21 +147,17 @@ class DwellTimeCalculator:
         new_column_id: int,
         project_id: int,
         board_id: int,
-        moved_at: dt.datetime | str | int | float | None = None,
+        moved_at: dt.datetime | str | None = None,
         user_id: int | None = None,
-    ) -> tuple[TaskDwellTimeModel | None, TaskDwellTimeModel]:
+    ) -> tuple[TaskDwellTimeModel | None, TaskDwellTimeModel | None]:
         """Закрывает открытый интервал в old_column_id и открывает новый в new_column_id."""
         normalized_moved = _normalize_datetime(moved_at)
         if old_column_id == new_column_id:
-            current = await self._repository.open_interval(
+            existing = await self._repository.get_open_interval(
                 task_id=task_id,
                 column_id=new_column_id,
-                project_id=project_id,
-                board_id=board_id,
-                entered_at=normalized_moved,
-                user_id=user_id,
             )
-            return None, current
+            return None, existing
 
         closed = await self._repository.close_interval(
             task_id=task_id,
@@ -217,59 +175,26 @@ class DwellTimeCalculator:
         return closed, opened
 
     async def handle_event(self, payload: Mapping[str, Any]) -> None:
-        """Маршрутизирует сырой словарь события (Redis/EventProcessor/analytics_action_log)."""
-        raw_event = payload.get("event_type") or payload.get("action_type") or payload.get("event")
-        if not isinstance(raw_event, str) or not raw_event:
+        """Обрабатывает событие PHP-контракта (RedisEventPublisher / analytics_action_log)."""
+        event_type = payload.get("event_type") or payload.get("action_type")
+        if not isinstance(event_type, str) or not event_type:
             raise ValueError("Missing required field: event_type")
+        if event_type not in (_EVENT_TASK_CREATED, _EVENT_TASK_MOVED):
+            raise ValueError(f"Unsupported dwell_time event: {event_type}")
 
-        raw_metadata = payload.get("metadata")
-        metadata: Mapping[str, Any] | None = (
-            raw_metadata if isinstance(raw_metadata, Mapping) else None
-        )
+        entity_type = payload.get("entity_type")
+        if entity_type != "Task":
+            raise ValueError(f"Unsupported entity_type: {entity_type!r}")
 
-        entity_type = payload.get("entity_type") or payload.get("entityType")
-        is_task_entity = entity_type is None or (
-            isinstance(entity_type, str) and entity_type.strip().lower() == "task"
-        )
-        task_keys: tuple[str, ...] = (
-            ("task_id", "taskId", "entity_id", "entityId")
-            if is_task_entity
-            else ("task_id", "taskId")
-        )
+        task_id = _require_int(payload, "entity_id")
+        project_id = _require_int(payload, "project_id")
+        board_id = _require_int(payload, "board_id")
+        user_id = _parse_int(payload, "user_id")
+        event_dt = _extract_event_timestamp(payload)
+        metadata = _extract_metadata(payload)
 
-        task_id = _require_int(payload, "task_id", *task_keys, metadata=metadata)
-        project_id = _require_int(
-            payload,
-            "project_id",
-            "project_id",
-            "projectId",
-            metadata=metadata,
-        )
-        board_id = _require_int(
-            payload,
-            "board_id",
-            "board_id",
-            "boardId",
-            metadata=metadata,
-        )
-        event_dt = _extract_event_timestamp(payload, metadata=metadata)
-
-        if raw_event in _CREATED_EVENTS:
-            column_id = _require_int(
-                payload,
-                "column_id",
-                "column_id",
-                "columnId",
-                metadata=metadata,
-            )
-            user_id = _extract_int(
-                payload,
-                "created_by",
-                "createdBy",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
+        if event_type == _EVENT_TASK_CREATED:
+            column_id = _require_int(metadata, "column_id")
             await self.handle_task_created(
                 task_id=task_id,
                 column_id=column_id,
@@ -280,47 +205,19 @@ class DwellTimeCalculator:
             )
             return
 
-        if raw_event in _MOVED_EVENTS:
-            old_column_id = _require_int(
-                payload,
-                "old_column_id",
-                "old_column_id",
-                "oldColumnId",
-                "from_column_id",
-                "fromColumnId",
-                metadata=metadata,
-            )
-            new_column_id = _require_int(
-                payload,
-                "new_column_id",
-                "new_column_id",
-                "newColumnId",
-                "to_column_id",
-                "toColumnId",
-                "column_id",
-                "columnId",
-                metadata=metadata,
-            )
-            user_id = _extract_int(
-                payload,
-                "moved_by",
-                "movedBy",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
-            await self.handle_task_moved(
-                task_id=task_id,
-                old_column_id=old_column_id,
-                new_column_id=new_column_id,
-                project_id=project_id,
-                board_id=board_id,
-                moved_at=event_dt,
-                user_id=user_id,
-            )
+        old_column_id = _require_int(metadata, "oldColumnId")
+        new_column_id = _require_int(metadata, "newColumnId")
+        if old_column_id == new_column_id:
             return
-
-        raise ValueError(f"Unsupported dwell_time event: {raw_event}")
+        await self.handle_task_moved(
+            task_id=task_id,
+            old_column_id=old_column_id,
+            new_column_id=new_column_id,
+            project_id=project_id,
+            board_id=board_id,
+            moved_at=event_dt,
+            user_id=user_id,
+        )
 
     async def calculate_by_task(
         self,
@@ -411,42 +308,51 @@ class DwellTimeCalculator:
         final_column_ids: Collection[int] | None = None,
         column_names: Mapping[int, str] | None = None,
     ) -> list[ColumnDwellTimeDto]:
-        """Формирует список ColumnDwellTimeDto с учётом финальных колонок и форматирования."""
+        """Формирует список ColumnDwellTimeDto с учётом всех колонок из column_names и финальных."""
         final_ids = set(final_column_ids) if final_column_ids is not None else set()
         names = column_names or {}
-        items: list[ColumnDwellTimeDto] = []
+        stats_by_column = {stat.column_id: stat for stat in stats}
 
+        ordered_column_ids: list[int] = list(names.keys())
         for stat in stats:
-            col_name = names.get(stat.column_id, f"Column {stat.column_id}")
-            if stat.column_id in final_ids:
+            if stat.column_id not in names:
+                ordered_column_ids.append(stat.column_id)
+
+        items: list[ColumnDwellTimeDto] = []
+        for column_id in ordered_column_ids:
+            col_stat = stats_by_column.get(column_id)
+            col_name = names.get(column_id, f"Column {column_id}")
+            task_count = col_stat.task_count if col_stat is not None else 0
+
+            if column_id in final_ids:
                 items.append(
                     ColumnDwellTimeDto(
-                        column_id=stat.column_id,
+                        column_id=column_id,
                         column_name=col_name,
                         avg_dwell_seconds=None,
                         avg_dwell_human=format_dwell_human(None, is_final=True),
-                        task_count=stat.task_count,
+                        task_count=task_count,
                         total_dwell_seconds=None,
                     ),
                 )
                 continue
 
-            if stat.avg_dwell_seconds is None:
+            if col_stat is None or col_stat.avg_dwell_seconds is None:
                 avg_seconds = 0
                 total_seconds = 0
             else:
-                avg_seconds = int(round(stat.avg_dwell_seconds))
+                avg_seconds = int(round(col_stat.avg_dwell_seconds))
                 total_seconds = (
-                    stat.total_dwell_seconds if stat.total_dwell_seconds is not None else 0
+                    col_stat.total_dwell_seconds if col_stat.total_dwell_seconds is not None else 0
                 )
 
             items.append(
                 ColumnDwellTimeDto(
-                    column_id=stat.column_id,
+                    column_id=column_id,
                     column_name=col_name,
                     avg_dwell_seconds=avg_seconds,
                     avg_dwell_human=format_dwell_human(avg_seconds, is_final=False),
-                    task_count=stat.task_count,
+                    task_count=task_count,
                     total_dwell_seconds=total_seconds,
                 ),
             )

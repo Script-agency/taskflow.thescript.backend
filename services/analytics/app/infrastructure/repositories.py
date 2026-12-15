@@ -79,6 +79,17 @@ class UserLoadAverage:
     days_count: int
 
 
+@dataclass(frozen=True)
+class KtuUpsertPayload:
+    """Данные одной записи КТУ для пакетного сохранения за период проекта."""
+
+    user_id: int
+    user_sp_sum: Decimal
+    total_sp_sum: Decimal
+    ktu_value: Decimal
+    calculated_at: dt.datetime
+
+
 def _to_start_datetime(value: dt.datetime | dt.date) -> dt.datetime:
     """Приводит начало периода к datetime (00:00:00 для date)."""
     if isinstance(value, dt.datetime):
@@ -503,6 +514,25 @@ class TaskDwellTimeRepository:
                 await self._session.flush()
             return record
 
+    async def get_open_interval(
+        self,
+        *,
+        task_id: int,
+        column_id: int,
+    ) -> TaskDwellTimeModel | None:
+        """Возвращает текущий открытый интервал задачи в указанной колонке (или None)."""
+        stmt = (
+            select(TaskDwellTimeModel)
+            .where(
+                TaskDwellTimeModel.task_id == task_id,
+                TaskDwellTimeModel.column_id == column_id,
+                TaskDwellTimeModel.left_at.is_(None),
+            )
+            .order_by(TaskDwellTimeModel.entered_at.desc(), TaskDwellTimeModel.id.desc())
+            .limit(1)
+        )
+        return await self._session.scalar(stmt)
+
     async def get_average_by_column(
         self,
         *,
@@ -760,6 +790,7 @@ class KtuRepository:
                 KtuRecordModel.period_start == period_start,
                 KtuRecordModel.period_end == period_end,
             )
+            .with_for_update()
             .execution_options(populate_existing=True)
         )
         saved = await self._session.scalar(saved_stmt)
@@ -830,6 +861,62 @@ class KtuRepository:
             filters.append(KtuRecordModel.user_id.notin_(exclude_user_ids))
         result = await self._session.execute(delete(KtuRecordModel).where(*filters))
         return int(getattr(result, "rowcount", 0) or 0)
+
+    async def replace_project_period(
+        self,
+        *,
+        project_id: int,
+        period_start: dt.date,
+        period_end: dt.date,
+        records: Sequence[KtuUpsertPayload],
+        commit: bool = True,
+    ) -> list[KtuRecordModel]:
+        """Атомарно заменяет записи КТУ проекта за период под MySQL advisory-блокировкой."""
+        _validate_period(period_start, period_end)
+        async with _mysql_advisory_lock(
+            self._session,
+            "ktu",
+            project_id,
+            period_start.isoformat(),
+            period_end.isoformat(),
+        ):
+            if not records:
+                await self.delete_by_project_period(
+                    project_id=project_id,
+                    period_start=period_start,
+                    period_end=period_end,
+                )
+                if commit:
+                    await self._session.commit()
+                else:
+                    await self._session.flush()
+                return []
+
+            saved: list[KtuRecordModel] = []
+            for item in sorted(records, key=lambda rec: rec.user_id):
+                row = await self.upsert_ktu(
+                    user_id=item.user_id,
+                    project_id=project_id,
+                    period_start=period_start,
+                    period_end=period_end,
+                    user_sp_sum=item.user_sp_sum,
+                    total_sp_sum=item.total_sp_sum,
+                    ktu_value=item.ktu_value,
+                    calculated_at=item.calculated_at,
+                )
+                saved.append(row)
+
+            await self.delete_by_project_period(
+                project_id=project_id,
+                period_start=period_start,
+                period_end=period_end,
+                exclude_user_ids=[item.user_id for item in records],
+            )
+            if commit:
+                await self._session.commit()
+            else:
+                await self._session.flush()
+            return saved
 
     async def commit(self) -> None:
         """Фиксирует текущую транзакцию сессии БД."""

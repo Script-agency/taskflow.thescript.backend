@@ -1,17 +1,15 @@
 import calendar
 import datetime as dt
-import json
-import math
-import re
+import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from app.infrastructure.db import KtuRecordModel
-from app.infrastructure.php_client import PHPClient
-from app.infrastructure.repositories import KtuRepository
-from app.schemas import ProjectKtuItem
+from app.infrastructure.php_client import PHPClient, PHPNotFoundError
+from app.infrastructure.repositories import KtuRepository, KtuUpsertPayload
+from app.schemas import ProjectKtuItem, get_current_analytics_date
 
 __all__ = [
     "KtuCalculator",
@@ -20,26 +18,17 @@ __all__ = [
     "resolve_ktu_period",
 ]
 
+logger = logging.getLogger(__name__)
+
 _TWO_PLACES = Decimal("0.01")
 _HUNDRED = Decimal("100")
 _ZERO = Decimal("0")
 _ZERO_Q = Decimal("0.00")
 _MAX_KTU = Decimal("100.00")
 
-_SP_NAME_RE = re.compile(r"^(?:sp|story[\s_-]*points?)$", re.IGNORECASE)
-_SP_VALUE_RE = re.compile(
-    r"(?:(?:^|[\s:=-])(?:sp|story[\s_-]*points?)\s*[:=\-]?\s*(\d+(?:[.,]\d+)?)"
-    r"|(\d+(?:[.,]\d+)?)\s*(?:sp|story[\s_-]*points?)(?:\b|$))",
-    re.IGNORECASE,
-)
-_COMPLEXITY_NAME_RE = re.compile(
-    r"^(?:complexity|сложность)(?:\s*[:=\-]\s*(.+)|\s+(\S+))?$",
-    re.IGNORECASE,
-)
-_DIFFICULTY_NAME_RE = re.compile(
-    r"^difficulty(?:\s*[:=\-]\s*(.+)|\s+(\S+))?$",
-    re.IGNORECASE,
-)
+_SP_STICKER_NAME = "SP"
+_COMPLEXITY_STICKER_NAME = "complexity"
+_DIFFICULTY_STICKER_NAME = "difficulty"
 
 
 @dataclass(frozen=True)
@@ -89,7 +78,7 @@ def resolve_ktu_period(
     reference_date: dt.date | None = None,
 ) -> tuple[dt.date, dt.date]:
     """Возвращает границы периода расчёта КТУ (по умолчанию — текущий календарный месяц)."""
-    ref = reference_date or dt.datetime.now(dt.UTC).date()
+    ref = reference_date or get_current_analytics_date()
     if period_start is None and period_end is None:
         last_day = calendar.monthrange(ref.year, ref.month)[1]
         return ref.replace(day=1), ref.replace(day=last_day)
@@ -124,11 +113,13 @@ def _to_positive_decimal(value: Any) -> Decimal | None:
         dec = Decimal(value)
         return dec if dec > _ZERO else None
     if isinstance(value, float):
-        if not math.isfinite(value) or value <= 0:
+        try:
+            dec = Decimal(str(value))
+        except InvalidOperation:
             return None
-        return Decimal(str(value))
+        return dec if dec.is_finite() and dec > _ZERO else None
     if isinstance(value, str):
-        cleaned = value.strip().replace(",", ".")
+        cleaned = value.strip()
         if not cleaned:
             return None
         try:
@@ -139,176 +130,109 @@ def _to_positive_decimal(value: Any) -> Decimal | None:
     return None
 
 
-def _parse_sticker_data(raw_data: Any) -> Any:
-    """Распарсивает JSON-строку поля data стикера, если это валидный JSON."""
-    if isinstance(raw_data, str):
-        try:
-            return json.loads(raw_data)
-        except json.JSONDecodeError:
-            return raw_data
-    return raw_data
-
-
-def _extract_sticker_sp(sticker: Mapping[str, Any]) -> Decimal | None:
-    """Извлекает числовое значение SP из одного стикера задачи."""
-    name = str(sticker.get("name") or "").strip()
-    data = _parse_sticker_data(sticker.get("data"))
-    lower_data = {str(k).lower(): v for k, v in data.items()} if isinstance(data, Mapping) else {}
-
-    for key in ("sp", "storypoints", "story_points"):
-        if key in lower_data:
-            val = _to_positive_decimal(lower_data[key])
-            if val is not None:
-                return val
-
-    name_match = _SP_VALUE_RE.search(name)
-    if not (_SP_NAME_RE.match(name) or name_match):
+def _extract_sticker_value(sticker: Mapping[str, Any], expected_name: str) -> Decimal | None:
+    """Извлекает число из стикера формата {'name': expected_name, 'data': {'value': N > 0}}."""
+    name = sticker.get("name")
+    if not isinstance(name, str) or name.strip() != expected_name:
         return None
-
-    for key in ("value", "points", "amount", "score", "weight", "count"):
-        if key in lower_data:
-            val = _to_positive_decimal(lower_data[key])
-            if val is not None:
-                return val
-
+    data = sticker.get("data")
     if not isinstance(data, Mapping):
-        val = _to_positive_decimal(data)
-        if val is not None:
-            return val
-
-    if name_match is not None:
-        return _to_positive_decimal(name_match.group(1) or name_match.group(2))
-    return None
-
-
-def _extract_sticker_complexity(sticker: Mapping[str, Any]) -> Decimal | None:
-    """Извлекает числовое значение complexity / difficulty из стикера."""
-    name = str(sticker.get("name") or "").strip()
-    data = _parse_sticker_data(sticker.get("data"))
-    lower_data = {str(k).lower(): v for k, v in data.items()} if isinstance(data, Mapping) else {}
-
-    for key in ("complexity", "difficulty"):
-        val = _to_positive_decimal(lower_data.get(key))
-        if val is not None:
-            return val
-
-    match = _COMPLEXITY_NAME_RE.match(name) or _DIFFICULTY_NAME_RE.match(name)
-    if match is None:
         return None
-
-    for key in ("value", "level", "score", "weight", "rating"):
-        val = _to_positive_decimal(lower_data.get(key))
-        if val is not None:
-            return val
-
-    if not isinstance(data, Mapping):
-        val = _to_positive_decimal(data)
-        if val is not None:
-            return val
-
-    return _to_positive_decimal(match.group(1) or match.group(2))
+    return _to_positive_decimal(data.get("value"))
 
 
 def extract_task_sp(task: Mapping[str, Any]) -> Decimal | None:
-    """Возвращает вес задачи (сумма SP-стикеров или complexity/difficulty) либо None.
+    """Возвращает вес задачи из стикеров TaskDto или None.
 
-    Мягко удалённые задачи и задачи без положительного SP/сложности возвращают None
+    Детерминированный приоритет источников (не зависит от порядка стикеров в массиве):
+    1. Сумма всех стикеров формата {"name": "SP", "data": {"value": N > 0}}.
+    2. Стикер формата {"name": "complexity", "data": {"value": N > 0}}.
+    3. Стикер формата {"name": "difficulty", "data": {"value": N > 0}}.
+
+    Мягко удалённые задачи (deletedAt) и задачи без валидного стикера возвращают None
     и полностью исключаются из расчёта КТУ.
     """
-    if bool(task.get("deletedAt")) or bool(task.get("deleted_at")):
+    if task.get("deletedAt"):
         return None
 
     raw_stickers = task.get("stickers")
-    stickers: list[Mapping[str, Any]] = []
-    if isinstance(raw_stickers, Sequence) and not isinstance(raw_stickers, (str, bytes)):
-        stickers = [s for s in raw_stickers if isinstance(s, Mapping)]
+    if not isinstance(raw_stickers, Sequence) or isinstance(raw_stickers, (str, bytes)):
+        return None
 
     sp_sum = _ZERO
-    for sticker in stickers:
-        sticker_sp = _extract_sticker_sp(sticker)
-        if sticker_sp is not None:
-            sp_sum += sticker_sp
+    complexity_val: Decimal | None = None
+    difficulty_val: Decimal | None = None
+
+    for sticker in raw_stickers:
+        if not isinstance(sticker, Mapping):
+            continue
+        sp_val = _extract_sticker_value(sticker, _SP_STICKER_NAME)
+        if sp_val is not None:
+            sp_sum += sp_val
+            continue
+        if complexity_val is None:
+            complexity_val = _extract_sticker_value(sticker, _COMPLEXITY_STICKER_NAME)
+        if difficulty_val is None:
+            difficulty_val = _extract_sticker_value(sticker, _DIFFICULTY_STICKER_NAME)
+
     if sp_sum > _ZERO:
         return sp_sum
+    if complexity_val is not None:
+        return complexity_val
+    return difficulty_val
 
-    for key in ("storyPoints", "story_points", "sp"):
-        direct_sp = _to_positive_decimal(task.get(key))
-        if direct_sp is not None:
-            return direct_sp
 
-    for key in ("complexity", "difficulty"):
-        direct_comp = _to_positive_decimal(task.get(key))
-        if direct_comp is not None:
-            return direct_comp
-
-    for sticker in stickers:
-        sticker_comp = _extract_sticker_complexity(sticker)
-        if sticker_comp is not None:
-            return sticker_comp
-
+def _extract_int(mapping: Mapping[str, Any], key: str) -> int | None:
+    """Извлекает целое число по точному ключу."""
+    value = mapping.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
     return None
 
 
-def _extract_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
-    """Извлекает целое число по первому найденному ключу."""
-    for key in keys:
-        value = mapping.get(key)
-        if value is None or isinstance(value, bool):
-            continue
-        if isinstance(value, int):
-            return value
-        if isinstance(value, str) and value.strip():
+def _parse_optional_date(mapping: Mapping[str, Any], key: str) -> tuple[bool, dt.date | None]:
+    """Разбирает поле даты TaskDto. Возвращает (поле_передано, дата_UTC_или_None)."""
+    if key not in mapping:
+        return False, None
+    value = mapping[key]
+    if value is None:
+        return False, None
+    if isinstance(value, str) and not value.strip():
+        return False, None
+    if isinstance(value, bool):
+        return True, None
+    if isinstance(value, dt.datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(dt.UTC)
+        return True, value.date()
+    if isinstance(value, dt.date):
+        return True, value
+    if isinstance(value, str):
+        raw = value.strip().replace("Z", "+00:00")
+        try:
+            parsed_dt = dt.datetime.fromisoformat(raw)
+        except ValueError:
             try:
-                return int(value.strip())
+                return True, dt.date.fromisoformat(raw)
             except ValueError:
-                continue
-    return None
-
-
-def _extract_date(mapping: Mapping[str, Any], *keys: str) -> dt.date | None:
-    """Извлекает дату (UTC) по первому валидному ключу из словаря."""
-    for key in keys:
-        value = mapping.get(key)
-        if value is None or isinstance(value, bool):
-            continue
-        if isinstance(value, dt.datetime):
-            if value.tzinfo is not None:
-                value = value.astimezone(dt.UTC)
-            return value.date()
-        if isinstance(value, dt.date):
-            return value
-        if isinstance(value, (int, float)):
-            if not math.isfinite(value):
-                continue
-            try:
-                return dt.datetime.fromtimestamp(value, tz=dt.UTC).date()
-            except (ValueError, OverflowError, OSError):
-                continue
-        if isinstance(value, str) and value.strip():
-            raw = value.strip().replace("Z", "+00:00")
-            try:
-                parsed_dt = dt.datetime.fromisoformat(raw)
-            except ValueError:
-                try:
-                    return dt.date.fromisoformat(raw[:10])
-                except ValueError:
-                    continue
-            if parsed_dt.tzinfo is not None:
-                parsed_dt = parsed_dt.astimezone(dt.UTC)
-            return parsed_dt.date()
-    return None
+                return True, None
+        if parsed_dt.tzinfo is not None:
+            parsed_dt = parsed_dt.astimezone(dt.UTC)
+        return True, parsed_dt.date()
+    return True, None
 
 
 def _is_task_completed(task: Mapping[str, Any], final_ids: frozenset[int]) -> bool:
-    """Определяет, находится ли задача в финальной колонке (завершена)."""
-    column_id = _extract_int(task, "columnId", "column_id")
-    if column_id is not None and column_id in final_ids:
-        return True
-    for key in ("isCompleted", "is_completed", "isFinal", "is_final"):
-        flag = task.get(key)
-        if isinstance(flag, bool) and flag:
-            return True
-    return False
+    """Определяет, находится ли задача в финальной колонке."""
+    column_id = _extract_int(task, "columnId")
+    return column_id is not None and column_id in final_ids
 
 
 def _is_task_in_period(
@@ -318,21 +242,34 @@ def _is_task_in_period(
     period_start: dt.date,
     period_end: dt.date,
 ) -> bool:
-    """Проверяет попадание задачи в период [period_start, period_end]."""
-    completed_date = _extract_date(task, "completedAt", "completed_at")
-    updated_date = _extract_date(task, "updatedAt", "updated_at")
-    created_date = _extract_date(task, "createdAt", "created_at")
+    """Проверяет попадание задачи в период [period_start, period_end].
 
-    if completed_date is None and updated_date is None and created_date is None:
-        return True
+    - Для завершённых задач используется дата фактического завершения (completedAt, если передана
+      из dwell_time/rebuild, иначе updatedAt, иначе createdAt): она должна лежать в периоде.
+    - Для незавершённых задач по п. 3.4 ТЗ задача входит в знаменатель периода, если она уже
+      существовала к концу периода (createdAt <= period_end), даже если в этом месяце не менялась.
+    - Невалидные строки дат и задачи без дат в период не попадают.
+    """
+    completed_present, completed_date = _parse_optional_date(task, "completedAt")
+    updated_present, updated_date = _parse_optional_date(task, "updatedAt")
+    created_present, created_date = _parse_optional_date(task, "createdAt")
+
+    if (
+        (completed_present and completed_date is None)
+        or (updated_present and updated_date is None)
+        or (created_present and created_date is None)
+    ):
+        return False
 
     if is_completed:
         ref_date = completed_date or updated_date or created_date
         return ref_date is not None and period_start <= ref_date <= period_end
 
-    if created_date is not None and period_start <= created_date <= period_end:
-        return True
-    return updated_date is not None and period_start <= updated_date <= period_end
+    if created_date is not None:
+        return created_date <= period_end
+    if updated_date is not None:
+        return updated_date <= period_end
+    return False
 
 
 class KtuCalculator:
@@ -388,15 +325,7 @@ class KtuCalculator:
                 continue
 
             total_sp += weight
-            assignee_id = _extract_int(
-                task,
-                "assignedTo",
-                "assigned_to",
-                "assigneeId",
-                "assignee_id",
-                "userId",
-                "user_id",
-            )
+            assignee_id = _extract_int(task, "assignedTo")
             if assignee_id is not None:
                 user_sp.setdefault(assignee_id, _ZERO)
                 if completed:
@@ -404,13 +333,13 @@ class KtuCalculator:
 
         if total_sp <= _ZERO:
             if persist:
-                await self._repository.delete_by_project_period(
+                await self._repository.replace_project_period(
                     project_id=project_id,
                     period_start=start,
                     period_end=end,
+                    records=(),
+                    commit=auto_commit,
                 )
-                if auto_commit:
-                    await self._repository.commit()
             return []
 
         total_sp_q = total_sp.quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
@@ -438,25 +367,22 @@ class KtuCalculator:
         results.sort(key=lambda item: (-item.ktu_value, item.user_id))
 
         if persist:
-            for item in results:
-                await self._repository.upsert_ktu(
-                    user_id=item.user_id,
-                    project_id=item.project_id,
-                    period_start=item.period_start,
-                    period_end=item.period_end,
-                    user_sp_sum=item.user_sp_sum,
-                    total_sp_sum=item.total_sp_sum,
-                    ktu_value=item.ktu_value,
-                    calculated_at=item.calculated_at,
-                )
-            await self._repository.delete_by_project_period(
+            await self._repository.replace_project_period(
                 project_id=project_id,
                 period_start=start,
                 period_end=end,
-                exclude_user_ids=[item.user_id for item in results],
+                records=[
+                    KtuUpsertPayload(
+                        user_id=item.user_id,
+                        user_sp_sum=item.user_sp_sum,
+                        total_sp_sum=item.total_sp_sum,
+                        ktu_value=item.ktu_value,
+                        calculated_at=item.calculated_at,
+                    )
+                    for item in results
+                ],
+                commit=auto_commit,
             )
-            if auto_commit:
-                await self._repository.commit()
 
         return results
 
@@ -471,7 +397,7 @@ class KtuCalculator:
         auto_commit: bool = True,
         calculated_at: dt.datetime | None = None,
     ) -> list[KtuRecordDto]:
-        """Загружает колонки и задачи проекта из PHP API и рассчитывает КТУ."""
+        """Загружает колонки, участников и задачи проекта из PHP API и рассчитывает КТУ."""
         if self._php_client is None:
             raise RuntimeError("PHPClient is required for calculate_for_project")
 
@@ -479,19 +405,34 @@ class KtuCalculator:
         final_column_ids: set[int] = set()
         for col in columns:
             col_id = _extract_int(col, "id")
-            if col_id is None:
-                continue
-            raw_final = col["isFinal"] if "isFinal" in col else col.get("is_final", False)
-            if bool(raw_final):
+            if col_id is not None and bool(col.get("isFinal", False)):
                 final_column_ids.add(col_id)
 
         tasks = await self._php_client.get_project_tasks_metadata(project_id, token=token)
+
+        member_ids: set[int] = set()
+        try:
+            members = await self._php_client.get_project_members(project_id, token=token)
+        except PHPNotFoundError:
+            logger.warning(
+                "Project members endpoint returned 404 for project_id=%d; "
+                "calculating without zero-task members",
+                project_id,
+            )
+            members = []
+
+        for member in members:
+            member_user_id = _extract_int(member, "userId")
+            if member_user_id is not None:
+                member_ids.add(member_user_id)
+
         return await self.calculate_from_tasks(
             project_id=project_id,
             tasks=tasks,
             final_column_ids=final_column_ids,
             period_start=period_start,
             period_end=period_end,
+            member_ids=member_ids or None,
             persist=persist,
             auto_commit=auto_commit,
             calculated_at=calculated_at,
@@ -504,11 +445,12 @@ class KtuCalculator:
         period_start: dt.date | None = None,
         period_end: dt.date | None = None,
     ) -> list[KtuRecordDto]:
-        """Читает сохранённые записи КТУ по проекту за период."""
+        """Читает сохранённые записи КТУ по проекту за период (по умолчанию — текущий месяц)."""
+        start, end = resolve_ktu_period(period_start, period_end)
         rows = await self._repository.get_by_project(
             project_id=project_id,
-            period_start=period_start,
-            period_end=period_end,
+            period_start=start,
+            period_end=end,
         )
         return [KtuRecordDto.from_model(row) for row in rows]
 
@@ -519,10 +461,11 @@ class KtuCalculator:
         period_start: dt.date | None = None,
         period_end: dt.date | None = None,
     ) -> list[KtuRecordDto]:
-        """Читает сохранённые записи КТУ пользователя по всем проектам."""
+        """Читает сохранённые записи КТУ пользователя по всем проектам (по умолчанию — месяц)."""
+        start, end = resolve_ktu_period(period_start, period_end)
         rows = await self._repository.get_by_user(
             user_id=user_id,
-            period_start=period_start,
-            period_end=period_end,
+            period_start=start,
+            period_end=end,
         )
         return [KtuRecordDto.from_model(row) for row in rows]

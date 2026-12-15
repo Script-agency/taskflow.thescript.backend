@@ -1753,3 +1753,148 @@ async def test_two_workers_replaying_one_move_do_not_duplicate_rows(
         assert len(load_rows) == 2
 
     assert sorted(acknowledged) == sorted([deliveries[0].message_id, deliveries[1].message_id] * 2)
+
+
+@pytest.mark.asyncio
+async def test_rebuild_replays_real_php_events_without_rollback(clean_db: None) -> None:
+    """Реальные PHP-события проходят RebuildService без откатов, а участник берётся из metadata."""
+    async with async_session_factory() as session:
+        session.add_all(
+            [
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="ProjectMemberAdded",
+                    entity_type="Project",
+                    entity_id=PROJECT_A,
+                    project_id=PROJECT_A,
+                    board_id=None,
+                    company_id=COMPANY_ID,
+                    metadata_={"user_id": USER_2, "role": "developer"},
+                    created_at=dt.datetime(2026, 12, 6, 9, 0, 0),
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="TaskCreated",
+                    entity_type="Task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"column_id": COL_TODO},
+                    created_at=dt.datetime(2026, 12, 6, 10, 0, 0),
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="TaskAssigned",
+                    entity_type="Task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"assignedTo": USER_2},
+                    created_at=dt.datetime(2026, 12, 6, 10, 30, 0),
+                ),
+                ActionLogModel(
+                    user_id=USER_2,
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_PROGRESS},
+                    created_at=dt.datetime(2026, 12, 6, 12, 0, 0),
+                ),
+            ],
+        )
+        await session.commit()
+
+    res = await RebuildService(engine).rebuild()
+    assert res.processed_events == 4
+    assert res.skipped_events == 0
+    assert res.dwell_time_records == 2
+    assert res.task_load_records >= 1
+
+    snap = await _snapshot_derived_tables()
+    user2_all_time = {
+        r[2]: int(r[3])
+        for r in snap["analytics_summary"]
+        if r[0] == "user" and r[1] == USER_2 and r[4] is None
+    }
+    user1_all_time = {
+        r[2]: int(r[3])
+        for r in snap["analytics_summary"]
+        if r[0] == "user" and r[1] == USER_1 and r[4] is None
+    }
+    assert user2_all_time.get("active_projects_count") == 1
+    assert user1_all_time.get("active_projects_count", 0) == 0
+
+
+@pytest.mark.asyncio
+async def test_rebuild_fallback_ktu_does_not_double_count_sp(clean_db: None) -> None:
+    """Fallback-пересчёт КТУ не задваивает SP при sticker.attached с metadata.sp."""
+    async with async_session_factory() as session:
+        session.add_all(
+            [
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assigneeId": USER_1, "storyPoints": 3},
+                    created_at=dt.datetime(2026, 12, 6, 10, 0, 0),
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="sticker.attached",
+                    entity_type="task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"sp": 5},
+                    created_at=dt.datetime(2026, 12, 6, 11, 0, 0),
+                ),
+                ActionLogModel(
+                    user_id=USER_1,
+                    action_type="task.completed",
+                    entity_type="task",
+                    entity_id=TASK_A1,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"assigneeId": USER_1},
+                    created_at=dt.datetime(2026, 12, 6, 12, 0, 0),
+                ),
+                ActionLogModel(
+                    user_id=USER_2,
+                    action_type="task.created",
+                    entity_type="task",
+                    entity_id=TASK_A2,
+                    project_id=PROJECT_A,
+                    board_id=BOARD_A,
+                    company_id=COMPANY_ID,
+                    metadata_={"columnId": COL_TODO, "assigneeId": USER_2, "storyPoints": 5},
+                    created_at=dt.datetime(2026, 12, 6, 10, 0, 0),
+                ),
+            ],
+        )
+        await session.commit()
+
+    res = await RebuildService(engine).rebuild()
+    assert res.skipped_events == 0
+
+    async with async_session_factory() as session:
+        ktu_row = await session.scalar(
+            select(KtuRecordModel).where(
+                KtuRecordModel.project_id == PROJECT_A,
+                KtuRecordModel.user_id == USER_1,
+            ),
+        )
+    assert ktu_row is not None
+    assert ktu_row.user_sp_sum == Decimal("5.00")
+    assert ktu_row.total_sp_sum == Decimal("10.00")
+    assert ktu_row.ktu_value == Decimal("50.00")
