@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -11,7 +12,7 @@ from app.calculators.ktu import KtuCalculator
 from app.calculators.summary import SummaryCalculator
 from app.calculators.task_load import TaskLoadCalculator
 from app.infrastructure.db import ActionLogModel
-from app.infrastructure.php_client import PHPClient
+from app.infrastructure.php_client import PHPClient, PHPClientError
 from app.infrastructure.redis_client import RedisClient
 from app.infrastructure.repositories import (
     ActionLogRepository,
@@ -108,6 +109,7 @@ class RebuildService:
 
         started_at = utc_now_naive()
         is_full_rebuild = project_id is None and period_start is None and period_end is None
+        effective_token = token if token is not None else (os.getenv("PHP_API_TOKEN") or None)
 
         affected_boards: set[int] = set()
         affected_users: set[int] = set()
@@ -120,213 +122,222 @@ class RebuildService:
         batches_processed = 0
         skipped_events = 0
 
-        async with rebuild_advisory_lock(
-            self._db_engine,
-            timeout_seconds=self._lock_timeout_seconds,
-        ):
-            async with self._session_factory() as session:
-                async with session.begin():
-                    final_columns_cache: dict[tuple[str, int], frozenset[int]] = {}
-                    scan_info: FilteredScanInfo | None = None
+        try:
+            async with rebuild_advisory_lock(
+                self._db_engine,
+                timeout_seconds=self._lock_timeout_seconds,
+            ):
+                async with self._session_factory() as session:
+                    async with session.begin():
+                        final_columns_cache: dict[tuple[str, int], frozenset[int]] = {}
+                        created_assignee_cache: dict[int, int | None] = {}
+                        scan_info: FilteredScanInfo | None = None
 
-                    if is_full_rebuild:
-                        await clear_all_derived_tables(
-                            session,
-                            clear_ktu=self._php_client is None,
-                        )
-                    else:
-                        scan_info = await scan_filtered_scope(
-                            session,
-                            project_id=project_id,
-                            period_start=period_start,
-                            period_end=period_end,
-                            batch_size=effective_batch_size,
-                        )
-                        affected_boards.update(scan_info.board_ids)
-                        affected_companies.update(scan_info.company_ids)
-                        affected_dates.update(scan_info.dates)
-                        affected_load_users.update(scan_info.user_ids)
-                        affected_users.update(scan_info.user_ids)
-
-                        cleared_scopes = await clear_filtered_derived_tables(
-                            session,
-                            project_id=project_id,
-                            board_ids=scan_info.board_ids,
-                            affected_dates=scan_info.dates,
-                            period_start=period_start,
-                            period_end=period_end,
-                            clear_ktu=False,
-                        )
-                        affected_summary_scopes.update(cleared_scopes)
-
-                        if period_start is not None and scan_info.task_ids:
-                            await restore_pre_period_task_states(
+                        if is_full_rebuild:
+                            await clear_all_derived_tables(session, clear_ktu=True)
+                        else:
+                            scan_info = await scan_filtered_scope(
                                 session,
-                                self._php_client,
-                                task_ids=scan_info.task_ids,
+                                project_id=project_id,
                                 period_start=period_start,
-                                final_columns_cache=final_columns_cache,
-                                token=token,
+                                period_end=period_end,
                                 batch_size=effective_batch_size,
                             )
+                            affected_boards.update(scan_info.board_ids)
+                            affected_companies.update(scan_info.company_ids)
+                            affected_dates.update(scan_info.dates)
+                            affected_load_users.update(scan_info.user_ids)
+                            affected_users.update(scan_info.user_ids)
 
-                    dwell_repo = TaskDwellTimeRepository(session, auto_commit=False)
-                    dwell_calc = DwellTimeCalculator(dwell_repo)
-                    task_load_repo = UserTaskLoadRepository(session)
-                    summary_repo = AnalyticsSummaryRepository(session)
-                    action_repo = ActionLogRepository(session)
-                    ktu_repo = KtuRepository(session)
+                            cleared_scopes = await clear_filtered_derived_tables(
+                                session,
+                                project_id=project_id,
+                                board_ids=scan_info.board_ids,
+                                affected_dates=scan_info.dates,
+                                period_start=period_start,
+                                period_end=period_end,
+                                clear_ktu=False,
+                            )
+                            affected_summary_scopes.update(cleared_scopes)
 
-                    task_load_calc = TaskLoadCalculator(
-                        repository=task_load_repo,
-                        summary_repository=summary_repo,
-                        php_client=self._php_client,
-                    )
-                    summary_calc = SummaryCalculator(
-                        summary_repository=summary_repo,
-                        action_log_repository=action_repo,
-                        dwell_time_repository=dwell_repo,
-                        task_load_repository=task_load_repo,
-                        ktu_repository=ktu_repo,
-                        php_client=None,
-                        redis_client=None,
-                    )
-                    ktu_calc = KtuCalculator(
-                        repository=ktu_repo,
-                        php_client=self._php_client,
-                    )
+                            if period_start is not None and scan_info.task_ids:
+                                await restore_pre_period_task_states(
+                                    session,
+                                    self._php_client,
+                                    task_ids=scan_info.task_ids,
+                                    period_start=period_start,
+                                    final_columns_cache=final_columns_cache,
+                                    created_assignee_cache=created_assignee_cache,
+                                    token=effective_token,
+                                    batch_size=effective_batch_size,
+                                )
 
-                    discovered_project_periods: dict[
-                        tuple[int, dt.date, dt.date],
-                        dt.datetime,
-                    ] = {}
-                    discovered_projects: set[int] = set()
-                    if project_id is not None:
-                        discovered_projects.add(project_id)
+                        dwell_repo = TaskDwellTimeRepository(session, auto_commit=False)
+                        dwell_calc = DwellTimeCalculator(dwell_repo)
+                        task_load_repo = UserTaskLoadRepository(session)
+                        summary_repo = AnalyticsSummaryRepository(session)
+                        action_repo = ActionLogRepository(session)
+                        ktu_repo = KtuRepository(session)
 
-                    last_created_at: dt.datetime | None = None
-                    last_id: int | None = None
-
-                    while True:
-                        batch = await fetch_action_batch(
-                            session,
-                            project_id=project_id,
-                            period_start=period_start,
-                            period_end=period_end,
-                            last_created_at=last_created_at,
-                            last_id=last_id,
-                            batch_size=effective_batch_size,
+                        task_load_calc = TaskLoadCalculator(
+                            repository=task_load_repo,
+                            summary_repository=summary_repo,
+                            php_client=self._php_client,
                         )
-                        if not batch:
-                            break
+                        summary_calc = SummaryCalculator(
+                            summary_repository=summary_repo,
+                            action_log_repository=action_repo,
+                            dwell_time_repository=dwell_repo,
+                            task_load_repository=task_load_repo,
+                            ktu_repository=ktu_repo,
+                            php_client=None,
+                            redis_client=None,
+                        )
+                        ktu_calc = KtuCalculator(
+                            repository=ktu_repo,
+                            php_client=self._php_client,
+                        )
 
-                        batches_processed += 1
-                        for row in batch:
-                            payload = action_log_to_payload(row)
-                            ok = await self._replay_single_event(
-                                session=session,
-                                payload=payload,
-                                row=row,
-                                dwell_calc=dwell_calc,
-                                task_load_calc=task_load_calc,
+                        discovered_project_periods: dict[
+                            tuple[int, dt.date, dt.date],
+                            dt.datetime,
+                        ] = {}
+                        discovered_projects: set[int] = set()
+                        if project_id is not None:
+                            discovered_projects.add(project_id)
+
+                        last_created_at: dt.datetime | None = None
+                        last_id: int | None = None
+
+                        while True:
+                            batch = await fetch_action_batch(
+                                session,
+                                project_id=project_id,
+                                period_start=period_start,
+                                period_end=period_end,
+                                last_created_at=last_created_at,
+                                last_id=last_id,
+                                batch_size=effective_batch_size,
+                            )
+                            if not batch:
+                                break
+
+                            batches_processed += 1
+                            for row in batch:
+                                payload = action_log_to_payload(row)
+                                ok = await self._replay_single_event(
+                                    session=session,
+                                    payload=payload,
+                                    row=row,
+                                    dwell_calc=dwell_calc,
+                                    task_load_calc=task_load_calc,
+                                    summary_calc=summary_calc,
+                                    final_columns_cache=final_columns_cache,
+                                    created_assignee_cache=created_assignee_cache,
+                                    discovered_projects=discovered_projects,
+                                    discovered_project_periods=discovered_project_periods,
+                                    affected_boards=affected_boards,
+                                    affected_companies=affected_companies,
+                                    affected_users=affected_users,
+                                    affected_load_users=affected_load_users,
+                                    affected_summary_scopes=affected_summary_scopes,
+                                    affected_dates=affected_dates,
+                                    token=effective_token,
+                                )
+                                if ok:
+                                    processed_events += 1
+                                else:
+                                    skipped_events += 1
+
+                            last_row = batch[-1]
+                            last_created_at = last_row.created_at
+                            last_id = last_row.id
+
+                        if period_end is not None:
+                            await close_post_period_dwell_intervals(
+                                session,
+                                project_id=project_id,
+                                period_start=period_start,
+                                period_end=period_end,
+                                dwell_repo=dwell_repo,
+                                batch_size=effective_batch_size,
+                            )
+                            if scan_info is not None and scan_info.task_ids:
+                                await fast_forward_post_period_task_states(
+                                    session,
+                                    self._php_client,
+                                    task_ids=scan_info.task_ids,
+                                    period_end=period_end,
+                                    final_columns_cache=final_columns_cache,
+                                    created_assignee_cache=created_assignee_cache,
+                                    token=effective_token,
+                                    batch_size=effective_batch_size,
+                                )
+
+                        if project_id is not None:
+                            await recompute_user_total_load_slices(
+                                session,
+                                task_load_repo=task_load_repo,
+                                user_ids=affected_load_users,
+                            )
+                            await reconcile_cross_project_summaries_on_dates(
+                                session,
+                                self._php_client,
+                                project_id=project_id,
+                                project_boards=affected_boards,
+                                dates=affected_dates,
                                 summary_calc=summary_calc,
                                 final_columns_cache=final_columns_cache,
-                                discovered_projects=discovered_projects,
-                                discovered_project_periods=discovered_project_periods,
-                                affected_boards=affected_boards,
-                                affected_companies=affected_companies,
-                                affected_users=affected_users,
-                                affected_load_users=affected_load_users,
+                                created_assignee_cache=created_assignee_cache,
                                 affected_summary_scopes=affected_summary_scopes,
-                                affected_dates=affected_dates,
-                                token=token,
+                                batch_size=effective_batch_size,
+                                token=effective_token,
                             )
-                            if ok:
-                                processed_events += 1
-                            else:
-                                skipped_events += 1
+                            await refresh_existing_all_time_summaries(
+                                session,
+                                summary_repo=summary_repo,
+                                scopes=affected_summary_scopes,
+                                calculated_at=started_at,
+                            )
+                        elif period_start is not None or period_end is not None:
+                            await refresh_existing_all_time_summaries(
+                                session,
+                                summary_repo=summary_repo,
+                                scopes=affected_summary_scopes,
+                                calculated_at=started_at,
+                            )
 
-                        last_row = batch[-1]
-                        last_created_at = last_row.created_at
-                        last_id = last_row.id
-
-                    if period_end is not None:
-                        await close_post_period_dwell_intervals(
-                            session,
+                        await recalculate_ktu(
+                            session=session,
+                            php_client=self._php_client,
+                            ktu_calc=ktu_calc,
+                            discovered_project_periods=discovered_project_periods,
+                            discovered_projects=discovered_projects,
                             project_id=project_id,
                             period_start=period_start,
                             period_end=period_end,
-                            dwell_repo=dwell_repo,
-                            batch_size=effective_batch_size,
+                            token=effective_token,
+                            fallback_calc_dt=started_at,
                         )
-                        if scan_info is not None and scan_info.task_ids:
-                            await fast_forward_post_period_task_states(
-                                session,
-                                self._php_client,
-                                task_ids=scan_info.task_ids,
-                                period_end=period_end,
-                                final_columns_cache=final_columns_cache,
-                                token=token,
-                                batch_size=effective_batch_size,
-                            )
 
-                    if project_id is not None:
-                        await recompute_user_total_load_slices(
+                        (
+                            dwell_count,
+                            task_load_count,
+                            ktu_count,
+                            summary_count,
+                        ) = await count_derived_records(
                             session,
-                            task_load_repo=task_load_repo,
-                            user_ids=affected_load_users,
-                        )
-                        await reconcile_cross_project_summaries_on_dates(
-                            session,
-                            self._php_client,
                             project_id=project_id,
-                            project_boards=affected_boards,
-                            dates=affected_dates,
-                            summary_calc=summary_calc,
-                            final_columns_cache=final_columns_cache,
-                            affected_summary_scopes=affected_summary_scopes,
-                            batch_size=effective_batch_size,
-                            token=token,
+                            board_ids=affected_boards,
+                            period_start=period_start,
+                            period_end=period_end,
                         )
-                        await refresh_existing_all_time_summaries(
-                            session,
-                            summary_repo=summary_repo,
-                            scopes=affected_summary_scopes,
-                            calculated_at=started_at,
-                        )
-                    elif period_start is not None or period_end is not None:
-                        await refresh_existing_all_time_summaries(
-                            session,
-                            summary_repo=summary_repo,
-                            scopes=affected_summary_scopes,
-                            calculated_at=started_at,
-                        )
-
-                    await recalculate_ktu(
-                        session=session,
-                        php_client=self._php_client,
-                        ktu_calc=ktu_calc,
-                        discovered_project_periods=discovered_project_periods,
-                        discovered_projects=discovered_projects,
-                        project_id=project_id,
-                        period_start=period_start,
-                        period_end=period_end,
-                        token=token,
-                        fallback_calc_dt=started_at,
-                    )
-
-                    (
-                        dwell_count,
-                        task_load_count,
-                        ktu_count,
-                        summary_count,
-                    ) = await count_derived_records(
-                        session,
-                        project_id=project_id,
-                        board_ids=affected_boards,
-                        period_start=period_start,
-                        period_end=period_end,
-                    )
+        except PHPClientError as exc:
+            logger.error(
+                "Analytics rebuild aborted due to PHP API error (transaction rolled back): %s",
+                exc,
+            )
+            raise
 
         affected_users.update(affected_load_users)
         for scope_type, scope_id in affected_summary_scopes:
@@ -386,6 +397,7 @@ class RebuildService:
         task_load_calc: TaskLoadCalculator,
         summary_calc: SummaryCalculator,
         final_columns_cache: dict[tuple[str, int], frozenset[int]],
+        created_assignee_cache: dict[int, int | None],
         discovered_projects: set[int],
         discovered_project_periods: dict[tuple[int, dt.date, dt.date], dt.datetime],
         affected_boards: set[int],
@@ -406,6 +418,7 @@ class RebuildService:
             task_load_calc=task_load_calc,
             summary_calc=summary_calc,
             final_columns_cache=final_columns_cache,
+            created_assignee_cache=created_assignee_cache,
             discovered_projects=discovered_projects,
             discovered_project_periods=discovered_project_periods,
             affected_boards=affected_boards,

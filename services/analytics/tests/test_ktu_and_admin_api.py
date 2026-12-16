@@ -907,6 +907,7 @@ async def test_run_rebuild_task_success_and_error_resilience(
     rebuild_side_effects: list[Any] = [
         expected_result,
         RebuildLockError("lock busy"),
+        PHPClientError("PHP 503 during columns fetch"),
         OperationalError("SELECT 1", {}, Exception("mysql gone")),
         RuntimeError("unexpected failure"),
     ]
@@ -939,6 +940,11 @@ async def test_run_rebuild_task_success_and_error_resilience(
             force=False,
             token=secret_token,
         )
+        res_php = await admin.run_rebuild_task(
+            job_id="job-php",
+            db_engine=engine,
+            token=secret_token,
+        )
         res_db = await admin.run_rebuild_task(
             job_id="job-db",
             db_engine=engine,
@@ -952,10 +958,11 @@ async def test_run_rebuild_task_success_and_error_resilience(
 
     assert res_ok == expected_result
     assert res_lock is None
+    assert res_php is None
     assert res_db is None
     assert res_boom is None
-    assert recorded_timeouts == [120.0, 60.0, 60.0, 60.0]
-    assert len(fake_php_clients) == 4
+    assert recorded_timeouts == [120.0, 60.0, 60.0, 60.0, 60.0]
+    assert len(fake_php_clients) == 5
     for mock_client in fake_php_clients:
         mock_client.connect.assert_awaited_once()
         mock_client.close.assert_awaited_once()

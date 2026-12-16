@@ -24,7 +24,7 @@ from app.infrastructure.db import (
     async_session_factory,
     engine,
 )
-from app.infrastructure.php_client import PHPClient
+from app.infrastructure.php_client import PHPClient, PHPClientError
 from app.infrastructure.redis_client import RedisClient, RedisUnavailableError
 from app.infrastructure.repositories import (
     ActionLogRepository,
@@ -33,6 +33,7 @@ from app.infrastructure.repositories import (
     TaskDwellTimeRepository,
     UserTaskLoadRepository,
 )
+from app.orchestration.event_processor import build_default_event_processor
 from app.orchestration.rebuild_service import RebuildLockError, RebuildService
 
 PROJECT_A = 9951
@@ -257,6 +258,54 @@ def _make_mock_php_client(
                             "deletedAt": None,
                         },
                     ],
+                },
+            )
+        if path == f"/task/{TASK_A1}":
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "id": TASK_A1,
+                        "boardId": BOARD_A,
+                        "columnId": COL_DONE,
+                        "createdBy": USER_1,
+                        "assignedTo": USER_1,
+                        "createdAt": "2026-11-10 09:00:00",
+                        "updatedAt": "2026-11-10 12:00:00",
+                        "deletedAt": None,
+                    },
+                },
+            )
+        if path == f"/task/{TASK_A2}":
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "id": TASK_A2,
+                        "boardId": BOARD_A,
+                        "columnId": COL_TODO,
+                        "createdBy": USER_2,
+                        "assignedTo": USER_2,
+                        "createdAt": "2026-11-10 11:00:00",
+                        "updatedAt": "2026-11-10 13:00:00",
+                        "deletedAt": None,
+                    },
+                },
+            )
+        if path == f"/task/{TASK_B1}":
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "id": TASK_B1,
+                        "boardId": BOARD_B,
+                        "columnId": COL_DONE,
+                        "createdBy": USER_1,
+                        "assignedTo": USER_1,
+                        "createdAt": "2026-10-15 09:00:00",
+                        "updatedAt": "2026-10-15 10:00:00",
+                        "deletedAt": None,
+                    },
                 },
             )
         if path == f"/task/{TASK_A1}/sticker":
@@ -712,10 +761,10 @@ async def test_period_rebuild_preserves_pre_period_task_state_for_reopen_and_del
 
 
 @pytest.mark.asyncio
-async def test_rebuild_ktu_via_php_client_and_preserves_existing_on_php_error(
+async def test_rebuild_aborts_and_rolls_back_all_tables_on_php_503(
     clean_db: None,
 ) -> None:
-    """Пересчитывает КТУ через PHPClient и сохраняет существующие записи при 503 от PHP API."""
+    """При 503 от PHP API на запросе колонок rebuild откатывает транзакцию и сохраняет нагрузку."""
     day = dt.date(2026, 11, 10)
     async with async_session_factory() as session:
         session.add_all(
@@ -752,6 +801,10 @@ async def test_rebuild_ktu_via_php_client_and_preserves_existing_on_php_error(
         res_php = await RebuildService(engine, php_client=php_ok).rebuild(project_id=PROJECT_A)
         assert res_php.ktu_records == 2
         snap_php = await _snapshot_derived_tables()
+        assert snap_php["user_task_load"] == [
+            (USER_1, None, day, 1, 0, 1),
+            (USER_1, PROJECT_A, day, 1, 0, 1),
+        ]
         ktu_by_user = {r[0]: (r[4], r[6]) for r in snap_php["ktu_records"]}
         assert ktu_by_user[USER_1] == (Decimal("8.00"), Decimal("100.00"))
         assert ktu_by_user[USER_2] == (Decimal("0.00"), Decimal("0.00"))
@@ -760,27 +813,29 @@ async def test_rebuild_ktu_via_php_client_and_preserves_existing_on_php_error(
 
     php_503_calls = 0
 
-    async def failing_handler(_request: httpx.Request) -> httpx.Response:
+    async def failing_columns_handler(request: httpx.Request) -> httpx.Response:
         nonlocal php_503_calls
-        php_503_calls += 1
-        return httpx.Response(503, json={"error": "down"})
+        if request.url.path == f"/board/{BOARD_A}/column":
+            php_503_calls += 1
+            return httpx.Response(503, json={"error": "Service Unavailable"})
+        return httpx.Response(503, json={"error": "Service Unavailable"})
 
     php_broken = PHPClient(
         base_url="http://webserver",
         max_retries=1,
         retry_backoff=0.01,
-        transport=httpx.MockTransport(failing_handler),
+        transport=httpx.MockTransport(failing_columns_handler),
     )
     await php_broken.connect()
     try:
-        res_degraded = await RebuildService(engine, php_client=php_broken).rebuild(
-            project_id=PROJECT_A,
-        )
+        with pytest.raises(PHPClientError):
+            await RebuildService(engine, php_client=php_broken).rebuild(project_id=PROJECT_A)
         assert php_503_calls >= 1
-        assert res_degraded.status == "completed"
-        assert res_degraded.processed_events == 2
-        snap_after_503 = await _snapshot_derived_tables()
-        assert snap_after_503["ktu_records"] == snap_php["ktu_records"]
+        assert await _snapshot_derived_tables() == snap_php
+
+        with pytest.raises(PHPClientError):
+            await RebuildService(engine, php_client=php_broken).rebuild()
+        assert await _snapshot_derived_tables() == snap_php
     finally:
         await php_broken.close()
 
@@ -1717,3 +1772,232 @@ async def test_rebuild_replays_real_php_events_without_rollback(clean_db: None) 
     }
     assert user2_all_time.get("active_projects_count") == 1
     assert user1_all_time.get("active_projects_count", 0) == 0
+
+
+@pytest.mark.asyncio
+async def test_rebuild_recovers_historical_task_created_assignee_and_respects_reassignments(
+    clean_db: None,
+) -> None:
+    """Восстанавливает нагрузку для старых TaskCreated без assignedTo и учитывает переназначения."""
+    creator_id = USER_1
+    executor_id = USER_2
+    reassigned_id = 999503
+    hist_assigned_task = 995111
+    hist_unassigned_task = 995112
+    hist_reassigned_task = 995113
+    modern_task = 995114
+
+    day_1 = dt.date(2026, 11, 10)
+    day_2 = dt.date(2026, 11, 11)
+    t_day1_09 = dt.datetime.combine(day_1, dt.time(9, 0, 0))
+
+    async def historical_php_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/board/{BOARD_A}/column":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": COL_TODO, "name": "To Do", "isFinal": False},
+                        {"id": COL_DONE, "name": "Done", "isFinal": True},
+                    ],
+                },
+            )
+        if path == f"/project/{PROJECT_A}/board":
+            return httpx.Response(200, json={"items": [{"id": BOARD_A, "projectId": PROJECT_A}]})
+        if path == f"/project/{PROJECT_A}/member":
+            return httpx.Response(200, json={"items": []})
+        if path == "/task-priority":
+            return httpx.Response(200, json={"items": []})
+        if path == "/task":
+            return httpx.Response(200, json={"items": []})
+        if path == f"/task/{hist_assigned_task}":
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "id": hist_assigned_task,
+                        "boardId": BOARD_A,
+                        "columnId": COL_TODO,
+                        "createdBy": creator_id,
+                        "assignedTo": executor_id,
+                    },
+                },
+            )
+        if path == f"/task/{hist_unassigned_task}":
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "id": hist_unassigned_task,
+                        "boardId": BOARD_A,
+                        "columnId": COL_TODO,
+                        "createdBy": creator_id,
+                        "assignedTo": None,
+                    },
+                },
+            )
+        if path == f"/task/{hist_reassigned_task}":
+            return httpx.Response(
+                200,
+                json={
+                    "item": {
+                        "id": hist_reassigned_task,
+                        "boardId": BOARD_A,
+                        "columnId": COL_TODO,
+                        "createdBy": creator_id,
+                        "assignedTo": reassigned_id,
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    php_client = PHPClient(
+        base_url="http://webserver",
+        max_retries=1,
+        retry_backoff=0.01,
+        transport=httpx.MockTransport(historical_php_handler),
+    )
+    await php_client.connect()
+    try:
+        # 1. Сценарий ревью: старый TaskCreated без assignedTo проходит через воркер, затем rebuild.
+        async with async_session_factory() as session:
+            hist_row = ActionLogModel(
+                user_id=creator_id,
+                action_type="TaskCreated",
+                entity_type="Task",
+                entity_id=hist_assigned_task,
+                project_id=PROJECT_A,
+                board_id=BOARD_A,
+                company_id=COMPANY_ID,
+                metadata_={"column_id": COL_TODO},
+                created_at=t_day1_09,
+            )
+            session.add(hist_row)
+            await session.commit()
+            hist_row_id = hist_row.id
+
+        processor = build_default_event_processor(engine, php_client=php_client)
+        await processor.process_event(
+            {
+                "action_log_id": hist_row_id,
+                "event_id": f"stream:{hist_row_id}",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": hist_assigned_task,
+                "user_id": creator_id,
+                "project_id": PROJECT_A,
+                "board_id": BOARD_A,
+                "company_id": COMPANY_ID,
+                "payload": {"column_id": COL_TODO},
+                "occurred_at": t_day1_09.isoformat(),
+            },
+        )
+        snap_worker = await _snapshot_derived_tables()
+        assert snap_worker["user_task_load"] == [
+            (executor_id, None, day_1, 1, 1, 0),
+            (executor_id, PROJECT_A, day_1, 1, 1, 0),
+        ]
+
+        service = RebuildService(engine, php_client=php_client, batch_size=2)
+        res_single = await service.rebuild()
+        assert res_single.status == "completed"
+        assert res_single.processed_events == 1
+        assert res_single.skipped_events == 0
+
+        snap_after_single_rebuild = await _snapshot_derived_tables()
+        assert snap_after_single_rebuild["user_task_load"] == [
+            (executor_id, None, day_1, 1, 1, 0),
+            (executor_id, PROJECT_A, day_1, 1, 1, 0),
+        ]
+
+        # 2. Добавляем старую задачу без исполнителя, старую задачу с последующим TaskAssigned
+        #    на другой день и контрольное новое событие с явным assignedTo + переносом в Done.
+        async with async_session_factory() as session:
+            session.add_all(
+                [
+                    ActionLogModel(
+                        user_id=creator_id,
+                        action_type="TaskCreated",
+                        entity_type="Task",
+                        entity_id=hist_unassigned_task,
+                        project_id=PROJECT_A,
+                        board_id=BOARD_A,
+                        company_id=COMPANY_ID,
+                        metadata_={"column_id": COL_TODO},
+                        created_at=dt.datetime.combine(day_1, dt.time(10, 0, 0)),
+                    ),
+                    ActionLogModel(
+                        user_id=creator_id,
+                        action_type="TaskCreated",
+                        entity_type="Task",
+                        entity_id=hist_reassigned_task,
+                        project_id=PROJECT_A,
+                        board_id=BOARD_A,
+                        company_id=COMPANY_ID,
+                        metadata_={"column_id": COL_TODO},
+                        created_at=dt.datetime.combine(day_1, dt.time(11, 0, 0)),
+                    ),
+                    ActionLogModel(
+                        user_id=creator_id,
+                        action_type="TaskAssigned",
+                        entity_type="Task",
+                        entity_id=hist_reassigned_task,
+                        project_id=PROJECT_A,
+                        board_id=BOARD_A,
+                        company_id=COMPANY_ID,
+                        metadata_={"assignedTo": reassigned_id},
+                        created_at=dt.datetime.combine(day_2, dt.time(9, 0, 0)),
+                    ),
+                    ActionLogModel(
+                        user_id=creator_id,
+                        action_type="TaskCreated",
+                        entity_type="Task",
+                        entity_id=modern_task,
+                        project_id=PROJECT_A,
+                        board_id=BOARD_A,
+                        company_id=COMPANY_ID,
+                        metadata_={"column_id": COL_TODO, "assignedTo": executor_id},
+                        created_at=dt.datetime.combine(day_1, dt.time(12, 0, 0)),
+                    ),
+                    ActionLogModel(
+                        user_id=executor_id,
+                        action_type="TaskMovedToColumn",
+                        entity_type="Task",
+                        entity_id=modern_task,
+                        project_id=PROJECT_A,
+                        board_id=BOARD_A,
+                        company_id=COMPANY_ID,
+                        metadata_={"oldColumnId": COL_TODO, "newColumnId": COL_DONE},
+                        created_at=dt.datetime.combine(day_1, dt.time(13, 0, 0)),
+                    ),
+                ],
+            )
+            await session.commit()
+
+        res_full = await service.rebuild()
+        assert res_full.status == "completed"
+        assert res_full.processed_events == 6
+        assert res_full.skipped_events == 0
+
+        snap_full = await _snapshot_derived_tables()
+        # Создателю задачи не приписываются автоматически.
+        assert [r for r in snap_full["user_task_load"] if r[0] == creator_id] == []
+        # Исполнитель получил 1 активную старую задачу + 1 завершённую новую задачу.
+        assert [r for r in snap_full["user_task_load"] if r[0] == executor_id] == [
+            (executor_id, None, day_1, 2, 1, 1),
+            (executor_id, PROJECT_A, day_1, 2, 1, 1),
+        ]
+        # Переназначенный исполнитель получает задачу именно в день TaskAssigned (day_2), не day_1.
+        assert [r for r in snap_full["user_task_load"] if r[0] == reassigned_id] == [
+            (reassigned_id, None, day_2, 1, 1, 0),
+            (reassigned_id, PROJECT_A, day_2, 1, 1, 0),
+        ]
+
+        await service.rebuild(project_id=PROJECT_A)
+        assert await _snapshot_derived_tables() == snap_full
+
+        await service.rebuild(period_start=day_2, period_end=day_2)
+        assert await _snapshot_derived_tables() == snap_full
+    finally:
+        await php_client.close()

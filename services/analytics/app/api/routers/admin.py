@@ -178,6 +178,14 @@ async def run_rebuild_task(
             exc,
         )
         return None
+    except PHPClientError as exc:
+        logger.error(
+            "Background analytics rebuild failed due to PHP backend error "
+            "(transaction rolled back): job_id=%s error=%s",
+            job_id,
+            exc,
+        )
+        return None
     except (SQLAlchemyError, OSError) as exc:
         logger.error(
             "Background analytics rebuild failed due to database error: job_id=%s error=%s",

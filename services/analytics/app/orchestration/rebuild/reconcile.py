@@ -17,14 +17,13 @@ from app.infrastructure.db import (
     KtuRecordModel,
     UserTaskLoadModel,
 )
-from app.infrastructure.php_client import PHPClient, PHPClientError
+from app.infrastructure.php_client import PHPClient, PHPNotFoundError
 from app.infrastructure.repositories import (
     AnalyticsSummaryRepository,
     ScopeType,
     UserTaskLoadRepository,
 )
 from app.orchestration.rebuild.contracts import (
-    DWELL_TIME_EVENTS,
     ENTITY_TASK,
     MARKER_DATES,
     NON_NEGATIVE_SUMMARY_KEYS,
@@ -34,7 +33,7 @@ from app.orchestration.rebuild.contracts import (
     is_summary_counter_key,
 )
 from app.orchestration.rebuild.replay import (
-    enrich_task_final_flags,
+    enrich_task_event_payload,
     restore_pre_period_task_states,
 )
 from app.orchestration.rebuild.storage import (
@@ -120,6 +119,7 @@ async def reconcile_cross_project_summaries_on_dates(
     dates: set[dt.date],
     summary_calc: SummaryCalculator,
     final_columns_cache: dict[tuple[str, int], frozenset[int]],
+    created_assignee_cache: dict[int, int | None],
     affected_summary_scopes: set[tuple[ScopeType, int]],
     batch_size: int,
     token: str | None,
@@ -214,6 +214,7 @@ async def reconcile_cross_project_summaries_on_dates(
                 task_ids=day_other_task_ids,
                 period_start=day,
                 final_columns_cache=final_columns_cache,
+                created_assignee_cache=created_assignee_cache,
                 token=token,
                 batch_size=batch_size,
             )
@@ -253,15 +254,16 @@ async def reconcile_cross_project_summaries_on_dates(
                 payload = action_log_to_payload(row)
                 raw_meta = payload.get("metadata")
                 metadata: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
-                if row.action_type in DWELL_TIME_EVENTS:
-                    await enrich_task_final_flags(
-                        php_client,
-                        payload=payload,
-                        metadata=metadata,
-                        row=row,
-                        final_columns_cache=final_columns_cache,
-                        token=token,
-                    )
+                await enrich_task_event_payload(
+                    session,
+                    php_client,
+                    payload=payload,
+                    metadata=metadata,
+                    row=row,
+                    final_columns_cache=final_columns_cache,
+                    created_assignee_cache=created_assignee_cache,
+                    token=token,
+                )
                 try:
                     async with session.begin_nested():
                         replayed_scopes = await summary_calc.handle_event(
@@ -420,7 +422,7 @@ async def recalculate_ktu(
     token: str | None,
     fallback_calc_dt: dt.datetime,
 ) -> None:
-    """Пересчитывает КТУ через PHP API; при ошибке PHP существующие записи не затираются."""
+    """Пересчитывает КТУ через PHP API; критическая ошибка PHP прерывает транзакцию."""
     if php_client is None:
         return
 
@@ -449,10 +451,9 @@ async def recalculate_ktu(
                 auto_commit=False,
                 calculated_at=calc_dt,
             )
-        except PHPClientError as exc:
+        except PHPNotFoundError as exc:
             logger.warning(
-                "Skipping KTU recalculation for project=%d (%s..%s) due to PHP API error "
-                "(existing KTU records preserved): %s",
+                "Skipping KTU recalculation for deleted project=%d (%s..%s): %s",
                 pid,
                 p_start,
                 p_end,
