@@ -37,7 +37,7 @@ from app.infrastructure.db import (
 from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
 from app.infrastructure.redis_client import RedisClient
 from app.main import app
-from app.orchestration.rebuild_service import RebuildLockError, RebuildResult
+from app.orchestration.rebuild_service import RebuildDataError, RebuildLockError, RebuildResult
 from app.schemas import get_current_analytics_date
 
 TEST_PROJECT_1_ID = 9981
@@ -908,6 +908,7 @@ async def test_run_rebuild_task_success_and_error_resilience(
         expected_result,
         RebuildLockError("lock busy"),
         PHPClientError("PHP 503 during columns fetch"),
+        RebuildDataError("historical assignee cannot be recovered"),
         OperationalError("SELECT 1", {}, Exception("mysql gone")),
         RuntimeError("unexpected failure"),
     ]
@@ -945,6 +946,11 @@ async def test_run_rebuild_task_success_and_error_resilience(
             db_engine=engine,
             token=secret_token,
         )
+        res_data = await admin.run_rebuild_task(
+            job_id="job-data",
+            db_engine=engine,
+            token=secret_token,
+        )
         res_db = await admin.run_rebuild_task(
             job_id="job-db",
             db_engine=engine,
@@ -959,10 +965,11 @@ async def test_run_rebuild_task_success_and_error_resilience(
     assert res_ok == expected_result
     assert res_lock is None
     assert res_php is None
+    assert res_data is None
     assert res_db is None
     assert res_boom is None
-    assert recorded_timeouts == [120.0, 60.0, 60.0, 60.0, 60.0]
-    assert len(fake_php_clients) == 5
+    assert recorded_timeouts == [120.0, 60.0, 60.0, 60.0, 60.0, 60.0]
+    assert len(fake_php_clients) == 6
     for mock_client in fake_php_clients:
         mock_client.connect.assert_awaited_once()
         mock_client.close.assert_awaited_once()

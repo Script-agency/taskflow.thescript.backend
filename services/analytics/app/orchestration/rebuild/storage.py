@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from decimal import Decimal
 from typing import cast
 
@@ -180,6 +180,7 @@ async def scan_filtered_scope(
     period_start: dt.date | None,
     period_end: dt.date | None,
     batch_size: int,
+    created_assignee_cache: Mapping[int, int | None] | None = None,
 ) -> FilteredScanInfo:
     """Собирает затронутые доски, компании, задачи, даты и пользователей и чистит маркеры."""
     board_ids: set[int] = set()
@@ -211,6 +212,10 @@ async def scan_filtered_scope(
             batch_event_ids.append(f"action_log:{row.id}")
             dates.add(row.created_at.date())
             user_ids.update(extract_metadata_user_ids(row))
+            if created_assignee_cache is not None:
+                hist_uid = created_assignee_cache.get(row.id)
+                if hist_uid is not None and hist_uid > 0:
+                    user_ids.add(hist_uid)
             if row.board_id is not None:
                 board_ids.add(row.board_id)
             if row.company_id is not None:

@@ -24,12 +24,14 @@ from app.infrastructure.repositories import (
 )
 from app.orchestration.rebuild.contracts import (
     FilteredScanInfo,
+    RebuildDataError,
     RebuildLockError,
     RebuildResult,
     action_log_to_payload,
     rebuild_advisory_lock,
     utc_now_naive,
 )
+from app.orchestration.rebuild.historical import prepopulate_historical_assignees
 from app.orchestration.rebuild.reconcile import (
     recalculate_ktu,
     recompute_user_total_load_slices,
@@ -52,6 +54,7 @@ from app.orchestration.rebuild.storage import (
 )
 
 __all__ = [
+    "RebuildDataError",
     "RebuildLockError",
     "RebuildResult",
     "RebuildService",
@@ -130,7 +133,16 @@ class RebuildService:
                 async with self._session_factory() as session:
                     async with session.begin():
                         final_columns_cache: dict[tuple[str, int], frozenset[int]] = {}
-                        created_assignee_cache: dict[int, int | None] = {}
+                        created_assignee_cache = await prepopulate_historical_assignees(
+                            session,
+                            self._php_client,
+                            project_id=project_id,
+                            period_start=period_start,
+                            period_end=period_end,
+                            final_columns_cache=final_columns_cache,
+                            token=effective_token,
+                            batch_size=effective_batch_size,
+                        )
                         scan_info: FilteredScanInfo | None = None
 
                         if is_full_rebuild:
@@ -142,6 +154,7 @@ class RebuildService:
                                 period_start=period_start,
                                 period_end=period_end,
                                 batch_size=effective_batch_size,
+                                created_assignee_cache=created_assignee_cache,
                             )
                             affected_boards.update(scan_info.board_ids)
                             affected_companies.update(scan_info.company_ids)
@@ -335,6 +348,13 @@ class RebuildService:
         except PHPClientError as exc:
             logger.error(
                 "Analytics rebuild aborted due to PHP API error (transaction rolled back): %s",
+                exc,
+            )
+            raise
+        except RebuildDataError as exc:
+            logger.error(
+                "Analytics rebuild aborted due to unrecoverable historical data "
+                "(transaction rolled back): %s",
                 exc,
             )
             raise

@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from typing import Any
 
 from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +36,10 @@ from app.orchestration.rebuild.contracts import (
     parse_int,
     parse_positive_int,
 )
+from app.orchestration.rebuild.historical import (
+    resolve_final_columns,
+    resolve_historical_created_assignee,
+)
 from app.orchestration.rebuild.storage import (
     load_task_state_map,
     load_task_state_snapshot,
@@ -43,97 +47,6 @@ from app.orchestration.rebuild.storage import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-async def resolve_final_columns(
-    php_client: PHPClient | None,
-    *,
-    board_id: int | None,
-    project_id: int | None,
-    final_columns_cache: dict[tuple[str, int], frozenset[int]],
-    token: str | None,
-) -> frozenset[int]:
-    """Загружает и кэширует ID финальных колонок доски/проекта из PHP BoardColumnDto."""
-    if php_client is None:
-        return frozenset()
-
-    cache_key: tuple[str, int] | None = None
-    if board_id is not None:
-        cache_key = ("board", board_id)
-    elif project_id is not None:
-        cache_key = ("project", project_id)
-    if cache_key is None:
-        return frozenset()
-
-    cached = final_columns_cache.get(cache_key)
-    if cached is not None:
-        return cached
-
-    columns = (
-        await php_client.get_board_columns(board_id, token=token)
-        if board_id is not None
-        else await php_client.get_project_columns(cast(int, project_id), token=token)
-    )
-    final_ids = frozenset(
-        col_id
-        for col in columns
-        if (col_id := parse_int(col, "id")) is not None and bool(col.get("isFinal", False))
-    )
-    final_columns_cache[cache_key] = final_ids
-    return final_ids
-
-
-async def resolve_historical_created_assignee(
-    session: AsyncSession,
-    php_client: PHPClient | None,
-    *,
-    row: ActionLogModel,
-    created_assignee_cache: dict[int, int | None],
-    token: str | None,
-) -> int | None:
-    """Восстанавливает исполнителя для исторических `TaskCreated` без поля `assignedTo`.
-
-    Если после `TaskCreated` в `analytics_action_log` уже зафиксировано `TaskAssigned`
-    для этой задачи, текущее поле `assignedTo` в PHP API относится к более позднему
-    назначению, поэтому на момент создания исполнитель остаётся `None` и применяется
-    при проигрывании последующего `TaskAssigned`.
-    """
-    if row.id in created_assignee_cache:
-        return created_assignee_cache[row.id]
-
-    if php_client is None or row.entity_type != ENTITY_TASK:
-        created_assignee_cache[row.id] = None
-        return None
-
-    has_later_assign_stmt = (
-        select(ActionLogModel.id)
-        .where(
-            ActionLogModel.entity_type == ENTITY_TASK,
-            ActionLogModel.entity_id == row.entity_id,
-            ActionLogModel.action_type == EVENT_TASK_ASSIGNED,
-            or_(
-                ActionLogModel.created_at > row.created_at,
-                and_(
-                    ActionLogModel.created_at == row.created_at,
-                    ActionLogModel.id > row.id,
-                ),
-            ),
-        )
-        .limit(1)
-    )
-    if (await session.scalar(has_later_assign_stmt)) is not None:
-        created_assignee_cache[row.id] = None
-        return None
-
-    try:
-        task_data = await php_client.get_task(row.entity_id, token=token)
-    except PHPNotFoundError:
-        created_assignee_cache[row.id] = None
-        return None
-
-    resolved = parse_positive_int(task_data, "assignedTo")
-    created_assignee_cache[row.id] = resolved
-    return resolved
 
 
 async def enrich_task_event_payload(

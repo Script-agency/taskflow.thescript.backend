@@ -26,6 +26,7 @@ from app.config import settings  # noqa: E402
 from app.infrastructure.php_client import PHPClient, PHPClientError  # noqa: E402
 from app.infrastructure.redis_client import RedisClient, RedisUnavailableError  # noqa: E402
 from app.orchestration.rebuild_service import (  # noqa: E402
+    RebuildDataError,
     RebuildLockError,
     RebuildResult,
     RebuildService,
@@ -264,6 +265,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
         )
     except (
+        RebuildDataError,
         RebuildLockError,
         PHPClientError,
         SQLAlchemyError,
