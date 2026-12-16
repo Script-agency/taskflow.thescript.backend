@@ -310,24 +310,44 @@ async def test_php_event_redis_worker_mysql_api_pipeline(
             log_id = log.id
 
         await producer.ensure_consumer_group()
-        # RedisEventPublisher.php writes this envelope into the stream after the PHP action log.
+        # These are the fields passed by TaskAnalyticsListener to RedisEventPublisher.
+        metadata = {"column_id": ids["todo"], "assignedTo": ids["assignee"]}
         event = {
             "action_log_id": log_id,
-            "event_id": str(uuid.uuid4()),
             "action_type": "TaskCreated",
-            "event_type": "TaskCreated",
             "entity_type": "Task",
             "entity_id": ids["task"],
             "user_id": ids["user"],
             "project_id": ids["project"],
             "board_id": ids["board"],
             "company_id": ids["company"],
-            "metadata": {"column_id": ids["todo"], "assignedTo": ids["assignee"]},
-            "payload": {"column_id": ids["todo"], "assignedTo": ids["assignee"]},
+            "metadata": metadata,
             "created_at": when.isoformat(sep=" "),
-            "occurred_at": when.isoformat(sep=" "),
         }
-        message_id = await producer._get_client().xadd(stream, {"data": json.dumps(event)})
+        publisher_url = os.getenv("QA_PHP_PUBLISHER_URL")
+        if publisher_url:
+            async with httpx.AsyncClient(timeout=10) as php_emitter:
+                published = await php_emitter.post(
+                    publisher_url, json={"stream": stream, "event": event}
+                )
+            assert published.status_code == 200, published.text
+            message_id = published.json()["message_id"]
+        else:
+            # The standard Python-only suite exercises the same PHP wire format.
+            envelope = {
+                **event,
+                "event_id": str(uuid.uuid4()),
+                "event_type": event["action_type"],
+                "payload": metadata,
+                "occurred_at": event["created_at"],
+            }
+            message_id = await producer._get_client().xadd(stream, {"data": json.dumps(envelope)})
+        raw_event = await producer._get_client().xrange(stream, message_id, message_id)
+        assert len(raw_event) == 1
+        published_event = json.loads(raw_event[0][1]["data"])
+        assert published_event["event_type"] == "TaskCreated"
+        assert published_event["payload"] == metadata
+        assert published_event["occurred_at"] == event["created_at"]
         worker_task = asyncio.create_task(worker.run())
 
         deadline = asyncio.get_running_loop().time() + 15
