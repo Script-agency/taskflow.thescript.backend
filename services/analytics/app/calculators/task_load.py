@@ -34,117 +34,21 @@ __all__ = [
 
 Granularity = Literal["day", "week"]
 
-_CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreated", "TaskCreatedEvent", "task.created", "task_created"},
-)
-_ASSIGNED_EVENTS: frozenset[str] = frozenset(
-    {
-        "TaskAssigned",
-        "TaskReassigned",
-        "TaskAssignedEvent",
-        "TaskReassignedEvent",
-        "task.assigned",
-        "task_assigned",
-        "task.reassigned",
-        "task_reassigned",
-        "task_assignee_changed",
-    },
-)
-_MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumn", "TaskMovedToColumnEvent", "task.moved", "task_moved"},
-)
-_COMPLETED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCompleted", "TaskCompletedEvent", "task.completed", "task_completed"},
-)
-_REOPENED_EVENTS: frozenset[str] = frozenset(
-    {"TaskReopened", "TaskReopenedEvent", "task.reopened", "task_reopened"},
-)
-_DELETED_EVENTS: frozenset[str] = frozenset(
-    {
-        "TaskDeleted",
-        "TaskSoftDeleted",
-        "TaskDeletedEvent",
-        "TaskSoftDeletedEvent",
-        "task.deleted",
-        "task_deleted",
-        "task_soft_deleted",
-    },
-)
-_RESTORED_EVENTS: frozenset[str] = frozenset(
-    {"TaskRestored", "TaskRestoredEvent", "task.restored", "task_restored"},
-)
-_UPDATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskUpdated", "TaskUpdatedEvent", "task.updated", "task_updated"},
-)
+_CREATED_EVENTS: frozenset[str] = frozenset({"TaskCreated"})
+_ASSIGNED_EVENTS: frozenset[str] = frozenset({"TaskAssigned"})
+_MOVED_EVENTS: frozenset[str] = frozenset({"TaskMovedToColumn"})
+_DELETED_EVENTS: frozenset[str] = frozenset({"TaskSoftDeleted"})
+_RESTORED_EVENTS: frozenset[str] = frozenset({"TaskRestored"})
+_UPDATED_EVENTS: frozenset[str] = frozenset({"TaskUpdated"})
 _PROJECT_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
-    {
-        "ProjectCreated",
-        "ProjectCreatedEvent",
-        "project.created",
-        "project_created",
-        "InvitationAccepted",
-        "InvitationAcceptedEvent",
-        "invitation.accepted",
-        "invitation_accepted",
-        "ProjectMemberAdded",
-        "ProjectMemberAddedEvent",
-        "project.member_added",
-        "project.member.added",
-        "project_member_added",
-    },
+    {"ProjectCreated", "InvitationAccepted", "ProjectMemberAdded"},
 )
-_BOARD_CREATED_EVENTS: frozenset[str] = frozenset(
-    {
-        "BoardCreated",
-        "BoardCreatedEvent",
-        "board.created",
-        "board_created",
-    },
-)
-_COMPANY_CREATED_EVENTS: frozenset[str] = frozenset(
-    {
-        "CompanyCreated",
-        "CompanyCreatedEvent",
-        "company.created",
-        "company_created",
-    },
-)
+_PROJECT_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset({"ProjectMemberRemoved"})
+_BOARD_CREATED_EVENTS: frozenset[str] = frozenset({"BoardCreated"})
+_COMPANY_CREATED_EVENTS: frozenset[str] = frozenset({"CompanyCreated"})
+_COMPANY_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset({"CompanyMemberAdded"})
+_COMPANY_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset({"CompanyMemberRemoved"})
 _EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = ("assignedTo", "assignee_id")
-_PROJECT_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset(
-    {
-        "ProjectMemberRemoved",
-        "ProjectMemberRemovedEvent",
-        "project.member_removed",
-        "project.member.removed",
-        "project_member_removed",
-    },
-)
-_COMPANY_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
-    {
-        "CompanyMemberAdded",
-        "CompanyMemberRoleUpdated",
-        "CompanyMemberAddedEvent",
-        "CompanyMemberRoleUpdatedEvent",
-        "company.member_added",
-        "company.member.added",
-        "company_member_added",
-        "company.member_role_updated",
-        "company.member.role_updated",
-        "company_member_role_updated",
-    },
-)
-_COMPANY_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset(
-    {
-        "CompanyMemberRemoved",
-        "CompanyMemberRemovedEvent",
-        "company.member_removed",
-        "company.member.removed",
-        "company_member_removed",
-    },
-)
-_REBUILD_EVENTS: frozenset[str] = frozenset(
-    {"rebuild_requested", "analytics.rebuild_requested"},
-)
 
 _METRIC_ACTIVE_PROJECTS = "active_projects_count"
 _METRIC_ACCESSIBLE_BOARDS = "accessible_boards_count"
@@ -1195,9 +1099,6 @@ class TaskLoadCalculator:
             or None
         )
 
-        if raw_event in _REBUILD_EVENTS:
-            return
-
         if raw_event in _BOARD_CREATED_EVENTS:
             project_id = _require_int(payload, "project_id", "project_id", metadata=metadata)
             boards_count = _extract_int(payload, "boards_count", metadata=metadata)
@@ -1304,23 +1205,11 @@ class TaskLoadCalculator:
         is_completed = bool(_extract_bool(payload, "is_completed", "is_final", metadata=metadata))
 
         if raw_event in _CREATED_EVENTS:
-            if raw_event == "TaskCreated" or _has_explicit_assignee_key(payload, metadata):
-                created_assignee = _extract_int(
-                    payload, *_EXPLICIT_ASSIGNEE_KEYS, metadata=metadata
-                )
-                if created_assignee is None or created_assignee <= 0:
-                    return
-                user_id = created_assignee
-            else:
-                user_id = _require_int(
-                    payload,
-                    "assignee_id or user_id",
-                    *_EXPLICIT_ASSIGNEE_KEYS,
-                    "user_id",
-                    metadata=metadata,
-                )
+            created_assignee = _extract_int(payload, *_EXPLICIT_ASSIGNEE_KEYS, metadata=metadata)
+            if created_assignee is None or created_assignee <= 0:
+                return
             await self.handle_task_created(
-                user_id=user_id,
+                user_id=created_assignee,
                 project_id=project_id,
                 event_date=event_date,
                 is_completed=is_completed,
@@ -1373,36 +1262,6 @@ class TaskLoadCalculator:
                     was_final=was_final,
                     is_final=is_final,
                 )
-            return
-
-        if raw_event in _COMPLETED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "assignee_id or user_id",
-                *_EXPLICIT_ASSIGNEE_KEYS,
-                "user_id",
-                metadata=metadata,
-            )
-            await self.handle_task_completed(
-                user_id=user_id,
-                project_id=project_id,
-                event_date=event_date,
-            )
-            return
-
-        if raw_event in _REOPENED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "assignee_id or user_id",
-                *_EXPLICIT_ASSIGNEE_KEYS,
-                "user_id",
-                metadata=metadata,
-            )
-            await self.handle_task_reopened(
-                user_id=user_id,
-                project_id=project_id,
-                event_date=event_date,
-            )
             return
 
         if raw_event in _DELETED_EVENTS:

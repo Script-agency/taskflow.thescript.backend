@@ -53,48 +53,11 @@ _MARKER_DATES: tuple[dt.date, ...] = (
     _TASK_STATE_MARKER_DATE,
 )
 
-_CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreated", "TaskCreatedEvent", "task.created", "task_created"},
-)
-_ASSIGNED_EVENTS: frozenset[str] = frozenset(
-    {
-        "TaskAssigned",
-        "TaskReassigned",
-        "TaskAssignedEvent",
-        "TaskReassignedEvent",
-        "task.assigned",
-        "task_assigned",
-        "task.reassigned",
-        "task_reassigned",
-        "task_assignee_changed",
-    },
-)
-_MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumn", "TaskMovedToColumnEvent", "task.moved", "task_moved"},
-)
-_COMPLETED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCompleted", "TaskCompletedEvent", "task.completed", "task_completed"},
-)
-_REOPENED_EVENTS: frozenset[str] = frozenset(
-    {"TaskReopened", "TaskReopenedEvent", "task.reopened", "task_reopened"},
-)
-_DELETED_EVENTS: frozenset[str] = frozenset(
-    {
-        "TaskDeleted",
-        "TaskSoftDeleted",
-        "TaskDeletedEvent",
-        "TaskSoftDeletedEvent",
-        "task.deleted",
-        "task_deleted",
-        "task_soft_deleted",
-    },
-)
-_RESTORED_EVENTS: frozenset[str] = frozenset(
-    {"TaskRestored", "TaskRestoredEvent", "task.restored", "task_restored"},
-)
-_REBUILD_EVENTS: frozenset[str] = frozenset(
-    {"rebuild_requested", "analytics.rebuild_requested"},
-)
+_CREATED_EVENTS: frozenset[str] = frozenset({"TaskCreated"})
+_ASSIGNED_EVENTS: frozenset[str] = frozenset({"TaskAssigned"})
+_MOVED_EVENTS: frozenset[str] = frozenset({"TaskMovedToColumn"})
+_DELETED_EVENTS: frozenset[str] = frozenset({"TaskSoftDeleted"})
+_RESTORED_EVENTS: frozenset[str] = frozenset({"TaskRestored"})
 
 _ACTION_PREFIX = "actions."
 _METRIC_LIFETIME_SUM = "task_lifetime_seconds_sum"
@@ -1550,78 +1513,6 @@ class SummaryCalculator:
             deltas=deltas,
         )
 
-    async def _handle_rebuild_event(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        metadata: Mapping[str, Any] | None,
-        event_date: dt.date,
-    ) -> list[tuple[ScopeType, int, dt.date]]:
-        period_start = _parse_optional_date(
-            payload.get("period_start") or payload.get("periodStart")
-        )
-        period_end = _parse_optional_date(payload.get("period_end") or payload.get("periodEnd"))
-        _validate_period(period_start, period_end)
-
-        affected: list[tuple[ScopeType, int, dt.date]] = [("system", 0, event_date)]
-        await self.calculate_system_summary(
-            period_start=period_start,
-            period_end=period_end,
-            use_cache=False,
-            persist=True,
-        )
-
-        company_id = _extract_int(payload, "company_id", "companyId", metadata=metadata)
-        project_id = _extract_int(payload, "project_id", "projectId", metadata=metadata)
-        board_id = _extract_int(payload, "board_id", "boardId", metadata=metadata)
-        user_id = _extract_int(
-            payload,
-            "user_id",
-            "userId",
-            "assignee_id",
-            "assigneeId",
-            metadata=metadata,
-        )
-
-        if company_id is not None:
-            affected.append(("company", company_id, event_date))
-            await self.calculate_company_summary(
-                company_id,
-                period_start=period_start,
-                period_end=period_end,
-                use_cache=False,
-                persist=True,
-            )
-        if project_id is not None:
-            affected.append(("project", project_id, event_date))
-            await self.calculate_project_summary(
-                project_id,
-                period_start=period_start,
-                period_end=period_end,
-                use_cache=False,
-                persist=True,
-            )
-        if board_id is not None:
-            affected.append(("board", board_id, event_date))
-            await self.calculate_board_summary(
-                board_id,
-                period_start=period_start,
-                period_end=period_end,
-                use_cache=False,
-                persist=True,
-            )
-        if user_id is not None:
-            affected.append(("user", user_id, event_date))
-            await self.calculate_user_summary(
-                user_id,
-                period_start=period_start,
-                period_end=period_end,
-                use_cache=False,
-                persist=True,
-            )
-
-        return affected
-
     async def _handle_event_in_transaction(
         self,
         payload: Mapping[str, Any],
@@ -1639,16 +1530,6 @@ class SummaryCalculator:
 
         event_dt = _extract_event_timestamp(payload, metadata=metadata)
         event_date = event_dt.date()
-
-        if raw_event in _REBUILD_EVENTS:
-            rebuilt_affected = await self._handle_rebuild_event(
-                payload,
-                metadata=metadata,
-                event_date=event_date,
-            )
-            if event_id is not None:
-                await self._mark_event_processed(event_id, event_dt)
-            return rebuilt_affected
 
         entity_type = payload.get("entity_type")
         is_task_entity = isinstance(entity_type, str) and entity_type.strip().lower() == "task"
@@ -1713,14 +1594,11 @@ class SummaryCalculator:
             state.is_completed = is_comp
             state.is_deleted = False
             state.created_ts = created_ts
-            if raw_event == "TaskCreated" or _has_explicit_assignee_key(payload, metadata):
-                state.assignee_id = (
-                    explicit_assignee_id
-                    if (explicit_assignee_id is not None and explicit_assignee_id > 0)
-                    else None
-                )
-            elif actor_user_id is not None and actor_user_id > 0:
-                state.assignee_id = actor_user_id
+            state.assignee_id = (
+                explicit_assignee_id
+                if (explicit_assignee_id is not None and explicit_assignee_id > 0)
+                else None
+            )
             if is_comp:
                 state.completed_ts = created_ts
                 state.lifetime_counted = True
@@ -1744,12 +1622,6 @@ class SummaryCalculator:
                     entered_at=event_dt,
                     user_id=state.assignee_id or actor_user_id,
                 )
-        elif raw_event in _COMPLETED_EVENTS:
-            if not (state.exists and state.is_completed):
-                await _mark_completed()
-        elif raw_event in _REOPENED_EVENTS:
-            if not state.exists or state.is_completed:
-                _mark_reopened()
         elif raw_event in _DELETED_EVENTS:
             if not (state.exists and state.is_deleted):
                 was_comp = (

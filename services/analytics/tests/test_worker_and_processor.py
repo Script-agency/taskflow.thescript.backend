@@ -53,13 +53,13 @@ async def test_event_processor_routing_and_strict_unhandled_checks():
     processor.register_calculator("task_load", stub("task_load"))
     processor.register_calculator("summary", stub("summary"))
 
-    executed = await processor.process_event({"event_type": "task_moved", "task_id": 7})
+    executed = await processor.process_event({"event_type": "TaskCreated", "task_id": 7})
     assert executed == ["dwell_time", "task_load", "summary"]
     assert calls == [("dwell_time", 7), ("task_load", 7), ("summary", 7)]
 
     # ktu is not registered -> must raise so worker will NOT ack
     with pytest.raises(HandlerNotRegisteredError):
-        await processor.process_event({"event_type": "comment_added", "task_id": 7})
+        await processor.process_event({"event_type": "StickerAttachedToTask", "task_id": 7})
 
     # Unknown event type -> must raise so worker will NOT ack
     with pytest.raises(UnroutableEventError):
@@ -97,7 +97,7 @@ async def test_worker_reclaim_retry_and_ack_only_after_success(caplog):
 
     stale_event = StreamEvent(
         message_id="1-0",
-        payload={"event_type": "task_created", "task_id": 10},
+        payload={"event_type": "TaskUpdated", "task_id": 10},
     )
     bad_json_event = StreamEvent(
         message_id="2-0",
@@ -105,11 +105,11 @@ async def test_worker_reclaim_retry_and_ack_only_after_success(caplog):
     )
     flaky_event = StreamEvent(
         message_id="3-0",
-        payload={"event_type": "task_created", "task_id": 20, "flaky": True},
+        payload={"event_type": "TaskUpdated", "task_id": 20, "flaky": True},
     )
     unhandled_event = StreamEvent(
         message_id="4-0",
-        payload={"event_type": "comment_added", "task_id": 30},
+        payload={"event_type": "StickerAttachedToTask", "task_id": 30},
     )
 
     redis_mock.reclaim_stale_events.side_effect = [[stale_event], [flaky_event], []]
@@ -151,7 +151,7 @@ async def test_worker_does_not_ack_when_processor_executes_nothing():
         base_backoff=0.01,
         max_backoff=0.02,
     )
-    event = StreamEvent(message_id="9-0", payload={"event_type": "task_created", "task_id": 1})
+    event = StreamEvent(message_id="9-0", payload={"event_type": "TaskCreated", "task_id": 1})
     redis_mock.reclaim_stale_events.return_value = []
     redis_mock.read_events.return_value = [event]
 
@@ -185,7 +185,7 @@ async def test_worker_graceful_shutdown_on_sigterm():
         event_processor=processor,
         block_ms=50,
     )
-    event = StreamEvent(message_id="10-0", payload={"event_type": "task_created", "task_id": 55})
+    event = StreamEvent(message_id="10-0", payload={"event_type": "TaskUpdated", "task_id": 55})
     redis_mock.reclaim_stale_events.return_value = []
     redis_mock.read_events.side_effect = [[event], []]
 
@@ -234,12 +234,12 @@ async def test_worker_end_to_end_with_real_redis_stubs_and_sigterm(caplog):
     try:
         await seed_client.ensure_consumer_group()
 
-        await seed_client.publish_event({"event_type": "task_created", "task_id": 101})
+        await seed_client.publish_event({"event_type": "TaskUpdated", "task_id": 101})
         stale = await seed_client.read_events(consumer_name="crashed-worker", count=1, block_ms=200)
         assert len(stale) == 1
 
         await seed_client._get_client().xadd(stream, {"data": "{not-valid-json"})
-        await seed_client.publish_event({"event_type": "task_created", "task_id": 202})
+        await seed_client.publish_event({"event_type": "TaskUpdated", "task_id": 202})
 
         await asyncio.sleep(0.05)
 
@@ -302,7 +302,62 @@ async def test_real_worker_processes_events_with_repositories_and_acks_in_redis(
     )
     seed_client = RedisClient(REDIS_URL, stream_name=stream, consumer_group=group)
     worker_client = RedisClient(REDIS_URL, stream_name=stream, consumer_group=group)
-    processor = build_default_event_processor(engine)
+    import httpx
+
+    from app.infrastructure.php_client import PHPClient
+
+    async def php_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/board/{test_board_id}/column":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": test_col_from, "name": "In Progress", "isFinal": False},
+                        {"id": test_col_to, "name": "Done", "isFinal": True},
+                    ],
+                },
+            )
+        if request.url.path == f"/project/{test_project_id}/board":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": test_board_id, "projectId": test_project_id}]},
+            )
+        if request.url.path == f"/project/{test_project_id}/member":
+            return httpx.Response(
+                200,
+                json={"items": [{"userId": test_user_id, "role": "developer"}]},
+            )
+        if request.url.path == "/task-priority":
+            return httpx.Response(200, json={"items": []})
+        if request.url.path == "/task" and request.url.params.get("boardId") == str(test_board_id):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": test_task_id,
+                            "boardId": test_board_id,
+                            "columnId": test_col_to,
+                            "assignedTo": test_user_id,
+                            "createdAt": t_created.isoformat(),
+                            "updatedAt": t_completed.isoformat(),
+                        }
+                    ],
+                },
+            )
+        if request.url.path == f"/task/{test_task_id}/sticker":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 1, "name": "SP", "data": {"value": 5}}]},
+            )
+        return httpx.Response(404, json={"error": "Not found"})
+
+    php_client = PHPClient(
+        base_url="http://webserver",
+        transport=httpx.MockTransport(php_handler),
+    )
+    await php_client.connect()
+    processor = build_default_event_processor(engine, php_client=php_client)
 
     worker: AnalyticsWorker | None = None
     worker_task: asyncio.Task[None] | None = None
@@ -313,35 +368,37 @@ async def test_real_worker_processes_events_with_repositories_and_acks_in_redis(
 
         await seed_client.publish_event(
             {
-                "event_type": "task_created",
-                "task_id": test_task_id,
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": test_task_id,
                 "project_id": test_project_id,
                 "board_id": test_board_id,
                 "user_id": test_user_id,
-                "occurred_at": t_created.isoformat(),
-            }
-        )
-        await seed_client.publish_event(
-            {
-                "event_type": "task_moved",
-                "task_id": test_task_id,
-                "project_id": test_project_id,
-                "board_id": test_board_id,
-                "column_id": test_col_from,
-                "user_id": test_user_id,
+                "payload": {"column_id": test_col_from, "assignedTo": test_user_id},
                 "occurred_at": t_moved.isoformat(),
             }
         )
         await seed_client.publish_event(
             {
-                "event_type": "task_completed",
-                "task_id": test_task_id,
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "entity_id": test_task_id,
                 "project_id": test_project_id,
                 "board_id": test_board_id,
-                "old_column_id": test_col_from,
-                "new_column_id": test_col_to,
                 "user_id": test_user_id,
-                "story_points": 5,
+                "payload": {"oldColumnId": test_col_from, "newColumnId": test_col_to},
+                "occurred_at": t_completed.isoformat(),
+            }
+        )
+        await seed_client.publish_event(
+            {
+                "event_type": "StickerAttachedToTask",
+                "entity_type": "Task",
+                "entity_id": test_task_id,
+                "project_id": test_project_id,
+                "board_id": test_board_id,
+                "user_id": test_user_id,
+                "payload": {"stickerId": 1},
                 "occurred_at": t_completed.isoformat(),
             }
         )
@@ -404,7 +461,7 @@ async def test_real_worker_processes_events_with_repositories_and_acks_in_redis(
             )
             summary_map = {row.metric_key: row.metric_value for row in summaries}
             assert summary_map["total_actions"] == Decimal("3.0000")
-            assert summary_map["actions.task_created"] == Decimal("1.0000")
+            assert summary_map["actions.TaskCreated"] == Decimal("1.0000")
             assert summary_map["total_tasks"] == Decimal("1.0000")
             assert summary_map["completed_tasks"] == Decimal("1.0000")
 
@@ -445,6 +502,7 @@ async def test_real_worker_processes_events_with_repositories_and_acks_in_redis(
             await cleanup_session.commit()
         await seed_client._get_client().delete(stream)
         await seed_client.close()
+        await php_client.close()
         await engine.dispose()
 
 

@@ -54,6 +54,18 @@ from app.infrastructure.repositories import (
 from app.orchestration.event_processor import build_default_event_processor
 from app.worker import AnalyticsWorker
 
+
+def _make_empty_php_client() -> Any:
+    import httpx
+
+    from app.infrastructure.php_client import PHPClient
+
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": []})
+
+    return PHPClient(base_url="http://webserver", transport=httpx.MockTransport(_handler))
+
+
 MYSQL_DSN = os.getenv("MYSQL_DSN", settings.mysql_dsn)
 REDIS_URL = os.getenv("REDIS_URL", settings.redis_url)
 
@@ -181,8 +193,9 @@ async def test_unit_summary_handle_event_validation_and_transitions() -> None:
 
     affected = await calc.handle_event(
         {
-            "event_type": "task_created",
+            "event_type": "TaskCreated",
             "user_id": 10,
+            "assignedTo": 10,
             "project_id": 20,
             "board_id": 30,
             "company_id": 40,
@@ -318,7 +331,7 @@ async def test_integration_summary_all_five_scopes_persist_and_redis_cache() -> 
 
             await action_repo.record_action(
                 user_id=user_1,
-                action_type="task_created",
+                action_type="TaskCreated",
                 entity_type="task",
                 entity_id=task_1,
                 project_id=project_id,
@@ -328,7 +341,7 @@ async def test_integration_summary_all_five_scopes_persist_and_redis_cache() -> 
             )
             await action_repo.record_action(
                 user_id=user_1,
-                action_type="task_completed",
+                action_type="TaskMovedToColumn",
                 entity_type="task",
                 entity_id=task_1,
                 project_id=project_id,
@@ -338,7 +351,7 @@ async def test_integration_summary_all_five_scopes_persist_and_redis_cache() -> 
             )
             await action_repo.record_action(
                 user_id=user_2,
-                action_type="task_created",
+                action_type="TaskCreated",
                 entity_type="task",
                 entity_id=task_2,
                 project_id=project_id,
@@ -432,8 +445,9 @@ async def test_integration_summary_all_five_scopes_persist_and_redis_cache() -> 
             events = [
                 {
                     "event_id": event_ids[0],
-                    "event_type": "task_created",
+                    "event_type": "TaskCreated",
                     "user_id": user_1,
+                    "assignedTo": user_1,
                     "project_id": project_id,
                     "board_id": board_id,
                     "company_id": company_id,
@@ -441,8 +455,9 @@ async def test_integration_summary_all_five_scopes_persist_and_redis_cache() -> 
                 },
                 {
                     "event_id": event_ids[1],
-                    "event_type": "task_created",
+                    "event_type": "TaskCreated",
                     "user_id": user_2,
+                    "assignedTo": user_2,
                     "project_id": project_id,
                     "board_id": board_id,
                     "company_id": company_id,
@@ -450,8 +465,11 @@ async def test_integration_summary_all_five_scopes_persist_and_redis_cache() -> 
                 },
                 {
                     "event_id": event_ids[2],
-                    "event_type": "task_completed",
+                    "event_type": "TaskMovedToColumn",
                     "user_id": user_1,
+                    "assignedTo": user_1,
+                    "was_final": False,
+                    "is_final": True,
                     "project_id": project_id,
                     "board_id": board_id,
                     "company_id": company_id,
@@ -470,7 +488,7 @@ async def test_integration_summary_all_five_scopes_persist_and_redis_cache() -> 
                 persist=False,
             )
             assert user_summary.total_actions == 2
-            assert user_summary.actions_by_type == {"task_completed": 1, "task_created": 1}
+            assert user_summary.actions_by_type == {"TaskCreated": 1, "TaskMovedToColumn": 1}
             assert (
                 user_summary.total_tasks,
                 user_summary.active_tasks,
@@ -619,16 +637,75 @@ async def test_integration_summary_worker_async_updates_mysql_and_redis() -> Non
     worker: AnalyticsWorker | None = None
 
     try:
+        import httpx
+
+        from app.infrastructure.php_client import PHPClient
+
+        async def _worker_php(request: httpx.Request) -> httpx.Response:
+            if request.url.path == f"/board/{board_id}/column":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {"id": 10, "name": "To Do", "isFinal": False},
+                            {"id": 99, "name": "Done", "isFinal": True},
+                        ]
+                    },
+                )
+            if request.url.path == f"/project/{project_id}/board":
+                return httpx.Response(
+                    200,
+                    json={"items": [{"id": board_id, "projectId": project_id}]},
+                )
+            if request.url.path == f"/project/{project_id}/member":
+                return httpx.Response(
+                    200,
+                    json={"items": [{"userId": user_id, "role": "developer"}]},
+                )
+            if request.url.path == "/task-priority":
+                return httpx.Response(200, json={"items": []})
+            if request.url.path == "/task":
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": task_id,
+                                "boardId": board_id,
+                                "columnId": 99,
+                                "assignedTo": user_id,
+                                "createdAt": "2031-10-12T09:00:00Z",
+                                "updatedAt": "2031-10-12T10:00:00Z",
+                            }
+                        ]
+                    },
+                )
+            if request.url.path == f"/task/{task_id}/sticker":
+                return httpx.Response(
+                    200,
+                    json={"items": [{"id": 1, "name": "SP", "data": {"value": 3}}]},
+                )
+            return httpx.Response(404, json={"error": "Not found"})
+
+        worker_php = PHPClient(
+            base_url="http://webserver",
+            transport=httpx.MockTransport(_worker_php),
+        )
+        await worker_php.connect()
+
         await seed_redis.publish_event(
             {
                 "event_id": event_ids[0],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
+                "entity_id": task_id,
                 "task_id": task_id,
                 "user_id": user_id,
-                "assignee_id": user_id,
+                "assignedTo": user_id,
                 "project_id": project_id,
                 "board_id": board_id,
                 "company_id": company_id,
+                "payload": {"column_id": 10, "assignedTo": user_id},
                 "occurred_at": "2031-10-12T09:00:00Z",
             },
             stream=stream,
@@ -636,20 +713,26 @@ async def test_integration_summary_worker_async_updates_mysql_and_redis() -> Non
         await seed_redis.publish_event(
             {
                 "event_id": event_ids[1],
-                "event_type": "task_completed",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "entity_id": task_id,
                 "task_id": task_id,
                 "user_id": user_id,
-                "assignee_id": user_id,
+                "assignedTo": user_id,
                 "project_id": project_id,
                 "board_id": board_id,
                 "company_id": company_id,
-                "story_points": 3,
+                "payload": {"oldColumnId": 10, "newColumnId": 99},
                 "occurred_at": "2031-10-12T10:00:00Z",
             },
             stream=stream,
         )
 
-        processor = build_default_event_processor(engine, redis_client=worker_redis)
+        processor = build_default_event_processor(
+            engine,
+            php_client=worker_php,
+            redis_client=worker_redis,
+        )
         worker = AnalyticsWorker(
             redis_client=worker_redis,
             event_processor=processor,
@@ -813,11 +896,16 @@ async def test_integration_summary_interruption_before_marker_and_message_id_ded
             _fail_before_summary_marker,
         )
 
-        processor = build_default_event_processor(engine, redis_client=redis_client)
+        processor = build_default_event_processor(
+            engine, php_client=_make_empty_php_client(), redis_client=redis_client
+        )
         interrupted_payload = {
             "event_id": interrupted_event_id,
-            "event_type": "task_created",
+            "event_type": "TaskCreated",
+            "entity_type": "Task",
             "task_id": 984_501,
+            "board_id": 1,
+            "payload": {"column_id": 10},
             "user_id": user_1,
             "assignee_id": user_1,
             "project_id": project_1,
@@ -859,8 +947,11 @@ async def test_integration_summary_interruption_before_marker_and_message_id_ded
             assert metrics["total_actions"] == Decimal("1.0000")
 
         payload_without_event_id = {
-            "event_type": "task_created",
+            "event_type": "TaskCreated",
+            "entity_type": "Task",
             "task_id": 984_502,
+            "board_id": 1,
+            "payload": {"column_id": 10},
             "user_id": user_2,
             "assignee_id": user_2,
             "project_id": project_2,
@@ -968,13 +1059,17 @@ async def test_integration_summary_cross_day_transitions_and_redis_cache() -> No
     await redis_client.connect()
 
     try:
-        processor = build_default_event_processor(engine, redis_client=redis_client)
+        processor = build_default_event_processor(
+            engine, php_client=_make_empty_php_client(), redis_client=redis_client
+        )
 
         await processor.process_event(
             {
                 "event_id": event_ids[0],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": 985_501,
+                "payload": {"column_id": 10},
                 "user_id": user_1,
                 "assignee_id": user_1,
                 "project_id": project_1,
@@ -986,7 +1081,7 @@ async def test_integration_summary_cross_day_transitions_and_redis_cache() -> No
         await processor.process_event(
             {
                 "event_id": event_ids[1],
-                "event_type": "task_deleted",
+                "event_type": "TaskSoftDeleted",
                 "task_id": 985_501,
                 "user_id": user_1,
                 "assignee_id": user_1,
@@ -1017,8 +1112,10 @@ async def test_integration_summary_cross_day_transitions_and_redis_cache() -> No
         await processor.process_event(
             {
                 "event_id": event_ids[2],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": 985_502,
+                "payload": {"column_id": 10},
                 "user_id": user_1,
                 "assignee_id": user_1,
                 "project_id": project_2,
@@ -1030,7 +1127,11 @@ async def test_integration_summary_cross_day_transitions_and_redis_cache() -> No
         await processor.process_event(
             {
                 "event_id": event_ids[3],
-                "event_type": "task_completed",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "payload": {"oldColumnId": 10, "newColumnId": 99},
+                "was_final": False,
+                "is_final": True,
                 "task_id": 985_502,
                 "user_id": user_1,
                 "assignee_id": user_1,
@@ -1043,14 +1144,17 @@ async def test_integration_summary_cross_day_transitions_and_redis_cache() -> No
         await processor.process_event(
             {
                 "event_id": event_ids[4],
-                "event_type": "task_reopened",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "payload": {"oldColumnId": 99, "newColumnId": 10},
+                "was_final": True,
+                "is_final": False,
                 "task_id": 985_502,
                 "user_id": user_1,
                 "assignee_id": user_1,
                 "project_id": project_2,
                 "board_id": board_2,
                 "company_id": company_2,
-                "column_id": 10,
                 "occurred_at": "2031-11-03T11:00:00Z",
             }
         )
@@ -1163,13 +1267,15 @@ async def test_integration_api_summary_readers_consistent_with_signed_daily_delt
     )
 
     try:
-        processor = build_default_event_processor(engine)
+        processor = build_default_event_processor(engine, php_client=_make_empty_php_client())
 
         await processor.process_event(
             {
                 "event_id": event_ids[0],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": 986_501,
+                "payload": {"column_id": 10},
                 "user_id": user_id,
                 "assignee_id": user_id,
                 "project_id": project_1,
@@ -1181,7 +1287,7 @@ async def test_integration_api_summary_readers_consistent_with_signed_daily_delt
         await processor.process_event(
             {
                 "event_id": event_ids[1],
-                "event_type": "task_deleted",
+                "event_type": "TaskSoftDeleted",
                 "task_id": 986_501,
                 "user_id": user_id,
                 "assignee_id": user_id,
@@ -1264,8 +1370,10 @@ async def test_integration_api_summary_readers_consistent_with_signed_daily_delt
         await processor.process_event(
             {
                 "event_id": event_ids[2],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": 986_502,
+                "payload": {"column_id": 10},
                 "user_id": user_id,
                 "assignee_id": user_id,
                 "project_id": project_2,
@@ -1277,7 +1385,11 @@ async def test_integration_api_summary_readers_consistent_with_signed_daily_delt
         await processor.process_event(
             {
                 "event_id": event_ids[3],
-                "event_type": "task_completed",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "payload": {"oldColumnId": 10, "newColumnId": 99},
+                "was_final": False,
+                "is_final": True,
                 "task_id": 986_502,
                 "user_id": user_id,
                 "assignee_id": user_id,
@@ -1290,14 +1402,17 @@ async def test_integration_api_summary_readers_consistent_with_signed_daily_delt
         await processor.process_event(
             {
                 "event_id": event_ids[4],
-                "event_type": "task_reopened",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "payload": {"oldColumnId": 99, "newColumnId": 10},
+                "was_final": True,
+                "is_final": False,
                 "task_id": 986_502,
                 "user_id": user_id,
                 "assignee_id": user_id,
                 "project_id": project_2,
                 "board_id": board_2,
                 "company_id": company_2,
-                "column_id": 10,
                 "occurred_at": "2031-12-10T11:00:00Z",
             }
         )
@@ -1395,7 +1510,9 @@ async def test_integration_summary_persisted_all_time_and_range_idempotency(
     await redis_client.connect()
 
     try:
-        processor = build_default_event_processor(engine, redis_client=redis_client)
+        processor = build_default_event_processor(
+            engine, php_client=_make_empty_php_client(), redis_client=redis_client
+        )
 
         async with session_factory() as session:
             baseline_sys = (
@@ -1405,8 +1522,10 @@ async def test_integration_summary_persisted_all_time_and_range_idempotency(
         await processor.process_event(
             {
                 "event_id": event_ids[0],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": 987_501,
+                "payload": {"column_id": 10},
                 "user_id": user_id,
                 "assignee_id": user_id,
                 "project_id": project_1,
@@ -1430,7 +1549,7 @@ async def test_integration_summary_persisted_all_time_and_range_idempotency(
         await processor.process_event(
             {
                 "event_id": event_ids[1],
-                "event_type": "task_deleted",
+                "event_type": "TaskSoftDeleted",
                 "task_id": 987_501,
                 "user_id": user_id,
                 "assignee_id": user_id,
@@ -1483,8 +1602,10 @@ async def test_integration_summary_persisted_all_time_and_range_idempotency(
         await processor.process_event(
             {
                 "event_id": event_ids[2],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": 987_502,
+                "payload": {"column_id": 10},
                 "user_id": user_id,
                 "assignee_id": user_id,
                 "project_id": project_2,
@@ -1681,12 +1802,16 @@ async def test_integration_summary_parallel_events_and_dedup(
     await redis_client.connect()
 
     try:
-        processor = build_default_event_processor(engine, redis_client=redis_client)
+        processor = build_default_event_processor(
+            engine, php_client=_make_empty_php_client(), redis_client=redis_client
+        )
         events = [
             {
                 "event_id": event_ids[i],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": task_ids[i],
+                "payload": {"column_id": 10},
                 "user_id": user_id,
                 "assignee_id": user_id,
                 "project_id": project_id,
@@ -1818,14 +1943,15 @@ async def test_integration_summary_creator_vs_assignee_and_deleted_tasks_and_fin
         await processor.process_event(
             {
                 "event_id": event_ids[0],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": task_id,
                 "user_id": creator_id,
                 "assignee_id": assignee_id,
                 "project_id": project_id,
                 "board_id": board_id,
                 "company_id": company_id,
-                "column_id": 10,
+                "payload": {"column_id": 10},
                 "occurred_at": "2031-12-12T09:00:00Z",
             }
         )
@@ -1849,15 +1975,15 @@ async def test_integration_summary_creator_vs_assignee_and_deleted_tasks_and_fin
         await processor.process_event(
             {
                 "event_id": event_ids[1],
-                "event_type": "task_moved",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
                 "task_id": task_id,
                 "user_id": creator_id,
                 "assignee_id": assignee_id,
                 "project_id": project_id,
                 "board_id": board_id,
                 "company_id": company_id,
-                "old_column_id": 10,
-                "new_column_id": 99,
+                "payload": {"oldColumnId": 10, "newColumnId": 99},
                 "occurred_at": "2031-12-12T10:00:00Z",
             }
         )
@@ -1876,15 +2002,15 @@ async def test_integration_summary_creator_vs_assignee_and_deleted_tasks_and_fin
         await processor.process_event(
             {
                 "event_id": event_ids[2],
-                "event_type": "task_moved",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
                 "task_id": task_id,
                 "user_id": creator_id,
                 "assignee_id": assignee_id,
                 "project_id": project_id,
                 "board_id": board_id,
                 "company_id": company_id,
-                "old_column_id": 99,
-                "new_column_id": 10,
+                "payload": {"oldColumnId": 99, "newColumnId": 10},
                 "occurred_at": "2031-12-12T10:30:00Z",
             }
         )
@@ -1903,22 +2029,22 @@ async def test_integration_summary_creator_vs_assignee_and_deleted_tasks_and_fin
         await processor.process_event(
             {
                 "event_id": event_ids[3],
-                "event_type": "task_moved",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
                 "task_id": task_id,
                 "user_id": creator_id,
                 "assignee_id": assignee_id,
                 "project_id": project_id,
                 "board_id": board_id,
                 "company_id": company_id,
-                "old_column_id": 10,
-                "new_column_id": 99,
+                "payload": {"oldColumnId": 10, "newColumnId": 99},
                 "occurred_at": "2031-12-12T11:00:00Z",
             }
         )
         await processor.process_event(
             {
                 "event_id": event_ids[4],
-                "event_type": "task_deleted",
+                "event_type": "TaskSoftDeleted",
                 "task_id": task_id,
                 "user_id": creator_id,
                 "project_id": project_id,
@@ -1958,7 +2084,7 @@ async def test_integration_summary_creator_vs_assignee_and_deleted_tasks_and_fin
         await processor.process_event(
             {
                 "event_id": event_ids[5],
-                "event_type": "task_restored",
+                "event_type": "TaskRestored",
                 "task_id": task_id,
                 "user_id": creator_id,
                 "project_id": project_id,
@@ -2047,30 +2173,32 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
     )
 
     try:
-        processor = build_default_event_processor(engine)
+        processor = build_default_event_processor(engine, php_client=_make_empty_php_client())
 
         await processor.process_event(
             {
                 "event_id": event_ids[0],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": task_ids[0],
                 "user_id": user_id,
+                "assignedTo": user_id,
                 "project_id": proj_1,
                 "board_id": board_1,
-                "column_id": 10,
+                "payload": {"column_id": 10},
                 "occurred_at": "2031-12-13T09:00:00Z",
             }
         )
         await processor.process_event(
             {
                 "event_id": event_ids[1],
-                "event_type": "task_moved",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
                 "task_id": task_ids[0],
                 "user_id": user_id,
                 "project_id": proj_1,
                 "board_id": board_1,
-                "old_column_id": 10,
-                "new_column_id": 20,
+                "payload": {"oldColumnId": 10, "newColumnId": 20},
                 "occurred_at": "2031-12-13T10:00:00Z",
             }
         )
@@ -2088,7 +2216,11 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
         await processor.process_event(
             {
                 "event_id": event_ids[2],
-                "event_type": "task_completed",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "payload": {"oldColumnId": 10, "newColumnId": 99},
+                "was_final": False,
+                "is_final": True,
                 "task_id": task_ids[0],
                 "user_id": user_id,
                 "project_id": proj_1,
@@ -2101,9 +2233,12 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
         await processor.process_event(
             {
                 "event_id": event_ids[3],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": task_ids[1],
+                "payload": {"column_id": 10},
                 "user_id": user_id,
+                "assignedTo": user_id,
                 "project_id": proj_1,
                 "board_id": board_1,
                 "occurred_at": "2031-12-13T09:00:00Z",
@@ -2112,7 +2247,11 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
         await processor.process_event(
             {
                 "event_id": event_ids[4],
-                "event_type": "task_completed",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "payload": {"oldColumnId": 10, "newColumnId": 99},
+                "was_final": False,
+                "is_final": True,
                 "task_id": task_ids[1],
                 "user_id": user_id,
                 "project_id": proj_1,
@@ -2125,9 +2264,12 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
         await processor.process_event(
             {
                 "event_id": event_ids[5],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": task_ids[2],
+                "payload": {"column_id": 10},
                 "user_id": user_id,
+                "assignedTo": user_id,
                 "project_id": proj_2,
                 "board_id": board_2,
                 "occurred_at": "2031-12-13T09:00:00Z",
@@ -2136,7 +2278,11 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
         await processor.process_event(
             {
                 "event_id": event_ids[6],
-                "event_type": "task_completed",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "payload": {"oldColumnId": 10, "newColumnId": 99},
+                "was_final": False,
+                "is_final": True,
                 "task_id": task_ids[2],
                 "user_id": user_id,
                 "project_id": proj_2,
@@ -2147,9 +2293,12 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
         await processor.process_event(
             {
                 "event_id": event_ids[7],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": task_ids[3],
+                "payload": {"column_id": 10},
                 "user_id": user_id,
+                "assignedTo": user_id,
                 "project_id": proj_2,
                 "board_id": board_2,
                 "occurred_at": "2031-12-14T00:00:00Z",
@@ -2158,7 +2307,11 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
         await processor.process_event(
             {
                 "event_id": event_ids[8],
-                "event_type": "task_completed",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "payload": {"oldColumnId": 10, "newColumnId": 99},
+                "was_final": False,
+                "is_final": True,
                 "task_id": task_ids[3],
                 "user_id": user_id,
                 "project_id": proj_2,
@@ -2169,9 +2322,12 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
         await processor.process_event(
             {
                 "event_id": event_ids[9],
-                "event_type": "task_created",
+                "event_type": "TaskCreated",
+                "entity_type": "Task",
                 "task_id": task_ids[4],
+                "payload": {"column_id": 10},
                 "user_id": user_id,
+                "assignedTo": user_id,
                 "project_id": proj_2,
                 "board_id": board_2,
                 "occurred_at": "2031-12-14T00:00:00Z",
@@ -2180,7 +2336,11 @@ async def test_integration_summary_avg_task_lifetime_all_cases_and_weighted_api(
         await processor.process_event(
             {
                 "event_id": event_ids[10],
-                "event_type": "task_completed",
+                "event_type": "TaskMovedToColumn",
+                "entity_type": "Task",
+                "payload": {"oldColumnId": 10, "newColumnId": 99},
+                "was_final": False,
+                "is_final": True,
                 "task_id": task_ids[4],
                 "user_id": user_id,
                 "project_id": proj_2,
@@ -2305,27 +2465,28 @@ async def test_integration_summary_task_moved_php_error_retry_and_worker_ack(
 
         create_event = {
             "event_id": create_event_id,
-            "event_type": "task_created",
+            "event_type": "TaskCreated",
+            "entity_type": "Task",
             "task_id": task_id,
+            "payload": {"column_id": 10},
             "user_id": user_id,
             "assignee_id": user_id,
             "project_id": project_id,
             "board_id": board_id,
             "company_id": company_id,
-            "column_id": 10,
             "occurred_at": "2031-12-15T09:00:00Z",
         }
         move_event = {
             "event_id": move_event_id,
-            "event_type": "task_moved",
+            "event_type": "TaskMovedToColumn",
+            "entity_type": "Task",
             "task_id": task_id,
             "user_id": user_id,
             "assignee_id": user_id,
             "project_id": project_id,
             "board_id": board_id,
             "company_id": company_id,
-            "old_column_id": 10,
-            "new_column_id": 99,
+            "payload": {"oldColumnId": 10, "newColumnId": 99},
             "occurred_at": "2031-12-15T10:00:00Z",
         }
 
@@ -2500,12 +2661,13 @@ async def test_integration_summary_task_moved_php_error_retry_and_worker_ack(
             await direct_calc.handle_event(
                 {
                     "event_id": direct_create_id,
-                    "event_type": "task_created",
+                    "event_type": "TaskCreated",
+                    "entity_type": "Task",
                     "task_id": direct_task_id,
                     "user_id": user_id,
                     "project_id": project_id,
                     "board_id": board_id,
-                    "column_id": 10,
+                    "payload": {"column_id": 10},
                     "occurred_at": "2031-12-15T11:00:00Z",
                 },
                 refresh_cache=False,
@@ -2514,13 +2676,13 @@ async def test_integration_summary_task_moved_php_error_retry_and_worker_ack(
         php_available = False
         direct_move = {
             "event_id": direct_move_id,
-            "event_type": "task_moved",
+            "event_type": "TaskMovedToColumn",
+            "entity_type": "Task",
             "task_id": direct_task_id,
             "user_id": user_id,
             "project_id": project_id,
             "board_id": board_id,
-            "old_column_id": 10,
-            "new_column_id": 99,
+            "payload": {"oldColumnId": 10, "newColumnId": 99},
             "occurred_at": "2031-12-15T12:00:00Z",
         }
         async with session_factory() as session:
