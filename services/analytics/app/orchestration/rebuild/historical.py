@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, and_, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.db import (
@@ -13,7 +14,7 @@ from app.infrastructure.db import (
     AnalyticsSummaryModel,
     UserTaskLoadModel,
 )
-from app.infrastructure.php_client import PHPClient, PHPNotFoundError
+from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
 from app.orchestration.rebuild.contracts import (
     DWELL_TIME_EVENTS,
     ENTITY_TASK,
@@ -46,6 +47,8 @@ _LIFECYCLE_EVENTS: tuple[str, ...] = (
     EVENT_TASK_DELETED,
     EVENT_TASK_RESTORED,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -315,8 +318,9 @@ async def _fetch_project_lifecycle_events(
     *,
     project_id: int | None,
     batch_size: int,
+    max_date: dt.date | None = None,
 ) -> list[ActionLogModel]:
-    """Загружает хронологическую историю жизненных циклов задач проекта из `action_log`."""
+    """Загружает хронологическую историю жизненных циклов задач проекта до `max_date`."""
     events: list[ActionLogModel] = []
     last_dt: dt.datetime | None = None
     last_id: int | None = None
@@ -324,12 +328,19 @@ async def _fetch_project_lifecycle_events(
         proj_cond: ColumnElement[bool] = ActionLogModel.project_id.is_(None)
     else:
         proj_cond = ActionLogModel.project_id == project_id
+    max_dt_exclusive = (
+        dt.datetime.combine(max_date + dt.timedelta(days=1), dt.time.min)
+        if max_date is not None
+        else None
+    )
     while True:
         filters: list[ColumnElement[bool]] = [
             ActionLogModel.entity_type == ENTITY_TASK,
             proj_cond,
             ActionLogModel.action_type.in_(_LIFECYCLE_EVENTS),
         ]
+        if max_dt_exclusive is not None:
+            filters.append(ActionLogModel.created_at < max_dt_exclusive)
         if last_dt is not None and last_id is not None:
             filters.append(
                 or_(
@@ -353,6 +364,33 @@ async def _fetch_project_lifecycle_events(
         last_dt = batch[-1].created_at
         last_id = batch[-1].id
     return events
+
+
+async def _load_last_lifecycle_event_dates(
+    session: AsyncSession,
+    *,
+    task_ids: set[int],
+) -> dict[int, dt.date]:
+    """Находит дату последнего жизненного события для указанных задач."""
+    if not task_ids:
+        return {}
+    last_dates: dict[int, dt.date] = {}
+    sorted_tids = sorted(task_ids)
+    for idx in range(0, len(sorted_tids), SQL_CHUNK_SIZE):
+        chunk = sorted_tids[idx : idx + SQL_CHUNK_SIZE]
+        stmt = (
+            select(ActionLogModel.entity_id, func.max(ActionLogModel.created_at))
+            .where(
+                ActionLogModel.entity_type == ENTITY_TASK,
+                ActionLogModel.entity_id.in_(chunk),
+                ActionLogModel.action_type.in_(_LIFECYCLE_EVENTS),
+            )
+            .group_by(ActionLogModel.entity_id)
+        )
+        for entity_id, max_dt in (await session.execute(stmt)).all():
+            if max_dt is not None:
+                last_dates[int(entity_id)] = max_dt.date()
+    return last_dates
 
 
 async def _load_existing_project_task_states(
@@ -500,6 +538,151 @@ async def _can_trust_empty_task_load_for_unassigned(
     return (await session.scalar(user_tasks_stmt)) is None
 
 
+async def _solve_project_targets_at_cutoff(
+    session: AsyncSession,
+    php_client: PHPClient | None,
+    *,
+    proj_id: int | None,
+    cutoff_date: dt.date,
+    proj_target_ids: set[int],
+    unresolved_targets: Sequence[ActionLogModel],
+    target_first_assign_dates: Mapping[int, dt.date],
+    proj_assignee_cache: dict[int, int | None],
+    final_columns_cache: dict[tuple[str, int], frozenset[int]],
+    token: str | None,
+    batch_size: int,
+) -> list[dict[int, int | None]]:
+    """Решает неизвестных исполнителей целевых задач на срезе проекта до `cutoff_date`."""
+    project_events = await _fetch_project_lifecycle_events(
+        session,
+        project_id=proj_id,
+        batch_size=batch_size,
+        max_date=cutoff_date,
+    )
+    proj_legacy_rows = [row for row in project_events if is_legacy_task_created_row(row)]
+    if not proj_legacy_rows:
+        return []
+
+    all_proj_task_ids = {ev.entity_id for ev in project_events}
+    existing_states = await _load_existing_project_task_states(
+        session,
+        task_ids=all_proj_task_ids,
+    )
+
+    non_target_legacy_rows = [row for row in proj_legacy_rows if row.id not in proj_target_ids]
+    first_assign_dates: dict[int, dt.date] = dict(target_first_assign_dates)
+    if non_target_legacy_rows:
+        first_assign_dates.update(
+            await _load_first_later_assign_dates(
+                session,
+                legacy_rows=non_target_legacy_rows,
+            ),
+        )
+
+    unresolved_target_ids = {row.id for row in unresolved_targets}
+    unknown_rows: list[ActionLogModel] = []
+
+    for row in proj_legacy_rows:
+        if row.id in proj_assignee_cache:
+            continue
+        if row.id in unresolved_target_ids or row.id in first_assign_dates:
+            unknown_rows.append(row)
+            continue
+
+        # Для вспомогательной (нецелевой) задачи сначала используем сохранённое
+        # состояние task_state.*, чтобы не запрашивать PHP по посторонним задачам.
+        if row.entity_id in existing_states.assignees:
+            raw_assignee = existing_states.assignees[row.entity_id]
+            proj_assignee_cache[row.id] = raw_assignee if raw_assignee > 0 else None
+            continue
+
+        if php_client is not None:
+            try:
+                task_data = await php_client.get_task(row.entity_id, token=token)
+            except PHPClientError as exc:
+                logger.warning(
+                    "Ignoring PHP error for non-target historical task_id=%d "
+                    "(action_log id=%d) during scoped rebuild: %s",
+                    row.entity_id,
+                    row.id,
+                    exc,
+                )
+            else:
+                proj_assignee_cache[row.id] = parse_positive_int(task_data, "assignedTo")
+                continue
+
+        unknown_rows.append(row)
+
+    for ev in project_events:
+        if ev.action_type in DWELL_TIME_EVENTS:
+            await resolve_final_columns(
+                php_client,
+                board_id=ev.board_id,
+                project_id=ev.project_id,
+                final_columns_cache=final_columns_cache,
+                token=token,
+            )
+
+    obs_by_user = await _load_observed_project_load(
+        session,
+        project_id=proj_id,
+        max_date=cutoff_date,
+    )
+    can_trust_empty = True
+    if not obs_by_user:
+        can_trust_empty = await _can_trust_empty_task_load_for_unassigned(
+            session,
+            creation_dates={row.created_at.date() for row in unknown_rows},
+        )
+    allow_unassigned_row_ids: set[int] = set()
+    if can_trust_empty:
+        allow_unassigned_row_ids = {
+            row.id
+            for row in unknown_rows
+            if row.entity_id in existing_states.processed_created_tasks
+        }
+
+    solutions = solve_project_unknown_assignees(
+        events=project_events,
+        unknown_rows=unknown_rows,
+        target_row_ids=unresolved_target_ids,
+        obs_by_user=obs_by_user,
+        allow_unassigned_row_ids=allow_unassigned_row_ids,
+        first_assign_dates=first_assign_dates,
+        created_assignee_cache=proj_assignee_cache,
+        final_columns_cache=final_columns_cache,
+    )
+
+    if not solutions and existing_states.max_calculated_at:
+        processed_events = [
+            ev
+            for ev in project_events
+            if ev.entity_id in existing_states.max_calculated_at
+            and ev.created_at <= existing_states.max_calculated_at[ev.entity_id]
+        ]
+        processed_unknown_rows = [
+            row
+            for row in unknown_rows
+            if row.id in unresolved_target_ids
+            or (
+                row.entity_id in existing_states.max_calculated_at
+                and row.created_at <= existing_states.max_calculated_at[row.entity_id]
+            )
+        ]
+        solutions = solve_project_unknown_assignees(
+            events=processed_events,
+            unknown_rows=processed_unknown_rows,
+            target_row_ids=unresolved_target_ids,
+            obs_by_user=obs_by_user,
+            allow_unassigned_row_ids=allow_unassigned_row_ids,
+            first_assign_dates=first_assign_dates,
+            created_assignee_cache=proj_assignee_cache,
+            final_columns_cache=final_columns_cache,
+        )
+
+    return solutions
+
+
 async def prepopulate_historical_assignees(
     session: AsyncSession,
     php_client: PHPClient | None,
@@ -523,40 +706,35 @@ async def prepopulate_historical_assignees(
         return {}
 
     created_assignee_cache: dict[int, int | None] = {}
-    target_row_ids = {row.id for row in target_legacy_rows}
-    has_none_project = any(row.project_id is None for row in target_legacy_rows)
-    int_projects = sorted(
-        {row.project_id for row in target_legacy_rows if row.project_id is not None},
-    )
+    targets_by_project: dict[int | None, list[ActionLogModel]] = {}
+    for row in target_legacy_rows:
+        targets_by_project.setdefault(row.project_id, []).append(row)
+
+    has_none_project = None in targets_by_project
+    int_projects = sorted(pid for pid in targets_by_project if pid is not None)
     ordered_projects: list[int | None] = [None] if has_none_project else []
     ordered_projects.extend(int_projects)
 
     for proj_id in ordered_projects:
-        project_events = await _fetch_project_lifecycle_events(
-            session,
-            project_id=proj_id,
-            batch_size=batch_size,
-        )
-        proj_legacy_rows = [row for row in project_events if is_legacy_task_created_row(row)]
-        if not proj_legacy_rows:
-            continue
+        proj_target_rows = targets_by_project[proj_id]
+        proj_target_ids = {row.id for row in proj_target_rows}
+        proj_target_task_ids = {row.entity_id for row in proj_target_rows}
 
-        all_proj_task_ids = {ev.entity_id for ev in project_events}
-        existing_states = await _load_existing_project_task_states(
+        target_existing_states = await _load_existing_project_task_states(
             session,
-            task_ids=all_proj_task_ids,
+            task_ids=proj_target_task_ids,
         )
-        first_assign_dates = await _load_first_later_assign_dates(
+        target_first_assign_dates = await _load_first_later_assign_dates(
             session,
-            legacy_rows=proj_legacy_rows,
+            legacy_rows=proj_target_rows,
         )
 
-        unknown_rows: list[ActionLogModel] = []
+        unresolved_targets: list[ActionLogModel] = []
         not_found_errors: dict[int, PHPNotFoundError] = {}
 
-        for row in proj_legacy_rows:
-            if row.id in first_assign_dates:
-                unknown_rows.append(row)
+        for row in proj_target_rows:
+            if row.id in target_first_assign_dates:
+                unresolved_targets.append(row)
                 continue
 
             if php_client is not None:
@@ -568,88 +746,61 @@ async def prepopulate_historical_assignees(
                     created_assignee_cache[row.id] = parse_positive_int(task_data, "assignedTo")
                     continue
 
-            if row.entity_id in existing_states.assignees:
-                raw_assignee = existing_states.assignees[row.entity_id]
+            if row.entity_id in target_existing_states.assignees:
+                raw_assignee = target_existing_states.assignees[row.entity_id]
                 created_assignee_cache[row.id] = raw_assignee if raw_assignee > 0 else None
                 continue
 
-            unknown_rows.append(row)
+            unresolved_targets.append(row)
 
-        unresolved_targets = [row for row in unknown_rows if row.id in target_row_ids]
         if not unresolved_targets:
             continue
 
-        last_event_date_by_task: dict[int, dt.date] = {}
-        for ev in project_events:
-            last_event_date_by_task[ev.entity_id] = ev.created_at.date()
-
-        max_relevant_date = max(
-            first_assign_dates.get(
-                row.id,
-                last_event_date_by_task.get(row.entity_id, row.created_at.date()),
-            )
-            for row in unknown_rows
-        )
-
-        relevant_events = [ev for ev in project_events if ev.created_at.date() <= max_relevant_date]
-        for ev in relevant_events:
-            if ev.action_type in DWELL_TIME_EVENTS:
-                await resolve_final_columns(
-                    php_client,
-                    board_id=ev.board_id,
-                    project_id=ev.project_id,
-                    final_columns_cache=final_columns_cache,
-                    token=token,
-                )
-
-        obs_by_user = await _load_observed_project_load(
+        unreassigned_target_task_ids = {
+            row.entity_id for row in unresolved_targets if row.id not in target_first_assign_dates
+        }
+        last_target_event_dates = await _load_last_lifecycle_event_dates(
             session,
-            project_id=proj_id,
-            max_date=max_relevant_date,
+            task_ids=unreassigned_target_task_ids,
         )
-        can_trust_empty = True
-        if not obs_by_user:
-            can_trust_empty = await _can_trust_empty_task_load_for_unassigned(
+        dependency_cutoff = max(
+            target_first_assign_dates.get(
+                row.id,
+                last_target_event_dates.get(row.entity_id, row.created_at.date()),
+            )
+            for row in unresolved_targets
+        )
+        max_target_created_date = max(row.created_at.date() for row in unresolved_targets)
+
+        candidate_cutoffs: list[dt.date] = []
+        if period_end is not None:
+            period_cutoff = max(period_end, max_target_created_date)
+            if period_cutoff < dependency_cutoff:
+                candidate_cutoffs.append(period_cutoff)
+        candidate_cutoffs.append(dependency_cutoff)
+
+        proj_assignee_cache: dict[int, int | None] = {
+            row.id: created_assignee_cache[row.id]
+            for row in proj_target_rows
+            if row.id in created_assignee_cache
+        }
+        solutions: list[dict[int, int | None]] = []
+        for cutoff_date in candidate_cutoffs:
+            solutions = await _solve_project_targets_at_cutoff(
                 session,
-                creation_dates={row.created_at.date() for row in unknown_rows},
-            )
-        allow_unassigned_row_ids: set[int] = set()
-        if can_trust_empty:
-            allow_unassigned_row_ids = {
-                row.id
-                for row in unknown_rows
-                if row.entity_id in existing_states.processed_created_tasks
-            }
-
-        proj_target_ids = {row.id for row in unresolved_targets}
-        solutions = solve_project_unknown_assignees(
-            events=relevant_events,
-            unknown_rows=unknown_rows,
-            target_row_ids=proj_target_ids,
-            obs_by_user=obs_by_user,
-            allow_unassigned_row_ids=allow_unassigned_row_ids,
-            first_assign_dates=first_assign_dates,
-            created_assignee_cache=created_assignee_cache,
-            final_columns_cache=final_columns_cache,
-        )
-
-        if not solutions and existing_states.max_calculated_at:
-            processed_events = [
-                ev
-                for ev in relevant_events
-                if ev.entity_id in existing_states.max_calculated_at
-                and ev.created_at <= existing_states.max_calculated_at[ev.entity_id]
-            ]
-            solutions = solve_project_unknown_assignees(
-                events=processed_events,
-                unknown_rows=unknown_rows,
-                target_row_ids=proj_target_ids,
-                obs_by_user=obs_by_user,
-                allow_unassigned_row_ids=allow_unassigned_row_ids,
-                first_assign_dates=first_assign_dates,
-                created_assignee_cache=created_assignee_cache,
+                php_client,
+                proj_id=proj_id,
+                cutoff_date=cutoff_date,
+                proj_target_ids=proj_target_ids,
+                unresolved_targets=unresolved_targets,
+                target_first_assign_dates=target_first_assign_dates,
+                proj_assignee_cache=proj_assignee_cache,
                 final_columns_cache=final_columns_cache,
+                token=token,
+                batch_size=batch_size,
             )
+            if len(solutions) <= 1:
+                break
 
         if len(solutions) != 1:
             for target_row in unresolved_targets:
@@ -670,6 +821,12 @@ async def prepopulate_historical_assignees(
                 f"(action_log id={sample.id}, task_id={sample.entity_id}): {reason}",
             )
 
-        created_assignee_cache.update(solutions[0])
+        created_assignee_cache.update(
+            {
+                row_id: assignee
+                for row_id, assignee in solutions[0].items()
+                if row_id in proj_target_ids
+            },
+        )
 
     return created_assignee_cache

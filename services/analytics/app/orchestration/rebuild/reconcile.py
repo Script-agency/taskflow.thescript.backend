@@ -17,7 +17,7 @@ from app.infrastructure.db import (
     KtuRecordModel,
     UserTaskLoadModel,
 )
-from app.infrastructure.php_client import PHPClient, PHPNotFoundError
+from app.infrastructure.php_client import PHPClient
 from app.infrastructure.repositories import (
     AnalyticsSummaryRepository,
     ScopeType,
@@ -441,21 +441,12 @@ async def recalculate_ktu(
     )
 
     for (pid, p_start, p_end), calc_dt in sorted(targets.items()):
-        try:
-            await ktu_calc.calculate_for_project(
-                pid,
-                period_start=p_start,
-                period_end=p_end,
-                token=token,
-                persist=True,
-                auto_commit=False,
-                calculated_at=calc_dt,
-            )
-        except PHPNotFoundError as exc:
-            logger.warning(
-                "Skipping KTU recalculation for deleted project=%d (%s..%s): %s",
-                pid,
-                p_start,
-                p_end,
-                exc,
-            )
+        await ktu_calc.calculate_for_project(
+            pid,
+            period_start=p_start,
+            period_end=p_end,
+            token=token,
+            persist=True,
+            auto_commit=False,
+            calculated_at=calc_dt,
+        )

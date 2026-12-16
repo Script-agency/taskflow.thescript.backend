@@ -1,13 +1,12 @@
 import calendar
 import datetime as dt
-import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from app.infrastructure.db import KtuRecordModel
-from app.infrastructure.php_client import PHPClient, PHPNotFoundError
+from app.infrastructure.php_client import PHPClient
 from app.infrastructure.repositories import KtuRepository, KtuUpsertPayload
 from app.schemas import ProjectKtuItem, get_current_analytics_date
 
@@ -17,8 +16,6 @@ __all__ = [
     "extract_task_sp",
     "resolve_ktu_period",
 ]
-
-logger = logging.getLogger(__name__)
 
 _TWO_PLACES = Decimal("0.01")
 _HUNDRED = Decimal("100")
@@ -411,15 +408,7 @@ class KtuCalculator:
         tasks = await self._php_client.get_project_tasks_metadata(project_id, token=token)
 
         member_ids: set[int] = set()
-        try:
-            members = await self._php_client.get_project_members(project_id, token=token)
-        except PHPNotFoundError:
-            logger.warning(
-                "Project members endpoint returned 404 for project_id=%d; "
-                "calculating without zero-task members",
-                project_id,
-            )
-            members = []
+        members = await self._php_client.get_project_members(project_id, token=token)
 
         for member in members:
             member_user_id = _extract_int(member, "userId")

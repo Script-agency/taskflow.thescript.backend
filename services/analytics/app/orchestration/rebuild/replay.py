@@ -12,7 +12,7 @@ from app.calculators.dwell_time import DwellTimeCalculator
 from app.calculators.summary import SummaryCalculator
 from app.calculators.task_load import TaskLoadCalculator
 from app.infrastructure.db import ActionLogModel, TaskDwellTimeModel
-from app.infrastructure.php_client import PHPClient, PHPNotFoundError
+from app.infrastructure.php_client import PHPClient
 from app.infrastructure.repositories import (
     AnalyticsSummaryRepository,
     ScopeType,
@@ -601,7 +601,7 @@ async def replay_single_event(
                 enriched_payload,
                 refresh_cache=False,
             )
-    except (ValueError, PHPNotFoundError) as exc:
+    except ValueError as exc:
         logger.warning(
             "Skipping action_log id=%d (action_type=%s) during rebuild: %s",
             row.id,

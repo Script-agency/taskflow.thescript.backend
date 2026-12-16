@@ -2170,3 +2170,497 @@ async def test_rebuild_preserves_or_rolls_back_on_historical_php_404_and_unknown
         await redis_client.invalidate_cache(cache_key)
         await redis_client.close()
         await php_client.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_rolls_back_db_and_redis_on_php_404_for_ktu_resources(
+    clean_db: None,
+) -> None:
+    """PHP 404 по доскам, задачам, стикерам или участникам откатывает rebuild и сохраняет КТУ."""
+    project_id = 99610
+    board_id = 99620
+    company_id = 99630
+    user_done = 999611
+    user_active = 999612
+    user_zero = 999613
+    task_done = 996101
+    task_active = 996102
+    col_todo = 610
+    col_done = 612
+
+    day = dt.date(2026, 8, 12)
+    failing_resource: str | None = None
+
+    async def php_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/board/{board_id}/column":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": col_todo, "name": "To Do", "isFinal": False},
+                        {"id": col_done, "name": "Done", "isFinal": True},
+                    ],
+                },
+            )
+        if path == f"/project/{project_id}/board":
+            if failing_resource == "boards":
+                return httpx.Response(404, json={"error": "Not allowed"})
+            return httpx.Response(
+                200,
+                json={"items": [{"id": board_id, "projectId": project_id}]},
+            )
+        if path == "/task-priority":
+            return httpx.Response(200, json={"items": []})
+        if path == "/task" and request.url.params.get("boardId") == str(board_id):
+            if failing_resource == "tasks":
+                return httpx.Response(404, json={"error": "Not found"})
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": task_done,
+                            "boardId": board_id,
+                            "columnId": col_done,
+                            "assignedTo": user_done,
+                            "createdAt": "2026-08-12 09:00:00",
+                            "updatedAt": "2026-08-12 11:00:00",
+                            "deletedAt": None,
+                        },
+                        {
+                            "id": task_active,
+                            "boardId": board_id,
+                            "columnId": col_todo,
+                            "assignedTo": user_active,
+                            "createdAt": "2026-08-12 10:00:00",
+                            "updatedAt": "2026-08-12 10:00:00",
+                            "deletedAt": None,
+                        },
+                    ],
+                },
+            )
+        if path == f"/task/{task_done}/sticker":
+            if failing_resource == "stickers":
+                return httpx.Response(404, json={"error": "Task not found"})
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 71, "name": "SP", "data": {"value": 7}}]},
+            )
+        if path == f"/task/{task_active}/sticker":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 72, "name": "SP", "data": {"value": 3}}]},
+            )
+        if path == f"/project/{project_id}/member":
+            if failing_resource == "members":
+                return httpx.Response(404, json={"error": "Not allowed"})
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"projectId": project_id, "userId": user_done, "role": "owner"},
+                        {"projectId": project_id, "userId": user_active, "role": "developer"},
+                        {"projectId": project_id, "userId": user_zero, "role": "developer"},
+                    ],
+                },
+            )
+        return httpx.Response(404, json={"error": "Not found"})
+
+    async with async_session_factory() as session:
+        session.add_all(
+            [
+                ActionLogModel(
+                    user_id=user_done,
+                    action_type="TaskCreated",
+                    entity_type="Task",
+                    entity_id=task_done,
+                    project_id=project_id,
+                    board_id=board_id,
+                    company_id=company_id,
+                    metadata_={"column_id": col_todo, "assignedTo": user_done},
+                    created_at=dt.datetime.combine(day, dt.time(9, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=user_done,
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
+                    entity_id=task_done,
+                    project_id=project_id,
+                    board_id=board_id,
+                    company_id=company_id,
+                    metadata_={"oldColumnId": col_todo, "newColumnId": col_done},
+                    created_at=dt.datetime.combine(day, dt.time(11, 0, 0)),
+                ),
+                ActionLogModel(
+                    user_id=user_active,
+                    action_type="TaskCreated",
+                    entity_type="Task",
+                    entity_id=task_active,
+                    project_id=project_id,
+                    board_id=board_id,
+                    company_id=company_id,
+                    metadata_={"column_id": col_todo, "assignedTo": user_active},
+                    created_at=dt.datetime.combine(day, dt.time(10, 0, 0)),
+                ),
+            ],
+        )
+        await session.commit()
+
+    php_client = PHPClient(
+        base_url="http://webserver",
+        max_retries=1,
+        retry_backoff=0.01,
+        transport=httpx.MockTransport(php_handler),
+    )
+    redis_client = RedisClient(redis_url=settings.redis_url)
+    await php_client.connect()
+    await redis_client.connect()
+
+    cache_keys = [
+        f"analytics:ktu:project:{project_id}:2026-08-01:2026-08-31",
+        f"analytics:summary:project:{project_id}:all:all",
+        f"analytics:summary:user:{user_done}:all:all",
+    ]
+    try:
+        service = RebuildService(
+            engine,
+            redis_client=redis_client,
+            php_client=php_client,
+            batch_size=2,
+        )
+
+        # 1. Базовый успешный пересчёт формирует КТУ по всем трём участникам.
+        initial = await service.rebuild()
+        assert initial.status == "completed"
+        assert initial.ktu_records == 3
+
+        baseline = await _snapshot_derived_tables()
+        ktu_by_user = {r[0]: (r[4], r[5], r[6]) for r in baseline["ktu_records"]}
+        assert ktu_by_user == {
+            user_done: (Decimal("7.00"), Decimal("10.00"), Decimal("70.00")),
+            user_active: (Decimal("0.00"), Decimal("10.00"), Decimal("0.00")),
+            user_zero: (Decimal("0.00"), Decimal("10.00"), Decimal("0.00")),
+        }
+
+        for key in cache_keys:
+            await redis_client.set_cache(key, {"preserved": key}, ttl=120)
+
+        # 2. PHP 404 по любому из ресурсов (доски, задачи, стикеры, участники) откатывает
+        #    как полный, так и проектный пересчёт, сохраняя БД и кэш Redis.
+        for resource_kind in ("boards", "tasks", "stickers", "members"):
+            failing_resource = resource_kind
+
+            with pytest.raises(PHPNotFoundError):
+                await service.rebuild()
+            assert await _snapshot_derived_tables() == baseline
+            for key in cache_keys:
+                assert await redis_client.get_cache(key) == {"preserved": key}
+
+            with pytest.raises(PHPNotFoundError):
+                await service.rebuild(project_id=project_id)
+            assert await _snapshot_derived_tables() == baseline
+            for key in cache_keys:
+                assert await redis_client.get_cache(key) == {"preserved": key}
+
+        # 3. После восстановления PHP API пересчёт завершается успешно и сбрасывает кэш Redis.
+        failing_resource = None
+        recovered = await service.rebuild()
+        assert recovered.status == "completed"
+        assert recovered.ktu_records == 3
+        assert await _snapshot_derived_tables() == baseline
+        for key in cache_keys:
+            assert await redis_client.get_cache(key) is None
+    finally:
+        await redis_client.invalidate_cache(*cache_keys)
+        await redis_client.close()
+        await php_client.close()
+
+
+@pytest.mark.asyncio
+async def test_partial_rebuild_ignores_unavailable_php_task_outside_selected_period(
+    clean_db: None,
+) -> None:
+    """Частичный пересчёт дня не падает из-за PHP 503 по исторической задаче следующего дня."""
+    project_id = 99650
+    board_id = 99660
+    company_id = 99670
+    creator_id = 999651
+    user_a = 999652
+    user_b = 999653
+    user_c = 999654
+    col_todo = 650
+    col_done = 652
+
+    task_day1_plain = 996501
+    task_day1_reassigned = 996502
+    task_day1_unassigned = 996504
+    task_day2_broken = 996503
+
+    day_1 = dt.date(2026, 7, 14)
+    day_2 = dt.date(2026, 7, 15)
+    day_3 = dt.date(2026, 7, 16)
+
+    php_assignees: dict[int, int | None] = {
+        task_day1_plain: user_a,
+        task_day1_reassigned: user_a,
+        task_day1_unassigned: None,
+        task_day2_broken: user_c,
+    }
+    failing_503_tasks: set[int] = set()
+    not_found_404_tasks: set[int] = set()
+    requested_task_ids: list[int] = []
+
+    async def php_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/board/{board_id}/column":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"id": col_todo, "name": "To Do", "isFinal": False},
+                        {"id": col_done, "name": "Done", "isFinal": True},
+                    ],
+                },
+            )
+        if path == f"/project/{project_id}/board":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": board_id, "projectId": project_id}]},
+            )
+        if path == f"/project/{project_id}/member":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"projectId": project_id, "userId": user_a, "role": "developer"},
+                        {"projectId": project_id, "userId": user_b, "role": "developer"},
+                        {"projectId": project_id, "userId": user_c, "role": "developer"},
+                    ],
+                },
+            )
+        if path == "/task-priority":
+            return httpx.Response(200, json={"items": []})
+        if path == "/task" and request.url.params.get("boardId") == str(board_id):
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": task_day1_plain,
+                            "boardId": board_id,
+                            "columnId": col_done,
+                            "assignedTo": user_a,
+                            "createdAt": "2026-07-14 09:00:00",
+                            "updatedAt": "2026-07-14 11:00:00",
+                            "deletedAt": None,
+                        },
+                    ],
+                },
+            )
+        if path == f"/task/{task_day1_plain}/sticker":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 81, "name": "SP", "data": {"value": 5}}]},
+            )
+        if path.startswith("/task/"):
+            tid_str = path.removeprefix("/task/")
+            if tid_str.isdigit():
+                tid = int(tid_str)
+                requested_task_ids.append(tid)
+                if tid in failing_503_tasks:
+                    return httpx.Response(503, json={"error": "Service Unavailable"})
+                if tid in not_found_404_tasks:
+                    return httpx.Response(404, json={"error": "Not found"})
+                if tid in php_assignees:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "item": {
+                                "id": tid,
+                                "boardId": board_id,
+                                "columnId": col_todo,
+                                "createdBy": creator_id,
+                                "assignedTo": php_assignees[tid],
+                            },
+                        },
+                    )
+        return httpx.Response(404, json={"error": "Not found"})
+
+    php_client = PHPClient(
+        base_url="http://webserver",
+        max_retries=1,
+        retry_backoff=0.01,
+        transport=httpx.MockTransport(php_handler),
+    )
+    redis_client = RedisClient(redis_url=settings.redis_url)
+    await php_client.connect()
+    await redis_client.connect()
+
+    cache_key = f"analytics:summary:project:{project_id}:all:all"
+    try:
+        processor = build_default_event_processor(engine, php_client=php_client)
+
+        async def _emit(
+            *,
+            actor_id: int,
+            action_type: str,
+            task_id: int,
+            metadata: dict[str, Any],
+            occurred_at: dt.datetime,
+        ) -> None:
+            async with async_session_factory() as session:
+                log_row = ActionLogModel(
+                    user_id=actor_id,
+                    action_type=action_type,
+                    entity_type="Task",
+                    entity_id=task_id,
+                    project_id=project_id,
+                    board_id=board_id,
+                    company_id=company_id,
+                    metadata_=metadata,
+                    created_at=occurred_at,
+                )
+                session.add(log_row)
+                await session.commit()
+                row_id = log_row.id
+
+            await processor.process_event(
+                {
+                    "action_log_id": row_id,
+                    "event_id": f"stream:{row_id}",
+                    "event_type": action_type,
+                    "entity_type": "Task",
+                    "entity_id": task_id,
+                    "user_id": actor_id,
+                    "project_id": project_id,
+                    "board_id": board_id,
+                    "company_id": company_id,
+                    "payload": metadata,
+                    "occurred_at": occurred_at.isoformat(),
+                },
+            )
+
+        # 1. Базовый случай: на day_1 есть обычная историческая задача без переназначения,
+        #    а на day_2 (следующий день) — посторонняя историческая задача с PHP 503.
+        await _emit(
+            actor_id=creator_id,
+            action_type="TaskCreated",
+            task_id=task_day1_plain,
+            metadata={"column_id": col_todo},
+            occurred_at=dt.datetime.combine(day_1, dt.time(9, 0, 0)),
+        )
+        await _emit(
+            actor_id=user_a,
+            action_type="TaskMovedToColumn",
+            task_id=task_day1_plain,
+            metadata={"oldColumnId": col_todo, "newColumnId": col_done},
+            occurred_at=dt.datetime.combine(day_1, dt.time(11, 0, 0)),
+        )
+        await _emit(
+            actor_id=creator_id,
+            action_type="TaskCreated",
+            task_id=task_day2_broken,
+            metadata={"column_id": col_todo},
+            occurred_at=dt.datetime.combine(day_2, dt.time(9, 0, 0)),
+        )
+
+        service = RebuildService(
+            engine,
+            redis_client=redis_client,
+            php_client=php_client,
+            batch_size=2,
+        )
+        initial_direct = await service.rebuild()
+        assert initial_direct.status == "completed"
+        baseline_direct = await _snapshot_derived_tables()
+
+        failing_503_tasks.add(task_day2_broken)
+        requested_task_ids.clear()
+        res_direct = await service.rebuild(period_start=day_1, period_end=day_1)
+        assert res_direct.status == "completed"
+        assert res_direct.processed_events == 2
+        assert task_day2_broken not in requested_task_ids
+        assert await _snapshot_derived_tables() == baseline_direct
+
+        # 2. Случай с solver: добавляем на day_1 переназначенную на day_3 задачу (user_a -> user_b)
+        #    и задачу без исполнителя. При PHP 503 для задачи day_2 пересчёт day_1 проходит успешно.
+        failing_503_tasks.clear()
+        await _emit(
+            actor_id=creator_id,
+            action_type="TaskCreated",
+            task_id=task_day1_reassigned,
+            metadata={"column_id": col_todo},
+            occurred_at=dt.datetime.combine(day_1, dt.time(12, 0, 0)),
+        )
+        await _emit(
+            actor_id=creator_id,
+            action_type="TaskCreated",
+            task_id=task_day1_unassigned,
+            metadata={"column_id": col_todo},
+            occurred_at=dt.datetime.combine(day_1, dt.time(13, 0, 0)),
+        )
+        php_assignees[task_day1_reassigned] = user_b
+        await _emit(
+            actor_id=creator_id,
+            action_type="TaskAssigned",
+            task_id=task_day1_reassigned,
+            metadata={"assignedTo": user_b},
+            occurred_at=dt.datetime.combine(day_3, dt.time(10, 0, 0)),
+        )
+
+        full_ok = await service.rebuild()
+        assert full_ok.status == "completed"
+        baseline = await _snapshot_derived_tables()
+
+        failing_503_tasks.add(task_day2_broken)
+        requested_task_ids.clear()
+        res_day1 = await service.rebuild(period_start=day_1, period_end=day_1)
+        assert res_day1.status == "completed"
+        assert res_day1.processed_events == 4
+        assert task_day2_broken not in requested_task_ids
+        assert await _snapshot_derived_tables() == baseline
+
+        # Также проверяем комбинацию с project_id.
+        requested_task_ids.clear()
+        res_day1_proj = await service.rebuild(
+            project_id=project_id,
+            period_start=day_1,
+            period_end=day_1,
+        )
+        assert res_day1_proj.status == "completed"
+        assert task_day2_broken not in requested_task_ids
+        assert await _snapshot_derived_tables() == baseline
+
+        # 3. Случай расширения окна зависимостей до day_3: на day_1 две неоднозначные задачи
+        #    (reassigned + unassigned с 404 и без task_state.assignee_id), а на day_2 посторонняя
+        #    задача без task_state.assignee_id отдаёт PHP 503 — пересчёт day_1 всё равно успешен.
+        not_found_404_tasks.add(task_day1_unassigned)
+        async with async_session_factory() as session:
+            await session.execute(
+                delete(AnalyticsSummaryModel).where(
+                    AnalyticsSummaryModel.scope_type == "system",
+                    AnalyticsSummaryModel.scope_id.in_([task_day1_unassigned, task_day2_broken]),
+                    AnalyticsSummaryModel.metric_key == "task_state.assignee_id",
+                    AnalyticsSummaryModel.period_start == dt.date(1970, 1, 3),
+                ),
+            )
+            await session.commit()
+
+        res_expanded = await service.rebuild(period_start=day_1, period_end=day_1)
+        assert res_expanded.status == "completed"
+        assert await _snapshot_derived_tables() == baseline
+        not_found_404_tasks.clear()
+
+        # 4. Контрольная проверка: при PHP 503 по задаче САМОГО выбранного дня (day_1)
+        #    пересчёт прерывается с откатом, сохраняя БД и кэш Redis.
+        await redis_client.set_cache(cache_key, {"cached": "day1"}, ttl=120)
+        failing_503_tasks.add(task_day1_plain)
+        with pytest.raises(PHPClientError):
+            await service.rebuild(period_start=day_1, period_end=day_1)
+        assert await _snapshot_derived_tables() == baseline
+        assert await redis_client.get_cache(cache_key) == {"cached": "day1"}
+    finally:
+        await redis_client.invalidate_cache(cache_key)
+        await redis_client.close()
+        await php_client.close()

@@ -97,6 +97,21 @@ def _make_mock_php_client(*, fail_projects: bool = False) -> PHPClient:
                 200,
                 json={"items": [{"id": TEST_BOARD_1 + 1, "projectId": TEST_PROJECT_2}]},
             )
+        if request.url.path == f"/project/{TEST_PROJECT_1}/member":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"projectId": TEST_PROJECT_1, "userId": TEST_USER_1},
+                        {"projectId": TEST_PROJECT_1, "userId": TEST_USER_2},
+                    ],
+                },
+            )
+        if request.url.path == f"/project/{TEST_PROJECT_2}/member":
+            return httpx.Response(
+                200,
+                json={"items": [{"projectId": TEST_PROJECT_2, "userId": TEST_USER_2}]},
+            )
         if request.url.path in (
             f"/board/{TEST_BOARD_1}/column",
             f"/board/{TEST_BOARD_1 + 1}/column",

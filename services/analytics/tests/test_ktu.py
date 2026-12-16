@@ -18,7 +18,7 @@ from app.calculators.ktu import (
 )
 from app.config import settings
 from app.infrastructure.db import KtuRecordModel
-from app.infrastructure.php_client import PHPClient
+from app.infrastructure.php_client import PHPClient, PHPNotFoundError
 from app.infrastructure.repositories import KtuRepository, KtuUpsertPayload
 
 TEST_PROJECT_ID = 9960
@@ -500,6 +500,40 @@ async def test_unit_calculate_for_project_with_php_client_and_members() -> None:
         (502, Decimal("0.00")),
         (503, Decimal("0.00")),
     ]
+
+
+@pytest.mark.asyncio
+async def test_unit_calculate_for_project_propagates_404_on_members() -> None:
+    """calculate_for_project не подменяет PHP 404 на пустой список участников и не затирает КТУ."""
+    repo = AsyncMock(spec=KtuRepository)
+    php_client = AsyncMock(spec=PHPClient)
+    php_client.get_project_columns.return_value = [
+        {"id": 12, "name": "Done", "isFinal": True},
+    ]
+    php_client.get_project_tasks_metadata.return_value = [
+        _make_task(
+            1,
+            column_id=12,
+            assigned_to=501,
+            stickers=[{"name": "SP", "data": {"value": 8}}],
+            created_at="2026-12-01 10:00:00",
+            updated_at="2026-12-05 10:00:00",
+        ),
+    ]
+    php_client.get_project_members.side_effect = PHPNotFoundError(
+        "Resource not found: /project/10/member",
+    )
+
+    calc = KtuCalculator(repo, php_client=php_client)
+    with pytest.raises(PHPNotFoundError):
+        await calc.calculate_for_project(
+            10,
+            period_start=dt.date(2026, 12, 1),
+            period_end=dt.date(2026, 12, 31),
+            persist=True,
+        )
+
+    repo.replace_project_period.assert_not_awaited()
 
 
 @pytest.mark.asyncio
