@@ -682,6 +682,7 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
 async def test_integration_event_processor_task_load_idempotency_in_mysql() -> None:
     user_a = 982_001
     user_b = 982_002
+    creator_id = 982_003
     project_id = 982_101
     event_date = dt.date(2031, 9, 10)
     event_ids = [
@@ -731,26 +732,31 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
             "event_type": "TaskCreated",
             "entity_type": "Task",
             "entity_id": 7701,
-            "task_id": 7701,
-            "user_id": user_a,
-            "assignee_id": user_a,
+            "user_id": creator_id,
             "project_id": project_id,
             "board_id": 1,
-            "payload": {"column_id": 10},
+            "payload": {"column_id": 10, "assignedTo": user_a},
             "occurred_at": "2031-09-10T09:00:00Z",
         }
         await processor.process_event(create_event)
         await processor.process_event(create_event)
         assert await _snapshot(user_a, project_id) == (1, 1, 0)
         assert await _snapshot(user_a, None) == (1, 1, 0)
+        async with session_factory() as session:
+            creator_load = await session.scalar(
+                select(UserTaskLoadModel.id).where(UserTaskLoadModel.user_id == creator_id),
+            )
+        assert creator_load is None
 
         reassign_event = {
             "event_id": event_ids[1],
             "event_type": "TaskAssigned",
-            "task_id": 7701,
-            "old_assignee_id": user_a,
-            "new_assignee_id": user_b,
+            "entity_type": "Task",
+            "entity_id": 7701,
+            "user_id": creator_id,
             "project_id": project_id,
+            "board_id": 1,
+            "payload": {"assignedTo": user_b},
             "occurred_at": "2031-09-10T10:00:00Z",
         }
         await processor.process_event(reassign_event)

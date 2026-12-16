@@ -5,6 +5,7 @@ import datetime as dt
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -25,7 +26,7 @@ from app.infrastructure.db import (
     engine,
 )
 from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
-from app.infrastructure.redis_client import RedisClient, RedisUnavailableError
+from app.infrastructure.redis_client import RedisClient, RedisUnavailableError, StreamEvent
 from app.infrastructure.repositories import (
     ActionLogRepository,
     AnalyticsSummaryRepository,
@@ -35,6 +36,7 @@ from app.infrastructure.repositories import (
 )
 from app.orchestration.event_processor import build_default_event_processor
 from app.orchestration.rebuild_service import RebuildDataError, RebuildLockError, RebuildService
+from app.worker import AnalyticsWorker
 
 PROJECT_A = 9951
 PROJECT_B = 9952
@@ -2170,6 +2172,135 @@ async def test_rebuild_preserves_or_rolls_back_on_historical_php_404_and_unknown
         await redis_client.invalidate_cache(cache_key)
         await redis_client.close()
         await php_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("project_id", "board_id", "task_id", "user_id", "event_day", "final_column"),
+    [
+        (417_101, 417_102, 417_103, 417_104, dt.date(2026, 5, 14), False),
+        (418_201, 418_202, 418_203, 418_204, dt.date(2026, 7, 23), True),
+    ],
+)
+async def test_two_workers_replaying_php_move_do_not_duplicate_rows(
+    clean_db: None,
+    project_id: int,
+    board_id: int,
+    task_id: int,
+    user_id: int,
+    event_day: dt.date,
+    final_column: bool,
+) -> None:
+    """Два воркера повторно получают одно PHP-событие перемещения без дублей."""
+
+    class AckOnlyRedis:
+        def __init__(self) -> None:
+            self.acknowledged: list[str] = []
+
+        async def ack_event(self, message_id: str) -> None:
+            self.acknowledged.append(message_id)
+
+    old_column_id, new_column_id = 71, 72
+    created_at = dt.datetime.combine(event_day, dt.time(9, 0))
+    moved_at = created_at + dt.timedelta(minutes=75)
+    php_client = AsyncMock(spec=PHPClient)
+    php_client.get_project_boards.return_value = [{"id": board_id, "projectId": project_id}]
+    php_client.get_board_columns.return_value = [
+        {"id": old_column_id, "name": "Doing", "isFinal": False},
+        {"id": new_column_id, "name": "Done", "isFinal": final_column},
+    ]
+    php_client.get_project_columns.return_value = php_client.get_board_columns.return_value
+    php_client.get_project_tasks_metadata.return_value = []
+    php_client.get_project_members.return_value = []
+    php_client.get_task.return_value = {"id": task_id, "boardId": board_id, "assignedTo": user_id}
+
+    processor = build_default_event_processor(engine, php_client=php_client)
+    await processor.process_event(
+        {
+            "event_id": f"qa-170-created-{task_id}",
+            "event_type": "TaskCreated",
+            "entity_type": "Task",
+            "entity_id": task_id,
+            "project_id": project_id,
+            "board_id": board_id,
+            "user_id": user_id,
+            "payload": {"column_id": old_column_id, "assignedTo": user_id},
+            "occurred_at": created_at.isoformat(),
+        }
+    )
+
+    move = {
+        "event_id": f"qa-170-moved-{task_id}",
+        "event_type": "TaskMovedToColumn",
+        "entity_type": "Task",
+        "entity_id": task_id,
+        "project_id": project_id,
+        "board_id": board_id,
+        "user_id": user_id,
+        "payload": {"oldColumnId": old_column_id, "newColumnId": new_column_id},
+        "occurred_at": moved_at.isoformat(),
+    }
+    redis_stub = AckOnlyRedis()
+    workers = [
+        AnalyticsWorker(
+            redis_client=redis_stub,  # type: ignore[arg-type]
+            event_processor=processor,
+            consumer_name=f"qa-170-worker-{index}",
+        )
+        for index in (1, 2)
+    ]
+    deliveries = [
+        StreamEvent(message_id=f"1700000000000-{index}", payload=move) for index in (1, 2)
+    ]
+
+    for _ in range(2):
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    worker._process_and_ack(event)
+                    for worker, event in zip(workers, deliveries, strict=True)
+                ),
+            ),
+            timeout=30,
+        )
+        assert results == [True, True]
+
+    async with async_session_factory() as session:
+        dwell_rows = list(
+            (
+                await session.scalars(
+                    select(TaskDwellTimeModel).where(TaskDwellTimeModel.task_id == task_id),
+                )
+            ).all(),
+        )
+        load_rows = list(
+            (
+                await session.scalars(
+                    select(UserTaskLoadModel).where(
+                        UserTaskLoadModel.user_id == user_id,
+                        UserTaskLoadModel.date == event_day,
+                    ),
+                )
+            ).all(),
+        )
+
+    assert len(dwell_rows) == 2
+    assert len([row for row in dwell_rows if row.column_id == new_column_id]) == 1
+    assert len([row for row in dwell_rows if row.column_id == old_column_id]) == 1
+    assert (
+        next(row for row in dwell_rows if row.column_id == old_column_id).dwell_seconds == 75 * 60
+    )
+    assert {
+        (row.project_id, row.total_tasks, row.active_tasks, row.completed_tasks)
+        for row in load_rows
+    } == {
+        (project_id, 1, 0 if final_column else 1, 1 if final_column else 0),
+        (None, 1, 0 if final_column else 1, 1 if final_column else 0),
+    }
+    assert len(load_rows) == 2
+    assert sorted(redis_stub.acknowledged) == sorted(
+        [deliveries[0].message_id, deliveries[1].message_id] * 2
+    )
 
 
 @pytest.mark.asyncio
