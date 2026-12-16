@@ -66,7 +66,7 @@ async def test_unit_handle_task_events_validation_and_transitions() -> None:
 
     await calc.handle_event(
         {
-            "event_type": "TaskCreatedEvent",
+            "event_type": "TaskCreated",
             "assignee_id": 10,
             "project_id": 5,
             "occurred_at": "2031-08-01T10:00:00Z",
@@ -89,7 +89,7 @@ async def test_unit_handle_task_events_validation_and_transitions() -> None:
     repo.upsert_daily_load.reset_mock()
     await calc.handle_event(
         {
-            "event_type": "task_moved",
+            "event_type": "TaskMovedToColumn",
             "assignee_id": 10,
             "project_id": 5,
             "old_column_id": 1,
@@ -111,7 +111,7 @@ async def test_unit_handle_task_events_validation_and_transitions() -> None:
     ]
     await calc.handle_event(
         {
-            "event_type": "TaskMovedToColumnEvent",
+            "event_type": "TaskMovedToColumn",
             "assignee_id": 10,
             "project_id": 5,
             "old_column_id": 2,
@@ -206,9 +206,9 @@ async def test_unit_membership_helpers_and_php_client_aggregation() -> None:
     project_dto = TaskLoadCalculator.compute_project_load(
         user_id=42,
         projects=[
-            {"id": 1, "is_active": True, "boards": [{"id": 10}, {"id": 11, "deleted_at": "2026"}]},
-            {"id": 2, "is_active": True, "boards_count": 3},
-            {"id": 3, "is_archived": True, "boards_count": 5},
+            {"id": 1, "isActive": True, "boards": [{"id": 10}, {"id": 11, "deletedAt": "2026"}]},
+            {"id": 2, "isActive": True, "boards_count": 3},
+            {"id": 3, "status": "archived", "boards_count": 5},
         ],
     )
     assert project_dto.active_projects_count == 2
@@ -220,9 +220,9 @@ async def test_unit_membership_helpers_and_php_client_aggregation() -> None:
         user_id=42,
         memberships=[
             {"company_id": 100, "role": "Owner"},
-            {"company_id": 200, "role": {"name": "Project Manager"}},
+            {"company_id": 200, "role": "Project Manager"},
             {"company_id": 300, "role": "owner"},
-            {"company_id": 400, "role": "member", "deleted_at": "2026-01-01"},
+            {"company_id": 400, "role": "member", "deletedAt": "2026-01-01"},
         ],
     )
     assert company_dto.companies_count == 3
@@ -230,18 +230,18 @@ async def test_unit_membership_helpers_and_php_client_aggregation() -> None:
 
     php_client = AsyncMock()
     php_client.get_project.side_effect = [
-        {"id": 10, "is_active": True},
+        {"id": 10, "isActive": True},
         {"id": 20, "status": "archived"},
     ]
-    php_client.get_project_members.return_value = [{"user_id": 42, "is_active": True}]
+    php_client.get_project_members.return_value = [{"userId": 42, "isActive": True}]
     php_client.get_project_boards.return_value = [
         {"id": 101},
         {"id": 102},
-        {"id": 103, "is_deleted": True},
+        {"id": 103, "deletedAt": "2026-01-01T00:00:00Z"},
     ]
     php_client.get_company_members.side_effect = [
-        [{"user_id": 42, "role_id": 7}],
-        [{"user_id": 99, "role": "admin"}],
+        [{"userId": 42, "roleId": 7}],
+        [{"userId": 99, "role": "admin"}],
     ]
     php_client.get_role.return_value = {"id": 7, "name": "Admin"}
 
@@ -279,7 +279,7 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
 
             await calc.handle_event(
                 {
-                    "event_type": "task_created",
+                    "event_type": "TaskCreated",
                     "assignee_id": user_a,
                     "project_id": project_1,
                     "occurred_at": "2031-08-04T09:00:00",
@@ -287,7 +287,7 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
             )
             await calc.handle_event(
                 {
-                    "event_type": "task_assigned",
+                    "event_type": "TaskAssigned",
                     "assignee_id": user_a,
                     "project_id": project_1,
                     "occurred_at": "2031-08-04T10:00:00",
@@ -295,7 +295,7 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
             )
             await calc.handle_event(
                 {
-                    "event_type": "task_created",
+                    "event_type": "TaskCreated",
                     "assignee_id": user_a,
                     "project_id": project_2,
                     "occurred_at": "2031-08-04T11:00:00",
@@ -305,7 +305,7 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
 
             await calc.handle_event(
                 {
-                    "event_type": "task_moved",
+                    "event_type": "TaskMovedToColumn",
                     "assignee_id": user_a,
                     "project_id": project_1,
                     "old_column_id": 10,
@@ -315,7 +315,7 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
             )
             await calc.handle_event(
                 {
-                    "event_type": "task_reassigned",
+                    "event_type": "TaskAssigned",
                     "old_assignee_id": user_a,
                     "new_assignee_id": user_b,
                     "project_id": project_1,
@@ -326,7 +326,7 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
 
             await calc.handle_event(
                 {
-                    "event_type": "task_deleted",
+                    "event_type": "TaskSoftDeleted",
                     "assignee_id": user_b,
                     "project_id": project_1,
                     "occurred_at": "2031-08-11T09:00:00",
@@ -345,7 +345,7 @@ async def test_integration_task_lifecycle_reassignment_and_dynamics_in_mysql() -
 
             await calc.handle_event(
                 {
-                    "event_type": "task_restored",
+                    "event_type": "TaskRestored",
                     "assignee_id": user_b,
                     "project_id": project_1,
                     "occurred_at": "2031-08-11T15:00:00",
@@ -420,7 +420,7 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
 
             await calc.handle_event(
                 {
-                    "event_type": "project_member_added",
+                    "event_type": "ProjectMemberAdded",
                     "user_id": user_id,
                     "project_id": 101,
                     "boards_count": 3,
@@ -429,7 +429,7 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
             )
             await calc.handle_event(
                 {
-                    "event_type": "project_member_added",
+                    "event_type": "ProjectMemberAdded",
                     "user_id": user_id,
                     "project_id": 101,
                     "boards_count": 3,
@@ -438,7 +438,7 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
             )
             await calc.handle_event(
                 {
-                    "event_type": "project_member_added",
+                    "event_type": "ProjectMemberAdded",
                     "user_id": user_id,
                     "project_id": 102,
                     "board_ids": [1, 2],
@@ -453,7 +453,7 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
 
             await calc.handle_event(
                 {
-                    "event_type": "project_member_removed",
+                    "event_type": "ProjectMemberRemoved",
                     "user_id": user_id,
                     "project_id": 101,
                     "occurred_at": "2031-08-04T11:00:00",
@@ -466,7 +466,7 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
 
             await calc.handle_event(
                 {
-                    "event_type": "company_member_added",
+                    "event_type": "CompanyMemberAdded",
                     "user_id": user_id,
                     "company_id": 201,
                     "role": "Admin",
@@ -475,7 +475,7 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
             )
             await calc.handle_event(
                 {
-                    "event_type": "company_member_added",
+                    "event_type": "CompanyMemberAdded",
                     "user_id": user_id,
                     "company_id": 201,
                     "role": "Admin",
@@ -484,7 +484,7 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
             )
             await calc.handle_event(
                 {
-                    "event_type": "company_member_added",
+                    "event_type": "CompanyMemberAdded",
                     "user_id": user_id,
                     "company_id": 202,
                     "role": "Member",
@@ -493,7 +493,7 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
             )
             await calc.handle_event(
                 {
-                    "event_type": "company_member_added",
+                    "event_type": "CompanyMemberAdded",
                     "user_id": user_id,
                     "company_id": 203,
                     "role": "Admin",
@@ -507,7 +507,7 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
 
             await calc.handle_event(
                 {
-                    "event_type": "company_member_role_updated",
+                    "event_type": "CompanyMemberAdded",
                     "user_id": user_id,
                     "company_id": 202,
                     "role": "Owner",
@@ -520,7 +520,7 @@ async def test_integration_project_and_company_membership_updates_in_mysql() -> 
 
             await calc.handle_event(
                 {
-                    "event_type": "company_member_removed",
+                    "event_type": "CompanyMemberRemoved",
                     "user_id": user_id,
                     "company_id": 201,
                     "occurred_at": "2031-08-04T14:00:00",
@@ -553,10 +553,10 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
 
     boards_by_project: dict[str, list[dict[str, object]]] = {
         f"/project/{project_1}/board": [
-            {"id": 1, "name": "Dev", "is_active": True},
-            {"id": 2, "name": "QA", "is_active": True},
-            {"id": 3, "name": "Archived", "is_archived": True},
-            {"id": 4, "name": "Deleted", "deleted_at": "2031-08-01T00:00:00Z"},
+            {"id": 1, "name": "Dev", "isActive": True},
+            {"id": 2, "name": "QA", "isActive": True},
+            {"id": 3, "name": "Archived", "status": "archived"},
+            {"id": 4, "name": "Deleted", "deletedAt": "2031-08-01T00:00:00Z"},
         ],
         f"/project/{project_2}/board": [
             {"id": 10, "name": "Backlog"},
@@ -570,9 +570,7 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
             requested_paths.append(self.path)
             payload = boards_by_project.get(self.path)
             if payload is None:
-                self.send_response(404)
-                self.end_headers()
-                return
+                payload = []
             body = json.dumps({"items": payload}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -602,14 +600,14 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
 
         executed = await processor.process_event(
             {
-                "event_type": "project_member_added",
+                "event_type": "ProjectMemberAdded",
                 "user_id": user_id,
                 "project_id": project_1,
                 "occurred_at": "2031-08-15T10:00:00Z",
             }
         )
-        assert executed == ["task_load", "summary"]
-        assert requested_paths == [f"/project/{project_1}/board"]
+        assert executed == ["task_load", "ktu", "summary"]
+        assert f"/project/{project_1}/board" in requested_paths
 
         async with session_factory() as session:
             calc = TaskLoadCalculator(
@@ -623,16 +621,13 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
 
         await processor.process_event(
             {
-                "event_type": "project_member_added",
+                "event_type": "ProjectMemberAdded",
                 "user_id": user_id,
                 "project_id": project_2,
                 "occurred_at": "2031-08-15T11:00:00Z",
             }
         )
-        assert requested_paths == [
-            f"/project/{project_1}/board",
-            f"/project/{project_2}/board",
-        ]
+        assert f"/project/{project_2}/board" in requested_paths
 
         async with session_factory() as session:
             calc = TaskLoadCalculator(
@@ -646,7 +641,7 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
 
         await processor.process_event(
             {
-                "event_type": "project_member_removed",
+                "event_type": "ProjectMemberRemoved",
                 "user_id": user_id,
                 "project_id": project_1,
                 "occurred_at": "2031-08-15T12:00:00Z",
@@ -720,15 +715,28 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
             return (row.total_tasks, row.active_tasks, row.completed_tasks)
 
     try:
-        processor = build_default_event_processor(engine)
+        import httpx
+
+        from app.infrastructure.php_client import PHPClient
+
+        async def _empty_php(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"items": []})
+
+        php_stub = PHPClient(base_url="http://webserver", transport=httpx.MockTransport(_empty_php))
+        await php_stub.connect()
+        processor = build_default_event_processor(engine, php_client=php_stub)
 
         create_event = {
             "event_id": event_ids[0],
-            "event_type": "task_created",
+            "event_type": "TaskCreated",
+            "entity_type": "Task",
+            "entity_id": 7701,
             "task_id": 7701,
             "user_id": user_a,
             "assignee_id": user_a,
             "project_id": project_id,
+            "board_id": 1,
+            "payload": {"column_id": 10},
             "occurred_at": "2031-09-10T09:00:00Z",
         }
         await processor.process_event(create_event)
@@ -738,7 +746,7 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
 
         reassign_event = {
             "event_id": event_ids[1],
-            "event_type": "task_reassigned",
+            "event_type": "TaskAssigned",
             "task_id": 7701,
             "old_assignee_id": user_a,
             "new_assignee_id": user_b,
@@ -761,10 +769,16 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
 
         complete_event = {
             "event_id": event_ids[2],
-            "event_type": "task_completed",
+            "event_type": "TaskMovedToColumn",
+            "entity_type": "Task",
+            "entity_id": 7701,
             "task_id": 7701,
             "assignee_id": user_b,
             "project_id": project_id,
+            "board_id": 1,
+            "payload": {"oldColumnId": 10, "newColumnId": 99},
+            "was_final": False,
+            "is_final": True,
             "occurred_at": "2031-09-10T11:00:00Z",
         }
         await processor.process_event(complete_event)
@@ -776,11 +790,11 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
 
         delete_event = {
             "event_id": event_ids[3],
-            "event_type": "task_deleted",
+            "event_type": "TaskSoftDeleted",
             "task_id": 7701,
             "assignee_id": user_b,
             "project_id": project_id,
-            "was_completed": True,
+            "is_completed": True,
             "occurred_at": "2031-09-10T12:00:00Z",
         }
         await processor.process_event(delete_event)
@@ -792,7 +806,7 @@ async def test_integration_event_processor_task_load_idempotency_in_mysql() -> N
 
         restore_event = {
             "event_id": event_ids[4],
-            "event_type": "task_restored",
+            "event_type": "TaskRestored",
             "task_id": 7701,
             "assignee_id": user_b,
             "project_id": project_id,
@@ -863,8 +877,12 @@ async def test_integration_interruption_before_marker_and_message_id_dedup_in_my
     try:
         interrupted_payload = {
             "event_id": interrupted_event_id,
-            "event_type": "task_created",
+            "event_type": "TaskCreated",
+            "entity_type": "Task",
+            "entity_id": 7801,
             "task_id": 7801,
+            "board_id": 1,
+            "payload": {"column_id": 10},
             "user_id": user_interrupted,
             "assignee_id": user_interrupted,
             "project_id": project_id,
@@ -904,8 +922,12 @@ async def test_integration_interruption_before_marker_and_message_id_dedup_in_my
         assert await _snapshot(user_interrupted, None) == (1, 1, 0)
 
         payload_without_event_id = {
-            "event_type": "task_created",
+            "event_type": "TaskCreated",
+            "entity_type": "Task",
+            "entity_id": 7802,
             "task_id": 7802,
+            "board_id": 1,
+            "payload": {"column_id": 10},
             "user_id": user_stream,
             "assignee_id": user_stream,
             "project_id": project_id,

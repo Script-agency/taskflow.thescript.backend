@@ -34,124 +34,21 @@ __all__ = [
 
 Granularity = Literal["day", "week"]
 
-_CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreated", "TaskCreatedEvent", "task.created", "task_created"},
-)
-_ASSIGNED_EVENTS: frozenset[str] = frozenset(
-    {
-        "TaskAssigned",
-        "TaskReassigned",
-        "TaskAssignedEvent",
-        "TaskReassignedEvent",
-        "task.assigned",
-        "task_assigned",
-        "task.reassigned",
-        "task_reassigned",
-        "task_assignee_changed",
-    },
-)
-_MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumn", "TaskMovedToColumnEvent", "task.moved", "task_moved"},
-)
-_COMPLETED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCompleted", "TaskCompletedEvent", "task.completed", "task_completed"},
-)
-_REOPENED_EVENTS: frozenset[str] = frozenset(
-    {"TaskReopened", "TaskReopenedEvent", "task.reopened", "task_reopened"},
-)
-_DELETED_EVENTS: frozenset[str] = frozenset(
-    {
-        "TaskDeleted",
-        "TaskSoftDeleted",
-        "TaskDeletedEvent",
-        "TaskSoftDeletedEvent",
-        "task.deleted",
-        "task_deleted",
-        "task_soft_deleted",
-    },
-)
-_RESTORED_EVENTS: frozenset[str] = frozenset(
-    {"TaskRestored", "TaskRestoredEvent", "task.restored", "task_restored"},
-)
-_UPDATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskUpdated", "TaskUpdatedEvent", "task.updated", "task_updated"},
-)
+_CREATED_EVENTS: frozenset[str] = frozenset({"TaskCreated"})
+_ASSIGNED_EVENTS: frozenset[str] = frozenset({"TaskAssigned"})
+_MOVED_EVENTS: frozenset[str] = frozenset({"TaskMovedToColumn"})
+_DELETED_EVENTS: frozenset[str] = frozenset({"TaskSoftDeleted"})
+_RESTORED_EVENTS: frozenset[str] = frozenset({"TaskRestored"})
+_UPDATED_EVENTS: frozenset[str] = frozenset({"TaskUpdated"})
 _PROJECT_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
-    {
-        "ProjectCreated",
-        "ProjectCreatedEvent",
-        "project.created",
-        "project_created",
-        "InvitationAccepted",
-        "InvitationAcceptedEvent",
-        "invitation.accepted",
-        "invitation_accepted",
-        "ProjectMemberAdded",
-        "ProjectMemberAddedEvent",
-        "project.member_added",
-        "project.member.added",
-        "project_member_added",
-    },
+    {"ProjectCreated", "InvitationAccepted", "ProjectMemberAdded"},
 )
-_BOARD_CREATED_EVENTS: frozenset[str] = frozenset(
-    {
-        "BoardCreated",
-        "BoardCreatedEvent",
-        "board.created",
-        "board_created",
-    },
-)
-_COMPANY_CREATED_EVENTS: frozenset[str] = frozenset(
-    {
-        "CompanyCreated",
-        "CompanyCreatedEvent",
-        "company.created",
-        "company_created",
-    },
-)
-_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = (
-    "assignee_id",
-    "assigneeId",
-    "assigned_to",
-    "assignedTo",
-    "executor_id",
-    "executorId",
-)
-_PROJECT_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset(
-    {
-        "ProjectMemberRemoved",
-        "ProjectMemberRemovedEvent",
-        "project.member_removed",
-        "project.member.removed",
-        "project_member_removed",
-    },
-)
-_COMPANY_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset(
-    {
-        "CompanyMemberAdded",
-        "CompanyMemberRoleUpdated",
-        "CompanyMemberAddedEvent",
-        "CompanyMemberRoleUpdatedEvent",
-        "company.member_added",
-        "company.member.added",
-        "company_member_added",
-        "company.member_role_updated",
-        "company.member.role_updated",
-        "company_member_role_updated",
-    },
-)
-_COMPANY_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset(
-    {
-        "CompanyMemberRemoved",
-        "CompanyMemberRemovedEvent",
-        "company.member_removed",
-        "company.member.removed",
-        "company_member_removed",
-    },
-)
-_REBUILD_EVENTS: frozenset[str] = frozenset(
-    {"rebuild_requested", "analytics.rebuild_requested"},
-)
+_PROJECT_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset({"ProjectMemberRemoved"})
+_BOARD_CREATED_EVENTS: frozenset[str] = frozenset({"BoardCreated"})
+_COMPANY_CREATED_EVENTS: frozenset[str] = frozenset({"CompanyCreated"})
+_COMPANY_MEMBER_ADDED_EVENTS: frozenset[str] = frozenset({"CompanyMemberAdded"})
+_COMPANY_MEMBER_REMOVED_EVENTS: frozenset[str] = frozenset({"CompanyMemberRemoved"})
+_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = ("assignedTo", "assignee_id")
 
 _METRIC_ACTIVE_PROJECTS = "active_projects_count"
 _METRIC_ACCESSIBLE_BOARDS = "accessible_boards_count"
@@ -446,16 +343,9 @@ def _normalize_role(role: str | None, *, fallback: str = "member") -> str:
 
 
 def _is_active_entity(entity: Mapping[str, Any]) -> bool:
-    if entity.get("deleted_at") is not None or entity.get("deletedAt") is not None:
+    if entity.get("deletedAt") is not None:
         return False
-    is_deleted = _extract_bool(entity, "is_deleted", "isDeleted", "deleted")
-    if is_deleted is True:
-        return False
-    is_archived = _extract_bool(entity, "is_archived", "isArchived", "archived")
-    if is_archived is True:
-        return False
-    is_active = _extract_bool(entity, "is_active", "isActive", "active")
-    if is_active is False:
+    if entity.get("isActive") is False:
         return False
     status = entity.get("status")
     if isinstance(status, str) and status.strip().lower() in {"deleted", "archived", "inactive"}:
@@ -464,23 +354,12 @@ def _is_active_entity(entity: Mapping[str, Any]) -> bool:
 
 
 def _extract_member_user_id(member: Mapping[str, Any]) -> int | None:
-    direct = _extract_int_from_mapping(member, "user_id", "userId", "id")
-    if direct is not None:
-        return direct
-    nested_user = member.get("user")
-    if isinstance(nested_user, Mapping):
-        return _extract_int_from_mapping(nested_user, "id", "user_id", "userId")
-    return None
+    return _extract_int_from_mapping(member, "userId")
 
 
 def _extract_member_role(member: Mapping[str, Any]) -> tuple[str | None, int | None]:
-    role_obj = member.get("role")
-    if isinstance(role_obj, Mapping):
-        role_name = _extract_str(role_obj, "name", "code", "slug", "title")
-        role_id = _extract_int_from_mapping(role_obj, "id", "role_id", "roleId")
-        return role_name, role_id
-    role_name = _extract_str(member, "role_name", "roleName", "role")
-    role_id = _extract_int_from_mapping(member, "role_id", "roleId")
+    role_name = _extract_str(member, "role")
+    role_id = _extract_int_from_mapping(member, "roleId")
     return role_name, role_id
 
 
@@ -1047,7 +926,7 @@ class TaskLoadCalculator:
         if not resolved_role and role_id is not None:
             if self._php_client is not None:
                 role_data = await self._php_client.get_role(role_id, token=token)
-                resolved_role = _extract_str(role_data, "name", "code", "slug", "title")
+                resolved_role = _extract_str(role_data, "name")
             if not resolved_role:
                 resolved_role = f"role_{role_id}"
         role_slug = _normalize_role(resolved_role)
@@ -1215,49 +1094,16 @@ class TaskLoadCalculator:
         event_date = event_dt.date()
         project_id: int | None
         token = (
-            _extract_str(
-                payload,
-                "token",
-                "access_token",
-                "accessToken",
-                "auth_token",
-                "authToken",
-                metadata=metadata,
-            )
+            _extract_str(payload, "token", "access_token", metadata=metadata)
             or os.getenv("PHP_API_TOKEN")
             or None
         )
 
-        if raw_event in _REBUILD_EVENTS:
-            return
-
         if raw_event in _BOARD_CREATED_EVENTS:
-            project_id = _require_int(
-                payload,
-                "project_id",
-                "project_id",
-                "projectId",
-                metadata=metadata,
-            )
-            boards_count = _extract_int(
-                payload,
-                "boards_count",
-                "boardsCount",
-                "accessible_boards_count",
-                "accessibleBoardsCount",
-                metadata=metadata,
-            )
-            board_ids = _extract_int_list(
-                payload, "board_ids", "boardIds", "boards", metadata=metadata
-            )
-            fallback_uid = _extract_int(
-                payload,
-                "user_id",
-                "userId",
-                "created_by",
-                "createdBy",
-                metadata=metadata,
-            )
+            project_id = _require_int(payload, "project_id", "project_id", metadata=metadata)
+            boards_count = _extract_int(payload, "boards_count", metadata=metadata)
+            board_ids = _extract_int_list(payload, "board_ids", metadata=metadata)
+            fallback_uid = _extract_int(payload, "user_id", metadata=metadata)
             await self.handle_board_created(
                 project_id=project_id,
                 boards_count=boards_count,
@@ -1269,43 +1115,15 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _COMPANY_CREATED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "user_id",
-                "owner_id",
-                "ownerId",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
-            entity_type = payload.get("entity_type") or payload.get("entityType")
+            user_id = _require_int(payload, "user_id", "user_id", metadata=metadata)
+            entity_type = payload.get("entity_type")
             is_company_entity = (
                 isinstance(entity_type, str) and entity_type.strip().lower() == "company"
             )
-            company_keys = (
-                ("company_id", "companyId", "entity_id", "entityId")
-                if is_company_entity
-                else ("company_id", "companyId")
-            )
-            company_id = _require_int(
-                payload,
-                "company_id",
-                *company_keys,
-                metadata=metadata,
-            )
-            role_name = _extract_str(
-                payload,
-                "role",
-                "role_name",
-                "roleName",
-                metadata=metadata,
-            )
-            role_id = _extract_int(
-                payload,
-                "role_id",
-                "roleId",
-                metadata=metadata,
-            )
+            company_keys = ("company_id", "entity_id") if is_company_entity else ("company_id",)
+            company_id = _require_int(payload, "company_id", *company_keys, metadata=metadata)
+            role_name = _extract_str(payload, "role", metadata=metadata)
+            role_id = _extract_int(payload, "role_id", metadata=metadata)
             await self.handle_company_member_added(
                 user_id=user_id,
                 company_id=company_id,
@@ -1317,66 +1135,21 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _PROJECT_MEMBER_ADDED_EVENTS:
-            member_from_meta = _extract_int_from_mapping(
-                metadata,
-                "member_user_id",
-                "memberUserId",
-                "target_user_id",
-                "targetUserId",
-                "user_id",
-                "userId",
-            )
+            member_from_meta = _extract_int_from_mapping(metadata, "user_id")
             user_id = (
                 member_from_meta
                 if member_from_meta is not None
-                else _require_int(
-                    payload,
-                    "user_id",
-                    "member_user_id",
-                    "memberUserId",
-                    "target_user_id",
-                    "targetUserId",
-                    "owner_id",
-                    "ownerId",
-                    "user_id",
-                    "userId",
-                    metadata=metadata,
-                )
+                else _require_int(payload, "user_id", "user_id", metadata=metadata)
             )
-            entity_type = payload.get("entity_type") or payload.get("entityType")
+            entity_type = payload.get("entity_type")
             is_project_entity = (
                 isinstance(entity_type, str) and entity_type.strip().lower() == "project"
             )
-            project_keys = (
-                ("project_id", "projectId", "entity_id", "entityId")
-                if is_project_entity
-                else ("project_id", "projectId")
-            )
-            project_id = _require_int(
-                payload,
-                "project_id",
-                *project_keys,
-                metadata=metadata,
-            )
-            boards_count = _extract_int(
-                payload,
-                "boards_count",
-                "boardsCount",
-                "accessible_boards_count",
-                "accessibleBoardsCount",
-                metadata=metadata,
-            )
-            board_ids = _extract_int_list(
-                payload, "board_ids", "boardIds", "boards", metadata=metadata
-            )
-            is_active = _extract_bool(
-                payload,
-                "is_active",
-                "isActive",
-                "is_active_project",
-                "isActiveProject",
-                metadata=metadata,
-            )
+            project_keys = ("project_id", "entity_id") if is_project_entity else ("project_id",)
+            project_id = _require_int(payload, "project_id", *project_keys, metadata=metadata)
+            boards_count = _extract_int(payload, "boards_count", metadata=metadata)
+            board_ids = _extract_int_list(payload, "board_ids", metadata=metadata)
+            is_active = _extract_bool(payload, "is_active", metadata=metadata)
             await self.handle_project_member_added(
                 user_id=user_id,
                 project_id=project_id,
@@ -1389,37 +1162,13 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _PROJECT_MEMBER_REMOVED_EVENTS:
-            member_from_meta = _extract_int_from_mapping(
-                metadata,
-                "member_user_id",
-                "memberUserId",
-                "target_user_id",
-                "targetUserId",
-                "user_id",
-                "userId",
-            )
+            member_from_meta = _extract_int_from_mapping(metadata, "user_id")
             user_id = (
                 member_from_meta
                 if member_from_meta is not None
-                else _require_int(
-                    payload,
-                    "user_id",
-                    "member_user_id",
-                    "memberUserId",
-                    "target_user_id",
-                    "targetUserId",
-                    "user_id",
-                    "userId",
-                    metadata=metadata,
-                )
+                else _require_int(payload, "user_id", "user_id", metadata=metadata)
             )
-            project_id = _require_int(
-                payload,
-                "project_id",
-                "project_id",
-                "projectId",
-                metadata=metadata,
-            )
+            project_id = _require_int(payload, "project_id", "project_id", metadata=metadata)
             await self.handle_project_member_removed(
                 user_id=user_id,
                 project_id=project_id,
@@ -1428,41 +1177,10 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _COMPANY_MEMBER_ADDED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "user_id",
-                "member_user_id",
-                "memberUserId",
-                "target_user_id",
-                "targetUserId",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
-            company_id = _require_int(
-                payload,
-                "company_id",
-                "company_id",
-                "companyId",
-                metadata=metadata,
-            )
-            role_name = _extract_str(
-                payload,
-                "role",
-                "role_name",
-                "roleName",
-                "new_role",
-                "newRole",
-                metadata=metadata,
-            )
-            role_id = _extract_int(
-                payload,
-                "role_id",
-                "roleId",
-                "new_role_id",
-                "newRoleId",
-                metadata=metadata,
-            )
+            user_id = _require_int(payload, "user_id", "user_id", metadata=metadata)
+            company_id = _require_int(payload, "company_id", "company_id", metadata=metadata)
+            role_name = _extract_str(payload, "role", metadata=metadata)
+            role_id = _extract_int(payload, "role_id", metadata=metadata)
             await self.handle_company_member_added(
                 user_id=user_id,
                 company_id=company_id,
@@ -1474,24 +1192,8 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _COMPANY_MEMBER_REMOVED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "user_id",
-                "member_user_id",
-                "memberUserId",
-                "target_user_id",
-                "targetUserId",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
-            company_id = _require_int(
-                payload,
-                "company_id",
-                "company_id",
-                "companyId",
-                metadata=metadata,
-            )
+            user_id = _require_int(payload, "user_id", "user_id", metadata=metadata)
+            company_id = _require_int(payload, "company_id", "company_id", metadata=metadata)
             await self.handle_company_member_removed(
                 user_id=user_id,
                 company_id=company_id,
@@ -1499,41 +1201,15 @@ class TaskLoadCalculator:
             )
             return
 
-        project_id = _extract_int(payload, "project_id", "projectId", metadata=metadata)
-        is_completed = bool(
-            _extract_bool(
-                payload,
-                "is_completed",
-                "isCompleted",
-                "was_completed",
-                "wasCompleted",
-                "is_final",
-                "isFinal",
-                metadata=metadata,
-            )
-        )
+        project_id = _extract_int(payload, "project_id", metadata=metadata)
+        is_completed = bool(_extract_bool(payload, "is_completed", "is_final", metadata=metadata))
 
         if raw_event in _CREATED_EVENTS:
-            if raw_event == "TaskCreated" or _has_explicit_assignee_key(payload, metadata):
-                created_assignee = _extract_int(
-                    payload,
-                    *_EXPLICIT_ASSIGNEE_KEYS,
-                    metadata=metadata,
-                )
-                if created_assignee is None or created_assignee <= 0:
-                    return
-                user_id = created_assignee
-            else:
-                user_id = _require_int(
-                    payload,
-                    "assignee_id or user_id",
-                    *_EXPLICIT_ASSIGNEE_KEYS,
-                    "user_id",
-                    "userId",
-                    metadata=metadata,
-                )
+            created_assignee = _extract_int(payload, *_EXPLICIT_ASSIGNEE_KEYS, metadata=metadata)
+            if created_assignee is None or created_assignee <= 0:
+                return
             await self.handle_task_created(
-                user_id=user_id,
+                user_id=created_assignee,
                 project_id=project_id,
                 event_date=event_date,
                 is_completed=is_completed,
@@ -1541,34 +1217,12 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _ASSIGNED_EVENTS:
-            old_user_id = _extract_int(
-                payload,
-                "old_assignee_id",
-                "oldAssigneeId",
-                "previous_assignee_id",
-                "previousAssigneeId",
-                "old_executor_id",
-                "oldExecutorId",
-                "old_user_id",
-                "oldUserId",
-                metadata=metadata,
-            )
+            old_user_id = _extract_int(payload, "old_assignee_id", metadata=metadata)
             new_user_id = _extract_int(
-                payload,
-                "new_assignee_id",
-                "newAssigneeId",
-                "assignee_id",
-                "assigneeId",
-                "assigned_to",
-                "assignedTo",
-                "new_executor_id",
-                "newExecutorId",
-                "executor_id",
-                "executorId",
-                metadata=metadata,
+                payload, "assignedTo", "new_assignee_id", "assignee_id", metadata=metadata
             )
             if new_user_id is None and old_user_id is None:
-                new_user_id = _extract_int(payload, "user_id", "userId", metadata=metadata)
+                new_user_id = _extract_int(payload, "user_id", metadata=metadata)
             await self.handle_task_assigned(
                 old_user_id=old_user_id,
                 new_user_id=new_user_id,
@@ -1590,49 +1244,14 @@ class TaskLoadCalculator:
                     "assignee_id or user_id",
                     *_EXPLICIT_ASSIGNEE_KEYS,
                     "user_id",
-                    "userId",
                     metadata=metadata,
                 )
-            old_column_id = _extract_int(
-                payload,
-                "old_column_id",
-                "oldColumnId",
-                "from_column_id",
-                "fromColumnId",
-                metadata=metadata,
-            )
+            old_column_id = _extract_int(payload, "oldColumnId", "old_column_id", metadata=metadata)
             new_column_id = _extract_int(
-                payload,
-                "new_column_id",
-                "newColumnId",
-                "to_column_id",
-                "toColumnId",
-                "column_id",
-                "columnId",
-                metadata=metadata,
+                payload, "newColumnId", "new_column_id", "column_id", metadata=metadata
             )
-            was_final = _extract_bool(
-                payload,
-                "was_final",
-                "wasFinal",
-                "old_column_is_final",
-                "oldColumnIsFinal",
-                "from_final",
-                "fromFinal",
-                metadata=metadata,
-            )
-            is_final = _extract_bool(
-                payload,
-                "is_final",
-                "isFinal",
-                "new_column_is_final",
-                "newColumnIsFinal",
-                "to_final",
-                "toFinal",
-                "is_final_column",
-                "isFinalColumn",
-                metadata=metadata,
-            )
+            was_final = _extract_bool(payload, "was_final", metadata=metadata)
+            is_final = _extract_bool(payload, "is_final", metadata=metadata)
             if user_id > 0:
                 await self.handle_task_moved(
                     user_id=user_id,
@@ -1643,44 +1262,6 @@ class TaskLoadCalculator:
                     was_final=was_final,
                     is_final=is_final,
                 )
-            return
-
-        if raw_event in _COMPLETED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "assignee_id or user_id",
-                "assignee_id",
-                "assigneeId",
-                "executor_id",
-                "executorId",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
-            await self.handle_task_completed(
-                user_id=user_id,
-                project_id=project_id,
-                event_date=event_date,
-            )
-            return
-
-        if raw_event in _REOPENED_EVENTS:
-            user_id = _require_int(
-                payload,
-                "assignee_id or user_id",
-                "assignee_id",
-                "assigneeId",
-                "executor_id",
-                "executorId",
-                "user_id",
-                "userId",
-                metadata=metadata,
-            )
-            await self.handle_task_reopened(
-                user_id=user_id,
-                project_id=project_id,
-                event_date=event_date,
-            )
             return
 
         if raw_event in _DELETED_EVENTS:
@@ -1695,7 +1276,6 @@ class TaskLoadCalculator:
                     "assignee_id or user_id",
                     *_EXPLICIT_ASSIGNEE_KEYS,
                     "user_id",
-                    "userId",
                     metadata=metadata,
                 )
             await self.handle_task_deleted(
@@ -1718,7 +1298,6 @@ class TaskLoadCalculator:
                     "assignee_id or user_id",
                     *_EXPLICIT_ASSIGNEE_KEYS,
                     "user_id",
-                    "userId",
                     metadata=metadata,
                 )
             await self.handle_task_restored(
@@ -1730,21 +1309,9 @@ class TaskLoadCalculator:
             return
 
         if raw_event in _UPDATED_EVENTS:
-            old_user_id = _extract_int(
-                payload,
-                "old_assignee_id",
-                "oldAssigneeId",
-                "previous_assignee_id",
-                "previousAssigneeId",
-                metadata=metadata,
-            )
+            old_user_id = _extract_int(payload, "old_assignee_id", metadata=metadata)
             new_user_id = _extract_int(
-                payload,
-                "new_assignee_id",
-                "newAssigneeId",
-                "assignee_id",
-                "assigneeId",
-                metadata=metadata,
+                payload, "assignedTo", "new_assignee_id", "assignee_id", metadata=metadata
             )
             if old_user_id is not None or new_user_id is not None:
                 if old_user_id != new_user_id:
@@ -2009,7 +1576,7 @@ class TaskLoadCalculator:
             role_name, role_id = _extract_member_role(matched)
             if not role_name and role_id is not None:
                 role_data = await self._php_client.get_role(role_id, token=token)
-                role_name = _extract_str(role_data, "name", "code", "slug", "title")
+                role_name = _extract_str(role_data, "name")
             normalized_role = _normalize_role(
                 role_name or (f"role_{role_id}" if role_id is not None else None)
             )

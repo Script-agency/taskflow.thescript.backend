@@ -53,48 +53,11 @@ _MARKER_DATES: tuple[dt.date, ...] = (
     _TASK_STATE_MARKER_DATE,
 )
 
-_CREATED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCreated", "TaskCreatedEvent", "task.created", "task_created"},
-)
-_ASSIGNED_EVENTS: frozenset[str] = frozenset(
-    {
-        "TaskAssigned",
-        "TaskReassigned",
-        "TaskAssignedEvent",
-        "TaskReassignedEvent",
-        "task.assigned",
-        "task_assigned",
-        "task.reassigned",
-        "task_reassigned",
-        "task_assignee_changed",
-    },
-)
-_MOVED_EVENTS: frozenset[str] = frozenset(
-    {"TaskMovedToColumn", "TaskMovedToColumnEvent", "task.moved", "task_moved"},
-)
-_COMPLETED_EVENTS: frozenset[str] = frozenset(
-    {"TaskCompleted", "TaskCompletedEvent", "task.completed", "task_completed"},
-)
-_REOPENED_EVENTS: frozenset[str] = frozenset(
-    {"TaskReopened", "TaskReopenedEvent", "task.reopened", "task_reopened"},
-)
-_DELETED_EVENTS: frozenset[str] = frozenset(
-    {
-        "TaskDeleted",
-        "TaskSoftDeleted",
-        "TaskDeletedEvent",
-        "TaskSoftDeletedEvent",
-        "task.deleted",
-        "task_deleted",
-        "task_soft_deleted",
-    },
-)
-_RESTORED_EVENTS: frozenset[str] = frozenset(
-    {"TaskRestored", "TaskRestoredEvent", "task.restored", "task_restored"},
-)
-_REBUILD_EVENTS: frozenset[str] = frozenset(
-    {"rebuild_requested", "analytics.rebuild_requested"},
-)
+_CREATED_EVENTS: frozenset[str] = frozenset({"TaskCreated"})
+_ASSIGNED_EVENTS: frozenset[str] = frozenset({"TaskAssigned"})
+_MOVED_EVENTS: frozenset[str] = frozenset({"TaskMovedToColumn"})
+_DELETED_EVENTS: frozenset[str] = frozenset({"TaskSoftDeleted"})
+_RESTORED_EVENTS: frozenset[str] = frozenset({"TaskRestored"})
 
 _ACTION_PREFIX = "actions."
 _METRIC_LIFETIME_SUM = "task_lifetime_seconds_sum"
@@ -252,14 +215,7 @@ def _extract_metadata_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
-_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = (
-    "assignee_id",
-    "assigneeId",
-    "executor_id",
-    "executorId",
-    "assigned_to",
-    "assignedTo",
-)
+_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = ("assignedTo", "assignee_id")
 
 
 def _has_explicit_assignee_key(
@@ -1108,8 +1064,7 @@ class SummaryCalculator:
                 col_id = int(raw_id)
             except (TypeError, ValueError):
                 continue
-            raw_final = col["isFinal"] if "isFinal" in col else col.get("is_final", False)
-            if _coerce_bool(raw_final) is True:
+            if _coerce_bool(col.get("isFinal")) is True:
                 final_ids.add(col_id)
         return frozenset(final_ids)
 
@@ -1122,46 +1077,12 @@ class SummaryCalculator:
         project_id: int | None,
         state: _TaskState,
     ) -> tuple[bool, bool]:
-        old_col = _extract_int(
-            payload,
-            "old_column_id",
-            "oldColumnId",
-            "from_column_id",
-            "fromColumnId",
-            metadata=metadata,
-        )
+        old_col = _extract_int(payload, "oldColumnId", "old_column_id", metadata=metadata)
         new_col = _extract_int(
-            payload,
-            "new_column_id",
-            "newColumnId",
-            "to_column_id",
-            "toColumnId",
-            "column_id",
-            "columnId",
-            metadata=metadata,
+            payload, "newColumnId", "new_column_id", "column_id", metadata=metadata
         )
-        was_final = _extract_bool(
-            payload,
-            "was_final",
-            "wasFinal",
-            "old_column_is_final",
-            "oldColumnIsFinal",
-            "from_final",
-            "fromFinal",
-            metadata=metadata,
-        )
-        is_final = _extract_bool(
-            payload,
-            "is_final",
-            "isFinal",
-            "new_column_is_final",
-            "newColumnIsFinal",
-            "to_final",
-            "toFinal",
-            "is_final_column",
-            "isFinalColumn",
-            metadata=metadata,
-        )
+        was_final = _extract_bool(payload, "was_final", metadata=metadata)
+        is_final = _extract_bool(payload, "is_final", metadata=metadata)
 
         effective_final_ids: frozenset[int] = self._final_column_ids
         needs_php_lookup = is_final is None or (
@@ -1592,78 +1513,6 @@ class SummaryCalculator:
             deltas=deltas,
         )
 
-    async def _handle_rebuild_event(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        metadata: Mapping[str, Any] | None,
-        event_date: dt.date,
-    ) -> list[tuple[ScopeType, int, dt.date]]:
-        period_start = _parse_optional_date(
-            payload.get("period_start") or payload.get("periodStart")
-        )
-        period_end = _parse_optional_date(payload.get("period_end") or payload.get("periodEnd"))
-        _validate_period(period_start, period_end)
-
-        affected: list[tuple[ScopeType, int, dt.date]] = [("system", 0, event_date)]
-        await self.calculate_system_summary(
-            period_start=period_start,
-            period_end=period_end,
-            use_cache=False,
-            persist=True,
-        )
-
-        company_id = _extract_int(payload, "company_id", "companyId", metadata=metadata)
-        project_id = _extract_int(payload, "project_id", "projectId", metadata=metadata)
-        board_id = _extract_int(payload, "board_id", "boardId", metadata=metadata)
-        user_id = _extract_int(
-            payload,
-            "user_id",
-            "userId",
-            "assignee_id",
-            "assigneeId",
-            metadata=metadata,
-        )
-
-        if company_id is not None:
-            affected.append(("company", company_id, event_date))
-            await self.calculate_company_summary(
-                company_id,
-                period_start=period_start,
-                period_end=period_end,
-                use_cache=False,
-                persist=True,
-            )
-        if project_id is not None:
-            affected.append(("project", project_id, event_date))
-            await self.calculate_project_summary(
-                project_id,
-                period_start=period_start,
-                period_end=period_end,
-                use_cache=False,
-                persist=True,
-            )
-        if board_id is not None:
-            affected.append(("board", board_id, event_date))
-            await self.calculate_board_summary(
-                board_id,
-                period_start=period_start,
-                period_end=period_end,
-                use_cache=False,
-                persist=True,
-            )
-        if user_id is not None:
-            affected.append(("user", user_id, event_date))
-            await self.calculate_user_summary(
-                user_id,
-                period_start=period_start,
-                period_end=period_end,
-                use_cache=False,
-                persist=True,
-            )
-
-        return affected
-
     async def _handle_event_in_transaction(
         self,
         payload: Mapping[str, Any],
@@ -1682,49 +1531,15 @@ class SummaryCalculator:
         event_dt = _extract_event_timestamp(payload, metadata=metadata)
         event_date = event_dt.date()
 
-        if raw_event in _REBUILD_EVENTS:
-            rebuilt_affected = await self._handle_rebuild_event(
-                payload,
-                metadata=metadata,
-                event_date=event_date,
-            )
-            if event_id is not None:
-                await self._mark_event_processed(event_id, event_dt)
-            return rebuilt_affected
-
-        entity_type = payload.get("entity_type") or payload.get("entityType")
+        entity_type = payload.get("entity_type")
         is_task_entity = isinstance(entity_type, str) and entity_type.strip().lower() == "task"
-        task_keys = (
-            ("task_id", "taskId", "entity_id", "entityId")
-            if is_task_entity
-            else ("task_id", "taskId")
-        )
+        task_keys = ("task_id", "entity_id") if is_task_entity else ("task_id",)
         task_id = _extract_int(payload, *task_keys, metadata=metadata)
-        company_id = _extract_int(payload, "company_id", "companyId", metadata=metadata)
-        project_id = _extract_int(payload, "project_id", "projectId", metadata=metadata)
-        board_id = _extract_int(payload, "board_id", "boardId", metadata=metadata)
-        actor_user_id = _extract_int(
-            payload,
-            "user_id",
-            "userId",
-            "created_by",
-            "createdBy",
-            "moved_by",
-            "movedBy",
-            "author_id",
-            "authorId",
-            metadata=metadata,
-        )
-        explicit_assignee_id = _extract_int(
-            payload,
-            "assignee_id",
-            "assigneeId",
-            "executor_id",
-            "executorId",
-            "assigned_to",
-            "assignedTo",
-            metadata=metadata,
-        )
+        company_id = _extract_int(payload, "company_id", metadata=metadata)
+        project_id = _extract_int(payload, "project_id", metadata=metadata)
+        board_id = _extract_int(payload, "board_id", metadata=metadata)
+        actor_user_id = _extract_int(payload, "user_id", metadata=metadata)
+        explicit_assignee_id = _extract_int(payload, *_EXPLICIT_ASSIGNEE_KEYS, metadata=metadata)
 
         state = await self._load_task_state(task_id)
         state_dirty = False
@@ -1736,16 +1551,7 @@ class SummaryCalculator:
         task_deltas: dict[str, Decimal] = {}
         lifetime_deltas: dict[str, Decimal] = {}
 
-        explicit_completed = _extract_bool(
-            payload,
-            "is_completed",
-            "isCompleted",
-            "was_completed",
-            "wasCompleted",
-            "is_final",
-            "isFinal",
-            metadata=metadata,
-        )
+        explicit_completed = _extract_bool(payload, "is_completed", "is_final", metadata=metadata)
 
         async def _mark_completed() -> None:
             nonlocal state_dirty
@@ -1788,14 +1594,11 @@ class SummaryCalculator:
             state.is_completed = is_comp
             state.is_deleted = False
             state.created_ts = created_ts
-            if raw_event == "TaskCreated" or _has_explicit_assignee_key(payload, metadata):
-                state.assignee_id = (
-                    explicit_assignee_id
-                    if (explicit_assignee_id is not None and explicit_assignee_id > 0)
-                    else None
-                )
-            elif actor_user_id is not None and actor_user_id > 0:
-                state.assignee_id = actor_user_id
+            state.assignee_id = (
+                explicit_assignee_id
+                if (explicit_assignee_id is not None and explicit_assignee_id > 0)
+                else None
+            )
             if is_comp:
                 state.completed_ts = created_ts
                 state.lifetime_counted = True
@@ -1804,14 +1607,7 @@ class SummaryCalculator:
                 lifetime_deltas[_METRIC_LIFETIME_COUNT] = Decimal("1")
             state_dirty = True
 
-            column_id = _extract_int(
-                payload,
-                "column_id",
-                "columnId",
-                "new_column_id",
-                "newColumnId",
-                metadata=metadata,
-            )
+            column_id = _extract_int(payload, "column_id", metadata=metadata)
             if (
                 task_id is not None
                 and column_id is not None
@@ -1826,12 +1622,6 @@ class SummaryCalculator:
                     entered_at=event_dt,
                     user_id=state.assignee_id or actor_user_id,
                 )
-        elif raw_event in _COMPLETED_EVENTS:
-            if not (state.exists and state.is_completed):
-                await _mark_completed()
-        elif raw_event in _REOPENED_EVENTS:
-            if not state.exists or state.is_completed:
-                _mark_reopened()
         elif raw_event in _DELETED_EVENTS:
             if not (state.exists and state.is_deleted):
                 was_comp = (
@@ -1912,29 +1702,11 @@ class SummaryCalculator:
             _add_deltas("board", board_id, non_user_with_lifetime)
 
         if raw_event in _ASSIGNED_EVENTS:
-            old_uid = _extract_int(
-                payload,
-                "old_assignee_id",
-                "oldAssigneeId",
-                "previous_assignee_id",
-                "previousAssigneeId",
-                "old_user_id",
-                "oldUserId",
-                metadata=metadata,
-            )
+            old_uid = _extract_int(payload, "old_assignee_id", metadata=metadata)
             if old_uid is None and state.exists:
                 old_uid = state.assignee_id
             new_uid = _extract_int(
-                payload,
-                "new_assignee_id",
-                "newAssigneeId",
-                "assignee_id",
-                "assigneeId",
-                "executor_id",
-                "executorId",
-                "assigned_to",
-                "assignedTo",
-                metadata=metadata,
+                payload, "assignedTo", "new_assignee_id", "assignee_id", metadata=metadata
             )
             is_comp = explicit_completed if explicit_completed is not None else state.is_completed
             if actor_user_id is not None:

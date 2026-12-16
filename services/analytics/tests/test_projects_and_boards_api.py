@@ -65,21 +65,23 @@ def _install_php_mock() -> None:
                 return httpx.Response(200, json={"items": [{"id": 99, "passport_id": 502}]})
             return httpx.Response(200, json={"items": []})
         if request.url.path == "/project/1":
-            return httpx.Response(200, json={"id": 1, "name": "Alpha"})
+            return httpx.Response(200, json={"item": {"id": 1, "name": "Alpha"}})
         if request.url.path == "/project/1/member":
-            return httpx.Response(200, json=[{"userId": 10}])
+            return httpx.Response(200, json={"items": [{"userId": 10}]})
         if request.url.path == "/project/1/board":
-            return httpx.Response(200, json=[{"id": 5, "projectId": 1}])
+            return httpx.Response(200, json={"items": [{"id": 5, "projectId": 1}]})
         if request.url.path == "/board/5":
-            return httpx.Response(200, json={"id": 5, "projectId": 1})
+            return httpx.Response(200, json={"item": {"id": 5, "projectId": 1}})
         if request.url.path == "/board/5/column":
             return httpx.Response(
                 200,
-                json=[
-                    {"id": 10, "name": "To Do", "isFinal": False},
-                    {"id": 11, "name": "In Progress", "isFinal": False},
-                    {"id": 12, "name": "Done", "isFinal": True},
-                ],
+                json={
+                    "items": [
+                        {"id": 10, "name": "To Do", "isFinal": False},
+                        {"id": 11, "name": "In Progress", "isFinal": False},
+                        {"id": 12, "name": "Done", "isFinal": True},
+                    ]
+                },
             )
         return httpx.Response(404, json={"error": "Not found"})
 

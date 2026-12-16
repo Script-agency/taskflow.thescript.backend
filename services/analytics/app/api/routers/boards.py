@@ -263,9 +263,9 @@ async def fetch_board_dwell_time(
         if col.get("id") is None:
             continue
         col_id = int(col["id"])
-        raw_final = col["isFinal"] if "isFinal" in col else col.get("is_final", False)
+        raw_final = col.get("isFinal", False)
         meta_by_col[col_id] = {
-            "name": str(col.get("name") or col.get("label") or f"Column {col_id}"),
+            "name": str(col.get("name") or f"Column {col_id}"),
             "is_final": bool(raw_final),
         }
 

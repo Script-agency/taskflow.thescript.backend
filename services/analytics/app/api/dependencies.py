@@ -90,23 +90,7 @@ def _extract_php_user_is_admin(user: dict[str, Any]) -> bool:
     roles = user.get("roles")
     if not isinstance(roles, list):
         return False
-    for role in roles:
-        if _is_admin_role_name(role):
-            return True
-        if isinstance(role, dict):
-            candidates: list[Any] = [
-                role.get("name"),
-                role.get("slug"),
-                role.get("code"),
-                role.get("role_name"),
-                role.get("roleName"),
-            ]
-            nested = role.get("role")
-            if isinstance(nested, dict):
-                candidates.extend([nested.get("name"), nested.get("slug"), nested.get("code")])
-            if any(_is_admin_role_name(c) for c in candidates):
-                return True
-    return False
+    return any(isinstance(role, dict) and _is_admin_role_name(role.get("name")) for role in roles)
 
 
 def _extract_php_user_role_ids(user: dict[str, Any]) -> list[int]:
@@ -119,8 +103,6 @@ def _extract_php_user_role_ids(user: dict[str, Any]) -> list[int]:
         if not isinstance(role, dict):
             continue
         raw_role_id = role.get("role_id")
-        if raw_role_id is None:
-            raw_role_id = role.get("roleId")
         if raw_role_id is None or isinstance(raw_role_id, bool):
             continue
         try:
@@ -146,7 +128,7 @@ async def _resolve_php_user_is_admin(
             role_data = await php_client.get_role(role_id, token=token)
         except (PHPNotFoundError, PHPForbiddenError):
             continue
-        if any(_is_admin_role_name(role_data.get(key)) for key in ("name", "slug", "code")):
+        if _is_admin_role_name(role_data.get("name")):
             return True
 
     return False
@@ -210,7 +192,7 @@ async def get_current_user(
             detail="Access token was issued for another client",
         )
 
-    passport_sub = payload.get("sub") or payload.get("user_id") or payload.get("id")
+    passport_sub = payload.get("sub")
     if passport_sub is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -320,7 +302,7 @@ async def verify_user_access(
 def _is_member_of(user_id: int | str, members: list[dict[str, Any]]) -> bool:
     target = str(user_id)
     for member in members:
-        member_uid = member.get("userId") or member.get("user_id") or member.get("id")
+        member_uid = member.get("userId")
         if member_uid is not None and str(member_uid) == target:
             return True
     return False
@@ -376,7 +358,7 @@ async def verify_board_access(
         board = await php_client.get_board(boardId, token=current_user.raw_token)
         if current_user.is_admin:
             return current_user
-        project_id = board.get("projectId") or board.get("project_id")
+        project_id = board.get("projectId")
         if project_id is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -456,8 +438,6 @@ async def verify_company_access(
 
     if not current_user.is_admin:
         owner_id = company.get("ownerId")
-        if owner_id is None:
-            owner_id = company.get("owner_id")
         is_owner = owner_id is not None and str(owner_id) == str(current_user.user_id)
         if not is_owner and not _is_member_of(current_user.user_id, members):
             raise HTTPException(
