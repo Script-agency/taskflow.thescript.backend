@@ -23,9 +23,10 @@ from sqlalchemy.exc import SQLAlchemyError  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine  # noqa: E402
 
 from app.config import settings  # noqa: E402
-from app.infrastructure.php_client import PHPClient  # noqa: E402
+from app.infrastructure.php_client import PHPClient, PHPClientError  # noqa: E402
 from app.infrastructure.redis_client import RedisClient, RedisUnavailableError  # noqa: E402
 from app.orchestration.rebuild_service import (  # noqa: E402
+    RebuildDataError,
     RebuildLockError,
     RebuildResult,
     RebuildService,
@@ -263,7 +264,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 skip_php=args.skip_php,
             ),
         )
-    except (RebuildLockError, SQLAlchemyError, OSError, ValueError, RuntimeError) as exc:
+    except (
+        RebuildDataError,
+        RebuildLockError,
+        PHPClientError,
+        SQLAlchemyError,
+        OSError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
         print(f"ERROR: Analytics rebuild failed: {exc}", file=sys.stderr, flush=True)
         return 1
     return 0

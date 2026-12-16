@@ -366,10 +366,7 @@ class PHPClient:
                 task_id = item.get("id")
                 stickers: list[dict[str, Any]] = []
                 if task_id is not None:
-                    try:
-                        stickers = await self.get_task_stickers(int(task_id), token=token)
-                    except PHPNotFoundError:
-                        stickers = []
+                    stickers = await self.get_task_stickers(int(task_id), token=token)
 
                 item["stickers"] = stickers
 

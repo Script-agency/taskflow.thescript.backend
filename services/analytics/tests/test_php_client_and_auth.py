@@ -204,6 +204,35 @@ async def test_get_project_tasks_metadata_fetches_boards_priorities_and_stickers
     assert all("projectId" not in params for path, params in requests_log if path == "/task")
 
 
+@pytest.mark.asyncio
+async def test_get_project_tasks_metadata_propagates_404_on_stickers():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/project/10/board":
+            return httpx.Response(200, json={"items": [{"id": 5, "projectId": 10}]})
+        if request.url.path == "/task-priority":
+            return httpx.Response(200, json={"items": []})
+        if request.url.path == "/task" and request.url.params.get("boardId") == "5":
+            return httpx.Response(
+                200,
+                json={"items": [{"id": 101, "boardId": 5, "title": "Task A"}]},
+            )
+        if request.url.path == "/task/101/sticker":
+            return httpx.Response(404, json={"error": "Task not found"})
+        return httpx.Response(404, json={"error": "Not found"})
+
+    client = PHPClient(
+        base_url="https://webserver",
+        retry_backoff=0.01,
+        verify_ssl=False,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        with pytest.raises(PHPNotFoundError):
+            await client.get_project_tasks_metadata(10)
+    finally:
+        await client.close()
+
+
 def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
     priv_pem, pub_pem = _generate_rsa_pair()
     monkeypatch.setenv("JWT_ALGORITHM", "RS256")

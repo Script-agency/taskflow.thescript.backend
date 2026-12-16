@@ -21,7 +21,12 @@ from app.infrastructure.php_client import (
     PHPUnauthorizedError,
 )
 from app.infrastructure.redis_client import RedisClient
-from app.orchestration.rebuild_service import RebuildLockError, RebuildResult, RebuildService
+from app.orchestration.rebuild_service import (
+    RebuildDataError,
+    RebuildLockError,
+    RebuildResult,
+    RebuildService,
+)
 from app.schemas import (
     ErrorDto,
     RebuildAcceptedItem,
@@ -174,6 +179,22 @@ async def run_rebuild_task(
     except RebuildLockError as exc:
         logger.warning(
             "Background analytics rebuild skipped (lock timeout): job_id=%s error=%s",
+            job_id,
+            exc,
+        )
+        return None
+    except PHPClientError as exc:
+        logger.error(
+            "Background analytics rebuild failed due to PHP backend error "
+            "(transaction rolled back): job_id=%s error=%s",
+            job_id,
+            exc,
+        )
+        return None
+    except RebuildDataError as exc:
+        logger.error(
+            "Background analytics rebuild failed due to unrecoverable historical data "
+            "(transaction rolled back): job_id=%s error=%s",
             job_id,
             exc,
         )

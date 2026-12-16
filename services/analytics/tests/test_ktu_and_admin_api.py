@@ -37,7 +37,7 @@ from app.infrastructure.db import (
 from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
 from app.infrastructure.redis_client import RedisClient
 from app.main import app
-from app.orchestration.rebuild_service import RebuildLockError, RebuildResult
+from app.orchestration.rebuild_service import RebuildDataError, RebuildLockError, RebuildResult
 from app.schemas import get_current_analytics_date
 
 TEST_PROJECT_1_ID = 9981
@@ -907,6 +907,8 @@ async def test_run_rebuild_task_success_and_error_resilience(
     rebuild_side_effects: list[Any] = [
         expected_result,
         RebuildLockError("lock busy"),
+        PHPClientError("PHP 503 during columns fetch"),
+        RebuildDataError("historical assignee cannot be recovered"),
         OperationalError("SELECT 1", {}, Exception("mysql gone")),
         RuntimeError("unexpected failure"),
     ]
@@ -939,6 +941,16 @@ async def test_run_rebuild_task_success_and_error_resilience(
             force=False,
             token=secret_token,
         )
+        res_php = await admin.run_rebuild_task(
+            job_id="job-php",
+            db_engine=engine,
+            token=secret_token,
+        )
+        res_data = await admin.run_rebuild_task(
+            job_id="job-data",
+            db_engine=engine,
+            token=secret_token,
+        )
         res_db = await admin.run_rebuild_task(
             job_id="job-db",
             db_engine=engine,
@@ -952,10 +964,12 @@ async def test_run_rebuild_task_success_and_error_resilience(
 
     assert res_ok == expected_result
     assert res_lock is None
+    assert res_php is None
+    assert res_data is None
     assert res_db is None
     assert res_boom is None
-    assert recorded_timeouts == [120.0, 60.0, 60.0, 60.0]
-    assert len(fake_php_clients) == 4
+    assert recorded_timeouts == [120.0, 60.0, 60.0, 60.0, 60.0, 60.0]
+    assert len(fake_php_clients) == 6
     for mock_client in fake_php_clients:
         mock_client.connect.assert_awaited_once()
         mock_client.close.assert_awaited_once()
@@ -1183,23 +1197,22 @@ async def test_rebuild_endpoint_end_to_end_mysql(
             [
                 ActionLogModel(
                     user_id=TEST_MEMBER_ID,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TEST_TASK_ID,
                     project_id=TEST_PROJECT_1_ID,
                     board_id=TEST_BOARD_ID,
                     company_id=TEST_COMPANY_ID,
                     metadata_={
-                        "columnId": TEST_COL_TODO,
-                        "assigneeId": TEST_MEMBER_ID,
-                        "storyPoints": 5,
+                        "column_id": TEST_COL_TODO,
+                        "assignedTo": TEST_MEMBER_ID,
                     },
                     created_at=t_09,
                 ),
                 ActionLogModel(
                     user_id=TEST_MEMBER_ID,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TEST_TASK_ID,
                     project_id=TEST_PROJECT_1_ID,
                     board_id=TEST_BOARD_ID,
@@ -1207,7 +1220,6 @@ async def test_rebuild_endpoint_end_to_end_mysql(
                     metadata_={
                         "oldColumnId": TEST_COL_TODO,
                         "newColumnId": TEST_COL_DONE,
-                        "isFinal": True,
                     },
                     created_at=t_10,
                 ),

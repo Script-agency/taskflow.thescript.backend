@@ -97,6 +97,21 @@ def _make_mock_php_client(*, fail_projects: bool = False) -> PHPClient:
                 200,
                 json={"items": [{"id": TEST_BOARD_1 + 1, "projectId": TEST_PROJECT_2}]},
             )
+        if request.url.path == f"/project/{TEST_PROJECT_1}/member":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"projectId": TEST_PROJECT_1, "userId": TEST_USER_1},
+                        {"projectId": TEST_PROJECT_1, "userId": TEST_USER_2},
+                    ],
+                },
+            )
+        if request.url.path == f"/project/{TEST_PROJECT_2}/member":
+            return httpx.Response(
+                200,
+                json={"items": [{"projectId": TEST_PROJECT_2, "userId": TEST_USER_2}]},
+            )
         if request.url.path in (
             f"/board/{TEST_BOARD_1}/column",
             f"/board/{TEST_BOARD_1 + 1}/column",
@@ -220,24 +235,24 @@ async def test_rebuild_analytics_script_replays_events_and_prints_progress(
             [
                 ActionLogModel(
                     user_id=TEST_USER_1,
-                    action_type="task.created",
-                    entity_type="task",
+                    action_type="TaskCreated",
+                    entity_type="Task",
                     entity_id=TEST_TASK_1,
                     project_id=TEST_PROJECT_1,
                     board_id=TEST_BOARD_1,
                     company_id=TEST_COMPANY_1,
-                    metadata_={"column_id": 10, "assignee_id": TEST_USER_1},
+                    metadata_={"column_id": 10, "assignedTo": TEST_USER_1},
                     created_at=dt.datetime(2026, 9, 10, 9, 0, 0),
                 ),
                 ActionLogModel(
                     user_id=TEST_USER_1,
-                    action_type="task.moved",
-                    entity_type="task",
+                    action_type="TaskMovedToColumn",
+                    entity_type="Task",
                     entity_id=TEST_TASK_1,
                     project_id=TEST_PROJECT_1,
                     board_id=TEST_BOARD_1,
                     company_id=TEST_COMPANY_1,
-                    metadata_={"old_column_id": 10, "new_column_id": 99, "is_final": True},
+                    metadata_={"oldColumnId": 10, "newColumnId": 99},
                     created_at=dt.datetime(2026, 9, 10, 11, 0, 0),
                 ),
             ],
