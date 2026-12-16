@@ -12,6 +12,7 @@ use modules\tasks\application\assembler\StickerDtoAssembler;
 use modules\tasks\application\command\CreateStickerCommand;
 use modules\tasks\application\dto\StickerDto;
 use modules\tasks\domain\entity\Sticker;
+use modules\tasks\domain\event\IEventDispatcher;
 use modules\tasks\domain\repository\IStickerRepository;
 use modules\tasks\domain\valueObject\StickerId;
 use modules\tasks\domain\valueObject\StickerName;
@@ -33,6 +34,7 @@ class CreateStickerHandler
     ) {
         $this->stickerRepository    = $stickerRepository;
         $this->stickerDtoAssembler  = $stickerDtoAssembler;
+        $this->eventDispatcher      = $eventDispatcher;
         $this->projectAccess        = $projectAccess;
     }
 
