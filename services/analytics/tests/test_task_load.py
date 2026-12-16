@@ -206,9 +206,9 @@ async def test_unit_membership_helpers_and_php_client_aggregation() -> None:
     project_dto = TaskLoadCalculator.compute_project_load(
         user_id=42,
         projects=[
-            {"id": 1, "is_active": True, "boards": [{"id": 10}, {"id": 11, "deleted_at": "2026"}]},
-            {"id": 2, "is_active": True, "boards_count": 3},
-            {"id": 3, "is_archived": True, "boards_count": 5},
+            {"id": 1, "isActive": True, "boards": [{"id": 10}, {"id": 11, "deletedAt": "2026"}]},
+            {"id": 2, "isActive": True, "boards_count": 3},
+            {"id": 3, "status": "archived", "boards_count": 5},
         ],
     )
     assert project_dto.active_projects_count == 2
@@ -220,9 +220,9 @@ async def test_unit_membership_helpers_and_php_client_aggregation() -> None:
         user_id=42,
         memberships=[
             {"company_id": 100, "role": "Owner"},
-            {"company_id": 200, "role": {"name": "Project Manager"}},
+            {"company_id": 200, "role": "Project Manager"},
             {"company_id": 300, "role": "owner"},
-            {"company_id": 400, "role": "member", "deleted_at": "2026-01-01"},
+            {"company_id": 400, "role": "member", "deletedAt": "2026-01-01"},
         ],
     )
     assert company_dto.companies_count == 3
@@ -230,18 +230,18 @@ async def test_unit_membership_helpers_and_php_client_aggregation() -> None:
 
     php_client = AsyncMock()
     php_client.get_project.side_effect = [
-        {"id": 10, "is_active": True},
+        {"id": 10, "isActive": True},
         {"id": 20, "status": "archived"},
     ]
-    php_client.get_project_members.return_value = [{"user_id": 42, "is_active": True}]
+    php_client.get_project_members.return_value = [{"userId": 42, "isActive": True}]
     php_client.get_project_boards.return_value = [
         {"id": 101},
         {"id": 102},
-        {"id": 103, "is_deleted": True},
+        {"id": 103, "deletedAt": "2026-01-01T00:00:00Z"},
     ]
     php_client.get_company_members.side_effect = [
-        [{"user_id": 42, "role_id": 7}],
-        [{"user_id": 99, "role": "admin"}],
+        [{"userId": 42, "roleId": 7}],
+        [{"userId": 99, "role": "admin"}],
     ]
     php_client.get_role.return_value = {"id": 7, "name": "Admin"}
 
@@ -553,10 +553,10 @@ async def test_integration_event_processor_project_member_added_fetches_boards_f
 
     boards_by_project: dict[str, list[dict[str, object]]] = {
         f"/project/{project_1}/board": [
-            {"id": 1, "name": "Dev", "is_active": True},
-            {"id": 2, "name": "QA", "is_active": True},
-            {"id": 3, "name": "Archived", "is_archived": True},
-            {"id": 4, "name": "Deleted", "deleted_at": "2031-08-01T00:00:00Z"},
+            {"id": 1, "name": "Dev", "isActive": True},
+            {"id": 2, "name": "QA", "isActive": True},
+            {"id": 3, "name": "Archived", "status": "archived"},
+            {"id": 4, "name": "Deleted", "deletedAt": "2031-08-01T00:00:00Z"},
         ],
         f"/project/{project_2}/board": [
             {"id": 10, "name": "Backlog"},

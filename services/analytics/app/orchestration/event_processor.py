@@ -354,14 +354,7 @@ async def _load_task_state_map(session: AsyncSession, task_id: int) -> dict[str,
     return {row.metric_key: int(round(float(row.metric_value))) for row in rows}
 
 
-_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = (
-    "assignedTo",
-    "assigned_to",
-    "assignee_id",
-    "assigneeId",
-    "executor_id",
-    "executorId",
-)
+_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = ("assignedTo", "assignee_id")
 
 
 def _has_explicit_assignee_in_payload(payload: dict[str, Any]) -> bool:
@@ -374,7 +367,7 @@ async def _resolve_task_created_assignee(
     php_client: PHPClient,
     payload: dict[str, Any],
 ) -> int | None:
-    task_id = _get_int(payload, "task_id", "taskId", "entity_id", "entityId")
+    task_id = _get_int(payload, "task_id", "entity_id")
     if task_id is None:
         return None
     raw_token = payload.get("token") or payload.get("access_token") or os.getenv("PHP_API_TOKEN")
@@ -383,7 +376,7 @@ async def _resolve_task_created_assignee(
         task_data = await php_client.get_task(task_id, token=token)
     except PHPNotFoundError:
         return None
-    assigned_to = _get_int(task_data, *_EXPLICIT_ASSIGNEE_KEYS)
+    assigned_to = _get_int(task_data, "assignedTo")
     return assigned_to if (assigned_to is not None and assigned_to > 0) else None
 
 
@@ -409,7 +402,7 @@ async def _resolve_final_columns_for_payload(
             col_id = int(raw_id)
         except (TypeError, ValueError):
             continue
-        raw_final = col["isFinal"] if "isFinal" in col else col.get("is_final", False)
+        raw_final = col.get("isFinal", False)
         if raw_final is True or str(raw_final).strip().lower() in {"true", "1", "yes"}:
             final_ids.add(col_id)
     return frozenset(final_ids)
@@ -561,7 +554,7 @@ def build_default_event_processor(
         event_type = str(
             payload.get("event_type") or payload.get("action_type") or payload.get("event") or ""
         )
-        task_id = _get_int(payload, "task_id", "taskId")
+        task_id = _get_int(payload, "task_id", "entity_id")
 
         if (
             event_type == "TaskCreated"
@@ -574,38 +567,11 @@ def build_default_event_processor(
             )
 
         if event_type in {"task_moved", "TaskMovedToColumn"} and php_client is not None:
-            has_final_flag = any(
-                k in payload
-                for k in (
-                    "is_final",
-                    "isFinal",
-                    "new_column_is_final",
-                    "newColumnIsFinal",
-                    "to_final",
-                    "toFinal",
-                    "is_final_column",
-                    "isFinalColumn",
-                )
-            )
-            if not has_final_flag:
+            if "is_final" not in payload:
                 final_ids = await _resolve_final_columns_for_payload(php_client, payload)
                 if final_ids:
-                    old_col = _get_int(
-                        payload,
-                        "old_column_id",
-                        "oldColumnId",
-                        "from_column_id",
-                        "fromColumnId",
-                    )
-                    new_col = _get_int(
-                        payload,
-                        "new_column_id",
-                        "newColumnId",
-                        "to_column_id",
-                        "toColumnId",
-                        "column_id",
-                        "columnId",
-                    )
+                    old_col = _get_int(payload, "oldColumnId", "old_column_id")
+                    new_col = _get_int(payload, "newColumnId", "new_column_id", "column_id")
                     if old_col is not None and "was_final" not in enriched_payload:
                         enriched_payload["was_final"] = old_col in final_ids
                     if new_col is not None:
@@ -614,9 +580,9 @@ def build_default_event_processor(
         raw_meta = enriched_payload.get("metadata")
         meta_dict = raw_meta if isinstance(raw_meta, dict) else {}
         lock_project_id: int | None = None
-        if event_type in {"BoardCreated", "BoardCreatedEvent", "board.created", "board_created"}:
+        if event_type == "BoardCreated":
             lock_user_id = None
-            lock_project_id = _get_int(enriched_payload, "project_id", "projectId")
+            lock_project_id = _get_int(enriched_payload, "project_id")
         elif event_type == "TaskCreated":
             lock_user_id = _get_int(enriched_payload, *_EXPLICIT_ASSIGNEE_KEYS)
         elif event_type in {
@@ -625,26 +591,14 @@ def build_default_event_processor(
             "project_member_added",
             "project_member_removed",
         }:
-            lock_user_id = _get_int(
-                meta_dict,
-                "member_user_id",
-                "memberUserId",
-                "target_user_id",
-                "targetUserId",
-                "user_id",
-                "userId",
-            ) or _get_int(enriched_payload, "user_id", "userId")
+            lock_user_id = _get_int(meta_dict, "user_id") or _get_int(enriched_payload, "user_id")
         else:
             lock_user_id = _get_int(
                 enriched_payload,
-                "assignee_id",
-                "assigneeId",
-                "new_assignee_id",
-                "newAssigneeId",
-                "assigned_to",
                 "assignedTo",
+                "assignee_id",
+                "new_assignee_id",
                 "user_id",
-                "userId",
             )
 
         async def _execute_once() -> None:
@@ -665,19 +619,10 @@ def build_default_event_processor(
                 if task_id is not None and event_type in state_events:
                     state_map = await _load_task_state_map(session, task_id)
                     if state_map:
-                        if event_type in {
-                            "task_deleted",
-                            "task_restored",
-                            "TaskSoftDeleted",
-                            "TaskRestored",
-                        } and not any(
-                            k in enriched_payload
-                            for k in (
-                                "is_completed",
-                                "isCompleted",
-                                "was_completed",
-                                "wasCompleted",
-                            )
+                        if (
+                            event_type
+                            in {"task_deleted", "task_restored", "TaskSoftDeleted", "TaskRestored"}
+                            and "is_completed" not in enriched_payload
                         ):
                             enriched_payload["is_completed"] = bool(
                                 state_map.get("task_state.is_completed", 0)
@@ -690,17 +635,7 @@ def build_default_event_processor(
                         )
                         if (
                             event_type in {"task_assigned", "task_reassigned", "TaskAssigned"}
-                            and not any(
-                                k in enriched_payload
-                                for k in (
-                                    "old_assignee_id",
-                                    "oldAssigneeId",
-                                    "previous_assignee_id",
-                                    "previousAssigneeId",
-                                    "old_user_id",
-                                    "oldUserId",
-                                )
-                            )
+                            and "old_assignee_id" not in enriched_payload
                             and resolved_state_assignee is not None
                         ):
                             enriched_payload["old_assignee_id"] = resolved_state_assignee

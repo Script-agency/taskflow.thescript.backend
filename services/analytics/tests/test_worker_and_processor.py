@@ -537,10 +537,12 @@ async def test_php_events_sync_dwell_task_load_summary_and_ktu() -> None:
         if request.url.path == f"/project/{test_project_id}/member":
             return httpx.Response(
                 200,
-                json=[
-                    {"userId": test_creator_id, "role": "owner"},
-                    {"userId": test_assignee_id, "role": "developer"},
-                ],
+                json={
+                    "items": [
+                        {"userId": test_creator_id, "role": "owner"},
+                        {"userId": test_assignee_id, "role": "developer"},
+                    ],
+                },
             )
         if request.url.path == "/task-priority":
             return httpx.Response(200, json={"items": []})
@@ -749,12 +751,14 @@ async def test_php_task_created_assigns_to_assignee_or_leaves_unassigned() -> No
         if request.url.path == f"/task/{task_from_php}":
             return httpx.Response(
                 200,
-                json={"id": task_from_php, "boardId": board_id, "assignedTo": assignee_id},
+                json={
+                    "item": {"id": task_from_php, "boardId": board_id, "assignedTo": assignee_id}
+                },
             )
         if request.url.path == f"/task/{task_unassigned_php}":
             return httpx.Response(
                 200,
-                json={"id": task_unassigned_php, "boardId": board_id, "assignedTo": None},
+                json={"item": {"id": task_unassigned_php, "boardId": board_id, "assignedTo": None}},
             )
         return httpx.Response(404, json={"error": "Not found"})
 
@@ -934,7 +938,7 @@ async def test_php_membership_and_board_created_events_update_task_load() -> Non
         if request.url.path == f"/project/{project_id}/board":
             return httpx.Response(200, json={"items": state["boards"]})
         if request.url.path == f"/project/{project_id}/member":
-            return httpx.Response(200, json=state["members"])
+            return httpx.Response(200, json={"items": state["members"]})
         if request.url.path == f"/board/{board_1}/column":
             return httpx.Response(200, json={"items": []})
         if request.url.path == f"/board/{board_2}/column":
@@ -1090,7 +1094,7 @@ async def test_php_project_membership_changes_recalculate_ktu() -> None:
                 json={"items": [{"id": col_done, "name": "Done", "isFinal": True}]},
             )
         if request.url.path == f"/project/{project_id}/member":
-            return httpx.Response(200, json=list(members_state))
+            return httpx.Response(200, json={"items": list(members_state)})
         if request.url.path == "/task-priority":
             return httpx.Response(200, json={"items": []})
         if request.url.path == "/task" and request.url.params.get("boardId") == str(board_id):

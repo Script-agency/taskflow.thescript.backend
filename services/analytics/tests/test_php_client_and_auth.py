@@ -44,18 +44,18 @@ async def test_php_client_yii_routes():
     async def handler(request: httpx.Request) -> httpx.Response:
         visited_paths.append(request.url.path)
         if request.url.path == "/project/10":
-            return httpx.Response(200, json={"id": 10, "name": "Alpha"})
+            return httpx.Response(200, json={"item": {"id": 10, "name": "Alpha"}})
         if request.url.path == "/project/10/member":
-            return httpx.Response(200, json=[{"userId": 1, "role": "owner"}])
+            return httpx.Response(200, json={"items": [{"userId": 1, "role": "owner"}]})
         if request.url.path == "/project/10/board":
-            return httpx.Response(200, json=[{"id": 5, "projectId": 10}])
+            return httpx.Response(200, json={"items": [{"id": 5, "projectId": 10}]})
         if request.url.path == "/board/5/column":
             return httpx.Response(
                 200,
-                json=[{"id": 12, "name": "Done", "isFinal": True}],
+                json={"items": [{"id": 12, "name": "Done", "isFinal": True}]},
             )
         if request.url.path == "/company/3/member":
-            return httpx.Response(200, json=[{"userId": 1, "role": "admin"}])
+            return httpx.Response(200, json={"items": [{"userId": 1, "role": "admin"}]})
         if request.url.path == "/users" and request.url.params.get("passportId") == "501":
             return httpx.Response(
                 200,
@@ -280,11 +280,11 @@ def test_rs256_jwt_aud_and_project_permissions(monkeypatch):
                 return httpx.Response(500, json={"error": "PHP internal error"})
             return httpx.Response(200, json={"items": []})
         if request.url.path == "/project/10":
-            return httpx.Response(200, json={"id": 10})
+            return httpx.Response(200, json={"item": {"id": 10}})
         if request.url.path == "/project/10/member":
-            return httpx.Response(200, json=[{"userId": 10}])
+            return httpx.Response(200, json={"items": [{"userId": 10}]})
         if request.url.path == "/board/5":
-            return httpx.Response(200, json={"id": 5, "projectId": 10})
+            return httpx.Response(200, json={"item": {"id": 5, "projectId": 10}})
         return httpx.Response(404)
 
     async def override_php_client():

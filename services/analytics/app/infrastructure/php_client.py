@@ -74,22 +74,14 @@ class PHPClient:
 
     @staticmethod
     def _unwrap_item(data: Any) -> dict[str, Any]:
-        if isinstance(data, dict):
-            if isinstance(data.get("item"), dict):
-                return data["item"]
-            if isinstance(data.get("data"), dict):
-                return data["data"]
-            return data
+        if isinstance(data, dict) and isinstance(data.get("item"), dict):
+            return data["item"]
         return {}
 
     @staticmethod
     def _unwrap_list(data: Any) -> list[dict[str, Any]]:
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict):
-            for key in ("items", "data"):
-                if isinstance(data.get(key), list):
-                    return data[key]
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data["items"]
         return []
 
     async def _request(
@@ -181,8 +173,6 @@ class PHPClient:
         target = str(passport_id)
         for user in users:
             pid = user.get("passport_id")
-            if pid is None:
-                pid = user.get("passportId")
             if pid is not None and str(pid) == target:
                 return user
         return users[0] if users else None
@@ -204,19 +194,18 @@ class PHPClient:
         data = await self._request("GET", "/project", token=token)
         items = list(self._unwrap_list(data))
         if isinstance(data, dict) and isinstance(data.get("_meta"), dict):
-            meta = data["_meta"]
-            raw_pages = meta.get("pageCount")
-            if raw_pages is None:
-                raw_pages = meta.get("pages")
-            if isinstance(raw_pages, int) and raw_pages > 1:
-                for page_num in range(2, raw_pages + 1):
-                    page_data = await self._request(
-                        "GET",
-                        "/project",
-                        token=token,
-                        params={"page": page_num},
-                    )
-                    items.extend(self._unwrap_list(page_data))
+            raw_pages = data["_meta"].get("pages")
+            if isinstance(raw_pages, (int, float)) and not isinstance(raw_pages, bool):
+                total_pages = int(raw_pages)
+                if total_pages > 1:
+                    for page_num in range(2, total_pages + 1):
+                        page_data = await self._request(
+                            "GET",
+                            "/project",
+                            token=token,
+                            params={"page": page_num},
+                        )
+                        items.extend(self._unwrap_list(page_data))
         return items
 
     async def get_project(

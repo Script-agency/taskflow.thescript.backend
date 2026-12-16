@@ -252,14 +252,7 @@ def _extract_metadata_dict(payload: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
-_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = (
-    "assignee_id",
-    "assigneeId",
-    "executor_id",
-    "executorId",
-    "assigned_to",
-    "assignedTo",
-)
+_EXPLICIT_ASSIGNEE_KEYS: tuple[str, ...] = ("assignedTo", "assignee_id")
 
 
 def _has_explicit_assignee_key(
@@ -1108,8 +1101,7 @@ class SummaryCalculator:
                 col_id = int(raw_id)
             except (TypeError, ValueError):
                 continue
-            raw_final = col["isFinal"] if "isFinal" in col else col.get("is_final", False)
-            if _coerce_bool(raw_final) is True:
+            if _coerce_bool(col.get("isFinal")) is True:
                 final_ids.add(col_id)
         return frozenset(final_ids)
 
@@ -1122,46 +1114,12 @@ class SummaryCalculator:
         project_id: int | None,
         state: _TaskState,
     ) -> tuple[bool, bool]:
-        old_col = _extract_int(
-            payload,
-            "old_column_id",
-            "oldColumnId",
-            "from_column_id",
-            "fromColumnId",
-            metadata=metadata,
-        )
+        old_col = _extract_int(payload, "oldColumnId", "old_column_id", metadata=metadata)
         new_col = _extract_int(
-            payload,
-            "new_column_id",
-            "newColumnId",
-            "to_column_id",
-            "toColumnId",
-            "column_id",
-            "columnId",
-            metadata=metadata,
+            payload, "newColumnId", "new_column_id", "column_id", metadata=metadata
         )
-        was_final = _extract_bool(
-            payload,
-            "was_final",
-            "wasFinal",
-            "old_column_is_final",
-            "oldColumnIsFinal",
-            "from_final",
-            "fromFinal",
-            metadata=metadata,
-        )
-        is_final = _extract_bool(
-            payload,
-            "is_final",
-            "isFinal",
-            "new_column_is_final",
-            "newColumnIsFinal",
-            "to_final",
-            "toFinal",
-            "is_final_column",
-            "isFinalColumn",
-            metadata=metadata,
-        )
+        was_final = _extract_bool(payload, "was_final", metadata=metadata)
+        is_final = _extract_bool(payload, "is_final", metadata=metadata)
 
         effective_final_ids: frozenset[int] = self._final_column_ids
         needs_php_lookup = is_final is None or (
@@ -1692,39 +1650,15 @@ class SummaryCalculator:
                 await self._mark_event_processed(event_id, event_dt)
             return rebuilt_affected
 
-        entity_type = payload.get("entity_type") or payload.get("entityType")
+        entity_type = payload.get("entity_type")
         is_task_entity = isinstance(entity_type, str) and entity_type.strip().lower() == "task"
-        task_keys = (
-            ("task_id", "taskId", "entity_id", "entityId")
-            if is_task_entity
-            else ("task_id", "taskId")
-        )
+        task_keys = ("task_id", "entity_id") if is_task_entity else ("task_id",)
         task_id = _extract_int(payload, *task_keys, metadata=metadata)
-        company_id = _extract_int(payload, "company_id", "companyId", metadata=metadata)
-        project_id = _extract_int(payload, "project_id", "projectId", metadata=metadata)
-        board_id = _extract_int(payload, "board_id", "boardId", metadata=metadata)
-        actor_user_id = _extract_int(
-            payload,
-            "user_id",
-            "userId",
-            "created_by",
-            "createdBy",
-            "moved_by",
-            "movedBy",
-            "author_id",
-            "authorId",
-            metadata=metadata,
-        )
-        explicit_assignee_id = _extract_int(
-            payload,
-            "assignee_id",
-            "assigneeId",
-            "executor_id",
-            "executorId",
-            "assigned_to",
-            "assignedTo",
-            metadata=metadata,
-        )
+        company_id = _extract_int(payload, "company_id", metadata=metadata)
+        project_id = _extract_int(payload, "project_id", metadata=metadata)
+        board_id = _extract_int(payload, "board_id", metadata=metadata)
+        actor_user_id = _extract_int(payload, "user_id", metadata=metadata)
+        explicit_assignee_id = _extract_int(payload, *_EXPLICIT_ASSIGNEE_KEYS, metadata=metadata)
 
         state = await self._load_task_state(task_id)
         state_dirty = False
@@ -1736,16 +1670,7 @@ class SummaryCalculator:
         task_deltas: dict[str, Decimal] = {}
         lifetime_deltas: dict[str, Decimal] = {}
 
-        explicit_completed = _extract_bool(
-            payload,
-            "is_completed",
-            "isCompleted",
-            "was_completed",
-            "wasCompleted",
-            "is_final",
-            "isFinal",
-            metadata=metadata,
-        )
+        explicit_completed = _extract_bool(payload, "is_completed", "is_final", metadata=metadata)
 
         async def _mark_completed() -> None:
             nonlocal state_dirty
@@ -1804,14 +1729,7 @@ class SummaryCalculator:
                 lifetime_deltas[_METRIC_LIFETIME_COUNT] = Decimal("1")
             state_dirty = True
 
-            column_id = _extract_int(
-                payload,
-                "column_id",
-                "columnId",
-                "new_column_id",
-                "newColumnId",
-                metadata=metadata,
-            )
+            column_id = _extract_int(payload, "column_id", metadata=metadata)
             if (
                 task_id is not None
                 and column_id is not None
@@ -1912,29 +1830,11 @@ class SummaryCalculator:
             _add_deltas("board", board_id, non_user_with_lifetime)
 
         if raw_event in _ASSIGNED_EVENTS:
-            old_uid = _extract_int(
-                payload,
-                "old_assignee_id",
-                "oldAssigneeId",
-                "previous_assignee_id",
-                "previousAssigneeId",
-                "old_user_id",
-                "oldUserId",
-                metadata=metadata,
-            )
+            old_uid = _extract_int(payload, "old_assignee_id", metadata=metadata)
             if old_uid is None and state.exists:
                 old_uid = state.assignee_id
             new_uid = _extract_int(
-                payload,
-                "new_assignee_id",
-                "newAssigneeId",
-                "assignee_id",
-                "assigneeId",
-                "executor_id",
-                "executorId",
-                "assigned_to",
-                "assignedTo",
-                metadata=metadata,
+                payload, "assignedTo", "new_assignee_id", "assignee_id", metadata=metadata
             )
             is_comp = explicit_completed if explicit_completed is not None else state.is_completed
             if actor_user_id is not None:
