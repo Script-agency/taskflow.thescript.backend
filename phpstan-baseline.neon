@@ -1,0 +1,1621 @@
+parameters:
+	ignoreErrors:
+		-
+			message: '#^Method core\\application\\dto\\CollectionDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/dto/CollectionDto.php
+
+		-
+			message: '#^Method core\\application\\dto\\ErrorDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/dto/ErrorDto.php
+
+		-
+			message: '#^Method core\\application\\dto\\ItemDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/dto/ItemDto.php
+
+		-
+			message: '#^Method core\\application\\dto\\RoleDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/dto/RoleDto.php
+
+		-
+			message: '#^Method core\\application\\dto\\SuccessDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/dto/SuccessDto.php
+
+		-
+			message: '#^Method core\\application\\dto\\UserDto\:\:__construct\(\) has parameter \$roles with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/dto/UserDto.php
+
+		-
+			message: '#^Method core\\application\\dto\\UserDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/dto/UserDto.php
+
+		-
+			message: '#^Method core\\application\\dto\\UserRoleDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/dto/UserRoleDto.php
+
+		-
+			message: '#^Method core\\application\\notification\\INotification\:\:getContext\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/notification/INotification.php
+
+		-
+			message: '#^Method core\\application\\notification\\Notification\:\:__construct\(\) has parameter \$context with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/notification/Notification.php
+
+		-
+			message: '#^Method core\\application\\notification\\Notification\:\:getContext\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/notification/Notification.php
+
+		-
+			message: '#^Property core\\application\\notification\\Notification\:\:\$context type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/notification/Notification.php
+
+		-
+			message: '#^Method core\\application\\port\\IRoleRepository\:\:findAll\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/application/port/IRoleRepository.php
+
+		-
+			message: '#^Method core\\domain\\entity\\User\:\:__construct\(\) has parameter \$roles with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/entity/User.php
+
+		-
+			message: '#^Method core\\domain\\exception\\EmailNotVerifiedException\:\:__construct\(\) has parameter \$details with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/exception/EmailNotVerifiedException.php
+
+		-
+			message: '#^Method core\\domain\\exception\\EmailNotVerifiedException\:\:getDetails\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/exception/EmailNotVerifiedException.php
+
+		-
+			message: '#^Property core\\domain\\exception\\EmailNotVerifiedException\:\:\$details type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/exception/EmailNotVerifiedException.php
+
+		-
+			message: '#^Method core\\domain\\exception\\PermissionDeniedException\:\:getErrors\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/exception/PermissionDeniedException.php
+
+		-
+			message: '#^Property core\\domain\\exception\\PermissionDeniedException\:\:\$errors type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/exception/PermissionDeniedException.php
+
+		-
+			message: '#^Method core\\domain\\exception\\RuntimeException\:\:getErrors\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/exception/RuntimeException.php
+
+		-
+			message: '#^Property core\\domain\\exception\\RuntimeException\:\:\$errors type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/exception/RuntimeException.php
+
+		-
+			message: '#^Method core\\domain\\exception\\ValidationException\:\:getErrors\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/exception/ValidationException.php
+
+		-
+			message: '#^Property core\\domain\\exception\\ValidationException\:\:\$errors type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/exception/ValidationException.php
+
+		-
+			message: '#^Comparison operation "\<\=" between int\<1, max\> and 0 is always false\.$#'
+			identifier: smallerOrEqual.alwaysFalse
+			count: 1
+			path: core/domain/valueObject/IdRange.php
+
+		-
+			message: '#^Method core\\domain\\valueObject\\IdRange\:\:parse\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/valueObject/IdRange.php
+
+		-
+			message: '#^Method core\\domain\\valueObject\\IdRange\:\:toArray\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/valueObject/IdRange.php
+
+		-
+			message: '#^Property core\\domain\\valueObject\\IdRange\:\:\$ids type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/domain/valueObject/IdRange.php
+
+		-
+			message: '#^Method core\\infrastructure\\event\\GlobalEventDispatcher\:\:__construct\(\) has parameter \$listeners with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/infrastructure/event/GlobalEventDispatcher.php
+
+		-
+			message: '#^Property core\\infrastructure\\event\\GlobalEventDispatcher\:\:\$listeners type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/infrastructure/event/GlobalEventDispatcher.php
+
+		-
+			message: '#^Method core\\infrastructure\\handler\\JsonErrorHandler\:\:formatArgs\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/infrastructure/handler/JsonErrorHandler.php
+
+		-
+			message: '#^Method core\\infrastructure\\handler\\JsonErrorHandler\:\:getTraceAsArray\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/infrastructure/handler/JsonErrorHandler.php
+
+		-
+			message: '#^Method core\\infrastructure\\handler\\JsonErrorHandler\:\:redactHeaders\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/infrastructure/handler/JsonErrorHandler.php
+
+		-
+			message: '#^Method core\\infrastructure\\repository\\DbRoleRepository\:\:findAll\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/infrastructure/repository/DbRoleRepository.php
+
+		-
+			message: '#^Method core\\infrastructure\\repository\\DbRoleRepository\:\:hydrate\(\) has parameter \$row with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/infrastructure/repository/DbRoleRepository.php
+
+		-
+			message: '#^Method core\\infrastructure\\repository\\DbUserRepository\:\:hydrate\(\) has parameter \$row with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/infrastructure/repository/DbUserRepository.php
+
+		-
+			message: '#^Method core\\infrastructure\\repository\\DbUserRoleSearch\:\:hydrate\(\) has parameter \$row with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/infrastructure/repository/DbUserRoleSearch.php
+
+		-
+			message: '#^Property core\\presentation\\controller\\BaseController\:\:\$pageSizeLimit type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: core/presentation/controller/BaseController.php
+
+		-
+			message: '#^Method modules\\analytics\\infrastructure\\queue\\RedisEventPublisher\:\:writeFallbackLog\(\) has parameter \$eventData with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/analytics/infrastructure/queue/RedisEventPublisher.php
+
+		-
+			message: '#^Property modules\\analytics\\infrastructure\\queue\\RedisEventPublisher\:\:\$notNullKeys type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/analytics/infrastructure/queue/RedisEventPublisher.php
+
+		-
+			message: '#^Property modules\\analytics\\infrastructure\\queue\\RedisEventPublisher\:\:\$requiredKeys type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/analytics/infrastructure/queue/RedisEventPublisher.php
+
+		-
+			message: '#^Method modules\\company\\application\\dto\\CompanyDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/application/dto/CompanyDto.php
+
+		-
+			message: '#^Method modules\\company\\application\\dto\\CompanyMemberDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/application/dto/CompanyMemberDto.php
+
+		-
+			message: '#^Property modules\\company\\application\\handler\\CancelInvitationHandler\:\:\$eventDispatcher is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/company/application/handler/CancelInvitationHandler.php
+
+		-
+			message: '#^Property modules\\company\\application\\handler\\ChangeMemberRoleHandler\:\:\$eventDispatcher is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/company/application/handler/ChangeMemberRoleHandler.php
+
+		-
+			message: '#^Property modules\\company\\application\\handler\\UnarchiveCompanyHandler\:\:\$eventDispatcher is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/company/application/handler/UnarchiveCompanyHandler.php
+
+		-
+			message: '#^Method modules\\company\\domain\\repository\\ICompanyInvitationRepository\:\:findPendingByEmail\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/domain/repository/ICompanyInvitationRepository.php
+
+		-
+			message: '#^Method modules\\company\\infrastructure\\event\\ModuleEventDispatcher\:\:__construct\(\) has parameter \$listeners with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/infrastructure/event/ModuleEventDispatcher.php
+
+		-
+			message: '#^Property modules\\company\\infrastructure\\event\\ModuleEventDispatcher\:\:\$events with generic class SplStack does not specify its types\: TValue$#'
+			identifier: missingType.generics
+			count: 1
+			path: modules/company/infrastructure/event/ModuleEventDispatcher.php
+
+		-
+			message: '#^Property modules\\company\\infrastructure\\event\\ModuleEventDispatcher\:\:\$processed with generic class SplObjectStorage does not specify its types\: TObject, TData$#'
+			identifier: missingType.generics
+			count: 1
+			path: modules/company/infrastructure/event/ModuleEventDispatcher.php
+
+		-
+			message: '#^Method modules\\company\\infrastructure\\persistence\\CompanyAR\:\:getInvitations\(\) has no return type specified\.$#'
+			identifier: missingType.return
+			count: 1
+			path: modules/company/infrastructure/persistence/CompanyAR.php
+
+		-
+			message: '#^Method modules\\company\\infrastructure\\persistence\\CompanyAR\:\:getMembers\(\) has no return type specified\.$#'
+			identifier: missingType.return
+			count: 1
+			path: modules/company/infrastructure/persistence/CompanyAR.php
+
+		-
+			message: '#^Method modules\\company\\infrastructure\\persistence\\CompanyInvitationAR\:\:getCompany\(\) has no return type specified\.$#'
+			identifier: missingType.return
+			count: 1
+			path: modules/company/infrastructure/persistence/CompanyInvitationAR.php
+
+		-
+			message: '#^Method modules\\company\\infrastructure\\persistence\\CompanyMemberAR\:\:getCompany\(\) has no return type specified\.$#'
+			identifier: missingType.return
+			count: 1
+			path: modules/company/infrastructure/persistence/CompanyMemberAR.php
+
+		-
+			message: '#^Method modules\\company\\infrastructure\\repository\\DbCompanyInvitationRepository\:\:findPendingByEmail\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/infrastructure/repository/DbCompanyInvitationRepository.php
+
+		-
+			message: '#^Property modules\\company\\infrastructure\\repository\\DbCompanyInvitationRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/company/infrastructure/repository/DbCompanyInvitationRepository.php
+
+		-
+			message: '#^Property modules\\company\\infrastructure\\repository\\DbCompanyMemberRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/company/infrastructure/repository/DbCompanyMemberRepository.php
+
+		-
+			message: '#^Property modules\\company\\infrastructure\\repository\\DbCompanyRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/company/infrastructure/repository/DbCompanyRepository.php
+
+		-
+			message: '#^Dead catch \- RuntimeException is never thrown in the try block\.$#'
+			identifier: catch.neverThrown
+			count: 7
+			path: modules/company/presentation/controller/CompanyController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyController\:\:actionArchive\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyController\:\:actionCreate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyController\:\:actionDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyController\:\:actionUnarchive\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyController\:\:actionUpdate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyController\:\:actionVerify\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyController\:\:actionView\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyController.php
+
+		-
+			message: '#^Dead catch \- RuntimeException is never thrown in the try block\.$#'
+			identifier: catch.neverThrown
+			count: 2
+			path: modules/company/presentation/controller/CompanyInvitationController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyInvitationController\:\:actionAccept\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyInvitationController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyInvitationController\:\:actionCancel\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyInvitationController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyInvitationController\:\:actionInvite\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyInvitationController.php
+
+		-
+			message: '#^Dead catch \- RuntimeException is never thrown in the try block\.$#'
+			identifier: catch.neverThrown
+			count: 3
+			path: modules/company/presentation/controller/CompanyMemberController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyMemberController\:\:actionChangeRole\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyMemberController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyMemberController\:\:actionDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyMemberController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyMemberController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyMemberController.php
+
+		-
+			message: '#^Method modules\\company\\presentation\\controller\\CompanyMemberController\:\:actionTransfer\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/company/presentation/controller/CompanyMemberController.php
+
+		-
+			message: '#^Method modules\\feedback\\application\\dto\\FeedbackIdeaDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/feedback/application/dto/FeedbackIdeaDto.php
+
+		-
+			message: '#^Method modules\\feedback\\application\\dto\\FeedbackRatingDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/feedback/application/dto/FeedbackRatingDto.php
+
+		-
+			message: '#^Method modules\\feedback\\application\\dto\\FeedbackStatsDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/feedback/application/dto/FeedbackStatsDto.php
+
+		-
+			message: '#^Method modules\\feedback\\application\\port\\IFeedbackIdeaRepository\:\:findAll\(\) has parameter \$filters with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/feedback/application/port/IFeedbackIdeaRepository.php
+
+		-
+			message: '#^Method modules\\feedback\\infrastructure\\listener\\BaseNotificationListener\:\:getChannels\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/feedback/infrastructure/listener/BaseNotificationListener.php
+
+		-
+			message: '#^Method modules\\feedback\\infrastructure\\repository\\DbFeedbackIdeaRepository\:\:findAll\(\) has parameter \$filters with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/feedback/infrastructure/repository/DbFeedbackIdeaRepository.php
+
+		-
+			message: '#^Method modules\\feedback\\presentation\\controller\\FeedbackController\:\:actionIdeas\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/feedback/presentation/controller/FeedbackController.php
+
+		-
+			message: '#^Method modules\\feedback\\presentation\\controller\\FeedbackController\:\:actionStats\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/feedback/presentation/controller/FeedbackController.php
+
+		-
+			message: '#^Method modules\\feedback\\presentation\\controller\\FeedbackController\:\:actionSubmitIdea\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/feedback/presentation/controller/FeedbackController.php
+
+		-
+			message: '#^Method modules\\feedback\\presentation\\controller\\FeedbackController\:\:actionSubmitRating\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/feedback/presentation/controller/FeedbackController.php
+
+		-
+			message: '#^Method modules\\passport\\auth\\infrastructure\\http\\PassportHttpClient\:\:introspect\(\) should return array\{status\: int, body\: string\} but returns array\{status\: string\|null, body\: mixed\}\.$#'
+			identifier: return.type
+			count: 1
+			path: modules/passport/auth/infrastructure/http/PassportHttpClient.php
+
+		-
+			message: '#^Method modules\\passport\\auth\\infrastructure\\http\\PassportHttpClient\:\:logout\(\) should return array\{status\: int, headers\: array\<string, array\<string\>\>, body\: string\} but returns array\{status\: string\|null, headers\: array\<array\>, body\: string\}\.$#'
+			identifier: return.type
+			count: 1
+			path: modules/passport/auth/infrastructure/http/PassportHttpClient.php
+
+		-
+			message: '#^Variable \$content might not be defined\.$#'
+			identifier: variable.undefined
+			count: 1
+			path: modules/passport/auth/presentation/view/layout/main.php
+
+		-
+			message: '#^Variable \$this might not be defined\.$#'
+			identifier: variable.undefined
+			count: 3
+			path: modules/passport/auth/presentation/view/layout/main.php
+
+		-
+			message: '#^Variable \$this might not be defined\.$#'
+			identifier: variable.undefined
+			count: 1
+			path: modules/passport/auth/presentation/view/login/exchange.php
+
+		-
+			message: '#^Variable \$this might not be defined\.$#'
+			identifier: variable.undefined
+			count: 1
+			path: modules/passport/auth/presentation/view/login/redirect.php
+
+		-
+			message: '#^Method modules\\projectRbac\\application\\dto\\EffectivePermissionDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/application/dto/EffectivePermissionDto.php
+
+		-
+			message: '#^Method modules\\projectRbac\\application\\port\\IProjectRoleRepository\:\:createDefaultRoles\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/application/port/IProjectRoleRepository.php
+
+		-
+			message: '#^Method modules\\projectRbac\\application\\port\\IProjectRoleRepository\:\:findUserOverrides\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/application/port/IProjectRoleRepository.php
+
+		-
+			message: '#^Method modules\\projectRbac\\application\\service\\LocalRbacService\:\:getAllPermissionCodes\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/application/service/LocalRbacService.php
+
+		-
+			message: '#^Method modules\\projectRbac\\infrastructure\\repository\\DbProjectRoleRepository\:\:createDefaultRoles\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/infrastructure/repository/DbProjectRoleRepository.php
+
+		-
+			message: '#^Method modules\\projectRbac\\infrastructure\\repository\\DbProjectRoleRepository\:\:findUserOverrides\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/infrastructure/repository/DbProjectRoleRepository.php
+
+		-
+			message: '#^Method modules\\projectRbac\\infrastructure\\repository\\DbProjectRoleRepository\:\:getAllPermissionCodes\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/infrastructure/repository/DbProjectRoleRepository.php
+
+		-
+			message: '#^Method modules\\projectRbac\\infrastructure\\repository\\DbProjectRoleRepository\:\:getManagerDefaultPermissions\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/infrastructure/repository/DbProjectRoleRepository.php
+
+		-
+			message: '#^Method modules\\projectRbac\\infrastructure\\repository\\DbProjectRoleRepository\:\:getMemberDefaultPermissions\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/infrastructure/repository/DbProjectRoleRepository.php
+
+		-
+			message: '#^Method modules\\projectRbac\\infrastructure\\repository\\DbProjectRoleRepository\:\:mapRowToVO\(\) has parameter \$row with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/infrastructure/repository/DbProjectRoleRepository.php
+
+		-
+			message: '#^Method modules\\projectRbac\\infrastructure\\service\\ConfigBillingLimitsService\:\:__construct\(\) has parameter \$params with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/infrastructure/service/ConfigBillingLimitsService.php
+
+		-
+			message: '#^Property modules\\projectRbac\\infrastructure\\service\\ConfigBillingLimitsService\:\:\$availableFeatures type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/infrastructure/service/ConfigBillingLimitsService.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:actionCreate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:actionDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:actionDeleteMemberPermission\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:actionEffectivePermissions\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:actionLeave\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:actionTransfer\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:actionUpdate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:actionUpdateMemberPermission\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:actionUpdateRolePermissions\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:computeEffectivePermission\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projectRbac\\presentation\\controller\\ProjectRbacController\:\:roleToArray\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projectRbac/presentation/controller/ProjectRbacController.php
+
+		-
+			message: '#^Method modules\\projects\\application\\command\\CreateBoardCommand\:\:__construct\(\) has parameter \$settings with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/command/CreateBoardCommand.php
+
+		-
+			message: '#^Property modules\\projects\\application\\command\\CreateBoardCommand\:\:\$settings type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/command/CreateBoardCommand.php
+
+		-
+			message: '#^Method modules\\projects\\application\\command\\CreateProjectCommand\:\:__construct\(\) has parameter \$settings with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/command/CreateProjectCommand.php
+
+		-
+			message: '#^Property modules\\projects\\application\\command\\CreateProjectCommand\:\:\$settings type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/command/CreateProjectCommand.php
+
+		-
+			message: '#^Method modules\\projects\\application\\command\\UpdateBoardCommand\:\:__construct\(\) has parameter \$settings with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/command/UpdateBoardCommand.php
+
+		-
+			message: '#^Property modules\\projects\\application\\command\\UpdateBoardCommand\:\:\$settings type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/command/UpdateBoardCommand.php
+
+		-
+			message: '#^Method modules\\projects\\application\\command\\UpdateProjectCommand\:\:__construct\(\) has parameter \$settings with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/command/UpdateProjectCommand.php
+
+		-
+			message: '#^Property modules\\projects\\application\\command\\UpdateProjectCommand\:\:\$settings type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/command/UpdateProjectCommand.php
+
+		-
+			message: '#^Method modules\\projects\\application\\dto\\BoardDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/dto/BoardDto.php
+
+		-
+			message: '#^Property modules\\projects\\application\\dto\\BoardDto\:\:\$settings type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/dto/BoardDto.php
+
+		-
+			message: '#^Method modules\\projects\\application\\dto\\ProjectDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/dto/ProjectDto.php
+
+		-
+			message: '#^Property modules\\projects\\application\\dto\\ProjectDto\:\:\$settings type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/dto/ProjectDto.php
+
+		-
+			message: '#^Method modules\\projects\\application\\dto\\ProjectUserDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/application/dto/ProjectUserDto.php
+
+		-
+			message: '#^Method modules\\projects\\domain\\entity\\Board\:\:changeSettings\(\) has parameter \$newSettings with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/domain/entity/Board.php
+
+		-
+			message: '#^Method modules\\projects\\domain\\entity\\Project\:\:changeSettings\(\) has parameter \$newSettings with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/domain/entity/Project.php
+
+		-
+			message: '#^Method modules\\projects\\domain\\valueObject\\Settings\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/domain/valueObject/Settings.php
+
+		-
+			message: '#^Method modules\\projects\\domain\\valueObject\\Settings\:\:merge\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/domain/valueObject/Settings.php
+
+		-
+			message: '#^Method modules\\projects\\domain\\valueObject\\Settings\:\:toArray\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/domain/valueObject/Settings.php
+
+		-
+			message: '#^Property modules\\projects\\domain\\valueObject\\Settings\:\:\$data type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/domain/valueObject/Settings.php
+
+		-
+			message: '#^Method modules\\projects\\infrastructure\\event\\DispatchingEventDecorator\:\:__construct\(\) has parameter \$forwardEvents with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/infrastructure/event/DispatchingEventDecorator.php
+
+		-
+			message: '#^Property modules\\projects\\infrastructure\\event\\DispatchingEventDecorator\:\:\$forwardEvents type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/infrastructure/event/DispatchingEventDecorator.php
+
+		-
+			message: '#^Method modules\\projects\\infrastructure\\event\\ModuleEventDispatcher\:\:__construct\(\) has parameter \$listeners with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/infrastructure/event/ModuleEventDispatcher.php
+
+		-
+			message: '#^Property modules\\projects\\infrastructure\\event\\ModuleEventDispatcher\:\:\$listeners type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/infrastructure/event/ModuleEventDispatcher.php
+
+		-
+			message: '#^Class modules\\projects\\infrastructure\\persistence\\BoardAR has PHPDoc tag @property for property \$settings with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/infrastructure/persistence/BoardAR.php
+
+		-
+			message: '#^Method modules\\projects\\infrastructure\\persistence\\BoardAR\:\:getProject\(\) has no return type specified\.$#'
+			identifier: missingType.return
+			count: 1
+			path: modules/projects/infrastructure/persistence/BoardAR.php
+
+		-
+			message: '#^Class modules\\projects\\infrastructure\\persistence\\ProjectAR has PHPDoc tag @property for property \$settings with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/infrastructure/persistence/ProjectAR.php
+
+		-
+			message: '#^Method modules\\projects\\infrastructure\\persistence\\ProjectUserAR\:\:getProject\(\) has no return type specified\.$#'
+			identifier: missingType.return
+			count: 1
+			path: modules/projects/infrastructure/persistence/ProjectUserAR.php
+
+		-
+			message: '#^Property modules\\projects\\infrastructure\\repository\\DbBoardRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/projects/infrastructure/repository/DbBoardRepository.php
+
+		-
+			message: '#^Property modules\\projects\\infrastructure\\repository\\DbInvitationRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/projects/infrastructure/repository/DbInvitationRepository.php
+
+		-
+			message: '#^Property modules\\projects\\infrastructure\\repository\\DbProjectRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/projects/infrastructure/repository/DbProjectRepository.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\BoardController\:\:actionCreate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/BoardController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\BoardController\:\:actionDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/BoardController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\BoardController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/BoardController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\BoardController\:\:actionUpdate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/BoardController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\BoardController\:\:actionView\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/BoardController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\InvitationController\:\:actionAccept\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/InvitationController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\InvitationController\:\:actionCancel\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/InvitationController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\InvitationController\:\:actionInvite\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/InvitationController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\ProjectController\:\:actionCreate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/ProjectController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\ProjectController\:\:actionDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/ProjectController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\ProjectController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/ProjectController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\ProjectController\:\:actionUpdate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/ProjectController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\ProjectController\:\:actionView\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/ProjectController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\ProjectMemberController\:\:actionCreate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/ProjectMemberController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\ProjectMemberController\:\:actionDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/ProjectMemberController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\ProjectMemberController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/ProjectMemberController.php
+
+		-
+			message: '#^Method modules\\projects\\presentation\\controller\\ProjectMemberController\:\:actionUpdateRole\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/controller/ProjectMemberController.php
+
+		-
+			message: '#^Property modules\\projects\\presentation\\request\\CreateBoardRequest\:\:\$settings type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/request/CreateBoardRequest.php
+
+		-
+			message: '#^Property modules\\projects\\presentation\\request\\CreateProjectRequest\:\:\$settings type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/request/CreateProjectRequest.php
+
+		-
+			message: '#^Property modules\\projects\\presentation\\request\\UpdateBoardRequest\:\:\$settings type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/request/UpdateBoardRequest.php
+
+		-
+			message: '#^Property modules\\projects\\presentation\\request\\UpdateProjectRequest\:\:\$settings type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/projects/presentation/request/UpdateProjectRequest.php
+
+		-
+			message: '#^Method modules\\rbac\\application\\dto\\PermissionDto\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/rbac/application/dto/PermissionDto.php
+
+		-
+			message: '#^Instanceof between null and yii\\db\\Query will always evaluate to false\.$#'
+			identifier: instanceof.alwaysFalse
+			count: 1
+			path: modules/rbac/infrastructure/repository/DbSubjectResolver.php
+
+		-
+			message: '#^Unreachable statement \- code above always terminates\.$#'
+			identifier: deadCode.unreachable
+			count: 1
+			path: modules/rbac/infrastructure/repository/DbSubjectResolver.php
+
+		-
+			message: '#^Method modules\\rbac\\presentation\\middleware\\RbacMiddleware\:\:buildContext\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/rbac/presentation/middleware/RbacMiddleware.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\assembler\\TaskTimeSummaryDtoAssembler\:\:toDto\(\) has parameter \$summary with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/assembler/TaskTimeSummaryDtoAssembler.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\command\\CreateStickerCommand\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/command/CreateStickerCommand.php
+
+		-
+			message: '#^Property modules\\tasks\\application\\command\\CreateStickerCommand\:\:\$data type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/command/CreateStickerCommand.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\command\\ReorderBoardColumnsCommand\:\:__construct\(\) has parameter \$orderedIds with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/command/ReorderBoardColumnsCommand.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\command\\UpdateStickerCommand\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/command/UpdateStickerCommand.php
+
+		-
+			message: '#^Property modules\\tasks\\application\\command\\UpdateStickerCommand\:\:\$data type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/command/UpdateStickerCommand.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\BoardColumnDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/BoardColumnDto.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\BusySegmentDto\:\:__construct\(\) has parameter \$anchorPoints with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/BusySegmentDto.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\BusySegmentDto\:\:__construct\(\) has parameter \$taskIds with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/BusySegmentDto.php
+
+		-
+			message: '#^Property modules\\tasks\\application\\dto\\BusySegmentDto\:\:\$anchorPoints type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/BusySegmentDto.php
+
+		-
+			message: '#^Property modules\\tasks\\application\\dto\\BusySegmentDto\:\:\$taskIds type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/BusySegmentDto.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\CommentDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/CommentDto.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\DailySummaryDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/DailySummaryDto.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\StickerDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/StickerDto.php
+
+		-
+			message: '#^Property modules\\tasks\\application\\dto\\StickerDto\:\:\$data type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/StickerDto.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\TaskDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/TaskDto.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\TaskPriorityDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/TaskPriorityDto.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\TaskTimeSummaryDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/TaskTimeSummaryDto.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\TimeBlockDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/TimeBlockDto.php
+
+		-
+			message: '#^Property modules\\tasks\\application\\dto\\TimeBlockDto\:\:\$taskIds type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/TimeBlockDto.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\dto\\TimeIntervalDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/dto/TimeIntervalDto.php
+
+		-
+			message: '#^Constructor of class modules\\tasks\\application\\handler\\CreateStickerHandler has an unused parameter \$eventDispatcher\.$#'
+			identifier: constructor.unusedParameter
+			count: 1
+			path: modules/tasks/application/handler/CreateStickerHandler.php
+
+		-
+			message: '#^Parameter \$eventDispatcher of method modules\\tasks\\application\\handler\\CreateStickerHandler\:\:__construct\(\) has invalid type modules\\tasks\\application\\handler\\IEventDispatcher\.$#'
+			identifier: class.notFound
+			count: 1
+			path: modules/tasks/application/handler/CreateStickerHandler.php
+
+		-
+			message: '#^Property modules\\tasks\\application\\handler\\CreateStickerHandler\:\:\$eventDispatcher has unknown class modules\\tasks\\application\\handler\\IEventDispatcher as its type\.$#'
+			identifier: class.notFound
+			count: 1
+			path: modules/tasks/application/handler/CreateStickerHandler.php
+
+		-
+			message: '#^Property modules\\tasks\\application\\handler\\CreateStickerHandler\:\:\$eventDispatcher is unused\.$#'
+			identifier: property.unused
+			count: 1
+			path: modules/tasks/application/handler/CreateStickerHandler.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\handler\\GetBoardColumnsHandler\:\:handle\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/handler/GetBoardColumnsHandler.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\handler\\GetDailySummaryHandler\:\:handle\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/handler/GetDailySummaryHandler.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\handler\\GetUserBusyChartHandler\:\:handle\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/handler/GetUserBusyChartHandler.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\handler\\ListTimeIntervalsHandler\:\:handle\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/handler/ListTimeIntervalsHandler.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\query\\ListTasksQuery\:\:__construct\(\) has parameter \$filters with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/query/ListTasksQuery.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\query\\ListTasksQuery\:\:toCriteria\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/query/ListTasksQuery.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\service\\BusyChartService\:\:findOverlaps\(\) has parameter \$rounded with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/service/BusyChartService.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\service\\BusyChartService\:\:findOverlaps\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/service/BusyChartService.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\service\\BusyChartService\:\:mergeIntervals\(\) has parameter \$rounded with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/service/BusyChartService.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\service\\BusyChartService\:\:mergeIntervals\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/service/BusyChartService.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\service\\BusyChartService\:\:roundIntervals\(\) has parameter \$intervals with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/service/BusyChartService.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\service\\BusyChartService\:\:roundIntervals\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/service/BusyChartService.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\service\\BusyChartService\:\:separateIntervals\(\) has parameter \$rounded with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/service/BusyChartService.php
+
+		-
+			message: '#^Method modules\\tasks\\application\\service\\BusyChartService\:\:separateIntervals\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/application/service/BusyChartService.php
+
+		-
+			message: '#^Method modules\\tasks\\domain\\entity\\Sticker\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/domain/entity/Sticker.php
+
+		-
+			message: '#^Method modules\\tasks\\domain\\entity\\Sticker\:\:getData\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/domain/entity/Sticker.php
+
+		-
+			message: '#^Method modules\\tasks\\domain\\entity\\Sticker\:\:updateData\(\) has parameter \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/domain/entity/Sticker.php
+
+		-
+			message: '#^Property modules\\tasks\\domain\\entity\\Sticker\:\:\$data type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/domain/entity/Sticker.php
+
+		-
+			message: '#^Method modules\\tasks\\domain\\event\\TaskUpdatedEvent\:\:__construct\(\) has parameter \$changedFields with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/domain/event/TaskUpdatedEvent.php
+
+		-
+			message: '#^Method modules\\tasks\\domain\\event\\TaskUpdatedEvent\:\:getChangedFields\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/domain/event/TaskUpdatedEvent.php
+
+		-
+			message: '#^Property modules\\tasks\\domain\\event\\TaskUpdatedEvent\:\:\$changedFields type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/domain/event/TaskUpdatedEvent.php
+
+		-
+			message: '#^Method modules\\tasks\\domain\\repository\\IDailySummaryRepository\:\:getTotalForPeriod\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/domain/repository/IDailySummaryRepository.php
+
+		-
+			message: '#^Method modules\\tasks\\domain\\repository\\ITaskRepository\:\:findAll\(\) has parameter \$criteria with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/domain/repository/ITaskRepository.php
+
+		-
+			message: '#^Method modules\\tasks\\infrastructure\\event\\DispatchingEventDecorator\:\:__construct\(\) has parameter \$forwardEvents with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/infrastructure/event/DispatchingEventDecorator.php
+
+		-
+			message: '#^Property modules\\tasks\\infrastructure\\event\\DispatchingEventDecorator\:\:\$forwardEvents type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/infrastructure/event/DispatchingEventDecorator.php
+
+		-
+			message: '#^Method modules\\tasks\\infrastructure\\event\\ModuleEventDispatcher\:\:__construct\(\) has parameter \$listeners with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/infrastructure/event/ModuleEventDispatcher.php
+
+		-
+			message: '#^Property modules\\tasks\\infrastructure\\event\\ModuleEventDispatcher\:\:\$listeners type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/infrastructure/event/ModuleEventDispatcher.php
+
+		-
+			message: '#^Parameter \#3 \$type of method yii\\db\\Migration\:\:addColumn\(\) expects string, yii\\db\\ColumnSchemaBuilder given\.$#'
+			identifier: argument.type
+			count: 2
+			path: modules/tasks/infrastructure/migrations/m260316_152523_add_planned_fields_to_tasks.php
+
+		-
+			message: '#^Parameter \#3 \$type of method yii\\db\\Migration\:\:addColumn\(\) expects string, yii\\db\\ColumnSchemaBuilder given\.$#'
+			identifier: argument.type
+			count: 2
+			path: modules/tasks/infrastructure/migrations/m260317_095250_alter_tasks_add_column_id.php
+
+		-
+			message: '#^Parameter \#3 \$type of method yii\\db\\Migration\:\:addColumn\(\) expects string, yii\\db\\ColumnSchemaBuilder given\.$#'
+			identifier: argument.type
+			count: 1
+			path: modules/tasks/infrastructure/migrations/m260409_133019_add_complete_fields_to_tasks.php
+
+		-
+			message: '#^Class modules\\tasks\\infrastructure\\persistence\\StickerAR has PHPDoc tag @property for property \$data with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/infrastructure/persistence/StickerAR.php
+
+		-
+			message: '#^Property modules\\tasks\\infrastructure\\repository\\DbBoardColumnRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/tasks/infrastructure/repository/DbBoardColumnRepository.php
+
+		-
+			message: '#^Property modules\\tasks\\infrastructure\\repository\\DbCommentRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/tasks/infrastructure/repository/DbCommentRepository.php
+
+		-
+			message: '#^Method modules\\tasks\\infrastructure\\repository\\DbDailySummaryRepository\:\:getTotalForPeriod\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/infrastructure/repository/DbDailySummaryRepository.php
+
+		-
+			message: '#^Property modules\\tasks\\infrastructure\\repository\\DbDailySummaryRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/tasks/infrastructure/repository/DbDailySummaryRepository.php
+
+		-
+			message: '#^Property modules\\tasks\\infrastructure\\repository\\DbStickerRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/tasks/infrastructure/repository/DbStickerRepository.php
+
+		-
+			message: '#^Property modules\\tasks\\infrastructure\\repository\\DbTaskPriorityRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/tasks/infrastructure/repository/DbTaskPriorityRepository.php
+
+		-
+			message: '#^Method modules\\tasks\\infrastructure\\repository\\DbTaskRepository\:\:findAll\(\) has parameter \$criteria with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/infrastructure/repository/DbTaskRepository.php
+
+		-
+			message: '#^Property modules\\tasks\\infrastructure\\repository\\DbTaskRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/tasks/infrastructure/repository/DbTaskRepository.php
+
+		-
+			message: '#^Property modules\\tasks\\infrastructure\\repository\\DbTaskStickerRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/tasks/infrastructure/repository/DbTaskStickerRepository.php
+
+		-
+			message: '#^Property modules\\tasks\\infrastructure\\repository\\DbTimeIntervalRepository\:\:\$db is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: modules/tasks/infrastructure/repository/DbTimeIntervalRepository.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\BoardColumnController\:\:actionCreate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/BoardColumnController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\BoardColumnController\:\:actionDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/BoardColumnController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\BoardColumnController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/BoardColumnController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\BoardColumnController\:\:actionReorder\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/BoardColumnController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\BoardColumnController\:\:actionUpdate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/BoardColumnController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\BoardColumnController\:\:actionView\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/BoardColumnController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\CommentController\:\:actionCreate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/CommentController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\CommentController\:\:actionDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/CommentController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\CommentController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/CommentController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\CommentController\:\:actionUpdate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/CommentController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\CommentController\:\:actionView\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/CommentController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\PriorityController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/PriorityController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\StickerController\:\:actionCreate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/StickerController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\StickerController\:\:actionDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/StickerController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\StickerController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/StickerController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\StickerController\:\:actionUpdate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/StickerController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\StickerController\:\:actionView\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/StickerController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TaskController\:\:actionAssign\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TaskController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TaskController\:\:actionCreate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TaskController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TaskController\:\:actionDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TaskController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TaskController\:\:actionHardDelete\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TaskController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TaskController\:\:actionMoveToColumn\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TaskController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TaskController\:\:actionRestore\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TaskController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TaskController\:\:actionUpdate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TaskController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TaskStickerController\:\:actionAttach\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TaskStickerController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TaskStickerController\:\:actionDetach\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TaskStickerController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TaskStickerController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TaskStickerController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TimeIntervalController\:\:actionCreate\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TimeIntervalController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TimeIntervalController\:\:actionDailySummary\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TimeIntervalController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TimeIntervalController\:\:actionIndex\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TimeIntervalController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TimeIntervalController\:\:actionStart\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TimeIntervalController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TimeIntervalController\:\:actionStop\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TimeIntervalController.php
+
+		-
+			message: '#^Method modules\\tasks\\presentation\\controller\\TimeIntervalController\:\:actionTaskSummary\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/controller/TimeIntervalController.php
+
+		-
+			message: '#^Property modules\\tasks\\presentation\\request\\CreateStickerRequest\:\:\$data type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/request/CreateStickerRequest.php
+
+		-
+			message: '#^Property modules\\tasks\\presentation\\request\\UpdateStickerRequest\:\:\$data type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: modules/tasks/presentation/request/UpdateStickerRequest.php
