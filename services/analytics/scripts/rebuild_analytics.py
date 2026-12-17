@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine  # noqa: E40
 from app.config import settings  # noqa: E402
 from app.infrastructure.php_client import PHPClient, PHPClientError  # noqa: E402
 from app.infrastructure.redis_client import RedisClient, RedisUnavailableError  # noqa: E402
+from app.infrastructure.service_php_client import create_background_php_client  # noqa: E402
 from app.orchestration.rebuild_service import (  # noqa: E402
     RebuildDataError,
     RebuildLockError,
@@ -200,7 +201,7 @@ async def run_rebuild(
                 active_redis = None
 
         if owns_php:
-            active_php = PHPClient(
+            active_php = create_background_php_client(
                 base_url=os.getenv("PHP_API_URL", settings.php_api_url),
                 verify_ssl=_resolve_verify_ssl(),
             )

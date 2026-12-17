@@ -20,6 +20,8 @@ services:
       - ./commands:/app/commands:delegated
     env_file:
       - .env
+    environment:
+      ANALYTICS_SERVICE_KEY: ${ANALYTICS_SERVICE_KEY:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -59,6 +61,8 @@ services:
       - "8000:8000"
     env_file:
       - ./services/analytics/.env
+    environment:
+      ANALYTICS_SERVICE_KEY: ${ANALYTICS_SERVICE_KEY:-}
     volumes:
       - ./keys:/app/keys:ro
     extra_hosts:
@@ -73,6 +77,8 @@ services:
     command: python -m app.worker
     env_file:
       - ./services/analytics/.env
+    environment:
+      ANALYTICS_SERVICE_KEY: ${ANALYTICS_SERVICE_KEY:-}
     volumes:
       - ./keys:/app/keys:ro
     extra_hosts:

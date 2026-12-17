@@ -105,6 +105,7 @@ $config = [
                 require __DIR__ . '/../modules/projectRbac/config/routing.php',
                 require __DIR__ . '/../modules/passport/proxy/config/routing.php',
                 [
+                    'GET analytics/internal-data' => 'analytics/internal-data/index',
                     // Role
                     'GET roles'                     => 'role/index',
                     'GET roles/<id:\d+>'            => 'role/view',

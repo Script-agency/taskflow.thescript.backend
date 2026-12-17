@@ -21,7 +21,12 @@ from app.calculators.summary import SummaryCalculator
 from app.calculators.task_load import TaskLoadCalculator
 from app.config import settings
 from app.infrastructure.db import AnalyticsSummaryModel
-from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
+from app.infrastructure.php_client import (
+    PHPClient,
+    PHPClientError,
+    PHPNotFoundError,
+    resolve_php_token,
+)
 from app.infrastructure.redis_client import RedisClient
 from app.infrastructure.repositories import (
     ActionLogRepository,
@@ -354,10 +359,11 @@ async def _resolve_final_columns_for_payload(
 ) -> frozenset[int]:
     board_id = _get_int(payload, "board_id", "boardId")
     project_id = _get_int(payload, "project_id", "projectId")
+    token = resolve_php_token(payload)
     if board_id is not None:
-        columns = await php_client.get_board_columns(board_id)
+        columns = await php_client.get_board_columns(board_id, token=token)
     elif project_id is not None:
-        columns = await php_client.get_project_columns(project_id)
+        columns = await php_client.get_project_columns(project_id, token=token)
     else:
         return frozenset()
 

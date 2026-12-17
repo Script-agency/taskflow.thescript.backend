@@ -39,6 +39,7 @@ from app.infrastructure.db import (  # noqa: E402
 )
 from app.infrastructure.php_client import PHPClient, PHPClientError  # noqa: E402
 from app.infrastructure.repositories import KtuRepository  # noqa: E402
+from app.infrastructure.service_php_client import create_background_php_client  # noqa: E402
 
 logger = logging.getLogger("scripts.calculate_ktu")
 
@@ -227,7 +228,7 @@ async def run_calculate_ktu(
         os.getenv("MYSQL_DSN", settings.mysql_dsn),
         pool_pre_ping=True,
     )
-    active_php = php_client or PHPClient(
+    active_php = php_client or create_background_php_client(
         base_url=os.getenv("PHP_API_URL", settings.php_api_url),
         verify_ssl=_resolve_verify_ssl(),
     )

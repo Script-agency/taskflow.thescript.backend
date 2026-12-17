@@ -10,7 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from app.api.dependencies import CurrentUser, create_php_client, get_php_client, require_admin
+from app.api.dependencies import CurrentUser, get_php_client, require_admin
 from app.api.exception_handlers import BadRequestError, EntityNotFoundError
 from app.infrastructure.db import engine as default_engine
 from app.infrastructure.php_client import (
@@ -21,6 +21,7 @@ from app.infrastructure.php_client import (
     PHPUnauthorizedError,
 )
 from app.infrastructure.redis_client import RedisClient
+from app.infrastructure.service_php_client import create_background_php_client
 from app.orchestration.rebuild_service import (
     RebuildDataError,
     RebuildLockError,
@@ -82,7 +83,19 @@ def _resolve_optional_redis_client(request: Request) -> RedisClient | None:
 
 def _create_background_php_client() -> PHPClient:
     """Создаёт отдельный экземпляр PHPClient для фоновой задачи пересчёта."""
-    return create_php_client()
+    import os
+
+    from app.config import settings
+
+    raw_verify = os.getenv("PHP_API_VERIFY_SSL")
+    verify = (
+        settings.php_api_verify_ssl
+        if raw_verify is None
+        else raw_verify.lower() in {"1", "true", "yes", "on"}
+    )
+    return create_background_php_client(
+        os.getenv("PHP_API_URL", settings.php_api_url), verify_ssl=verify
+    )
 
 
 async def _verify_mysql_available(db_engine: AsyncEngine) -> None:

@@ -10,8 +10,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.config import settings
-from app.infrastructure.php_client import PHPClient
 from app.infrastructure.redis_client import RedisClient, RedisUnavailableError, StreamEvent
+from app.infrastructure.service_php_client import create_background_php_client
 from app.orchestration.event_processor import (
     EventProcessingError,
     EventProcessor,
@@ -182,7 +182,7 @@ async def main() -> None:
     )
     engine = create_async_engine(mysql_dsn, pool_pre_ping=True)
     redis_client = RedisClient(redis_url=redis_url)
-    php_client = PHPClient(base_url=php_api_url, verify_ssl=php_verify_ssl)
+    php_client = create_background_php_client(php_api_url, verify_ssl=php_verify_ssl)
     await php_client.connect()
     processor = build_default_event_processor(
         engine,

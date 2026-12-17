@@ -1,11 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import os
+from collections.abc import Mapping
 from typing import Any
 
 import httpx
 
 from app.config import settings
+
+
+def resolve_php_token(payload: Mapping[str, Any]) -> str | None:
+    """Resolve the request token, falling back to the configured worker credential."""
+    for value in (payload.get("token"), payload.get("access_token"), os.getenv("PHP_API_TOKEN")):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 class PHPClientError(Exception):
