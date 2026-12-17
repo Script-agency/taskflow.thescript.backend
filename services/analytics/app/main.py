@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from app.api.exception_handlers import DEFAULT_ERROR_RESPONSES, register_exception_handlers
 from app.api.routers import admin, boards, companies, ktu, projects, system, users
 from app.config import settings
+from app.schemas import HealthResponse
 
 logging.basicConfig(level=settings.log_level.upper())
 logger = logging.getLogger(__name__)
@@ -95,6 +96,13 @@ def _custom_openapi() -> dict[str, Any]:
         components_schemas.pop("HTTPValidationError", None)
         components_schemas.pop("ValidationError", None)
 
+    health_operation = schema.get("paths", {}).get("/api/analytics/health", {}).get("get")
+    if isinstance(health_operation, dict):
+        health_responses = health_operation.get("responses")
+        if isinstance(health_responses, dict):
+            for code in ("400", "401", "403", "404", "422"):
+                health_responses.pop(code, None)
+
     app.openapi_schema = schema
     return schema
 
@@ -102,7 +110,11 @@ def _custom_openapi() -> dict[str, Any]:
 app.openapi = _custom_openapi  # type: ignore[method-assign]
 
 
-@app.get("/api/analytics/health")
+@app.get(
+    "/api/analytics/health",
+    response_model=HealthResponse,
+    responses={503: {"model": HealthResponse, "description": "MySQL unavailable"}},
+)
 async def health_check() -> JSONResponse:
     """Проверка состояния подключений к MySQL и Redis."""
     mysql_status = "ok"

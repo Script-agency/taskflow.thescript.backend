@@ -586,6 +586,15 @@ def test_real_app_openapi_schemas_and_error_responses() -> None:
     assert "_meta" in schemas["SystemActionsResponse"]["properties"]
     assert "HTTPValidationError" not in schemas
 
+    health_responses = spec["paths"]["/api/analytics/health"]["get"]["responses"]
+    assert health_responses["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/HealthResponse",
+    }
+    assert health_responses["503"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/HealthResponse",
+    }
+    assert "401" not in health_responses
+
     actions_responses = spec["paths"]["/api/analytics/system/actions"]["get"]["responses"]
     assert actions_responses["422"]["content"]["application/json"]["schema"] == {
         "$ref": "#/components/schemas/ErrorDto",

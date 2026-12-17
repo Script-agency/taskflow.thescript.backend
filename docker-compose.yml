@@ -59,6 +59,8 @@ services:
       - "8000:8000"
     env_file:
       - ./services/analytics/.env
+    volumes:
+      - ./keys:/app/keys:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -71,6 +73,8 @@ services:
     command: python -m app.worker
     env_file:
       - ./services/analytics/.env
+    volumes:
+      - ./keys:/app/keys:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import UTC, date, datetime
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException, status
@@ -80,6 +80,14 @@ class SuccessDto(CamelModel):
 
     message: str = "OK"
     data: Any | None = None
+
+
+class HealthResponse(CamelModel):
+    """Состояние зависимостей аналитического API."""
+
+    status: Literal["ok", "degraded"]
+    mysql: Literal["ok", "error"]
+    redis: Literal["ok", "error"]
 
 
 def get_current_analytics_date() -> date:
