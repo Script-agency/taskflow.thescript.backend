@@ -27,6 +27,8 @@ return [
     ],
 
     'public_routes' => [
+        // The controller authenticates this exact GET route with the analytics service key.
+        'GET /analytics/internal-data',
         'GET /',
         'GET /auth/*',
         'GET /gii',

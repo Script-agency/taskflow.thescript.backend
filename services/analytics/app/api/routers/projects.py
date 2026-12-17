@@ -15,6 +15,7 @@ from app.api.dependencies import (
     get_php_client,
     verify_project_access,
 )
+from app.calculators.ktu import resolve_ktu_period
 from app.config import settings
 from app.infrastructure.php_client import PHPClient, PHPClientError, PHPNotFoundError
 from app.schemas import (
@@ -26,6 +27,7 @@ from app.schemas import (
     ProjectSummaryItem,
     ProjectSummaryResponse,
     format_dwell_human,
+    get_current_analytics_date,
 )
 
 router = APIRouter(prefix="/api/analytics/projects", tags=["Projects Analytics"])
@@ -37,21 +39,6 @@ def _get_database_url() -> str:
         or getattr(settings, "database_url", None)
         or os.getenv("MYSQL_DSN", "")
     )
-
-
-def _resolve_ktu_period(
-    period_start: date | None,
-    period_end: date | None,
-) -> tuple[date, date]:
-    today = date.today()
-    if period_start is None and period_end is None:
-        return today.replace(day=1), today
-    if period_start is None and period_end is not None:
-        return period_end.replace(day=1), period_end
-    if period_start is not None and period_end is None:
-        return period_start, today
-    assert period_start is not None and period_end is not None
-    return period_start, period_end
 
 
 async def fetch_project_summary(
@@ -345,9 +332,9 @@ async def fetch_project_ktu(
                             "total_sp_sum, ktu_value, period_start, period_end "
                             "FROM analytics_ktu_records "
                             "WHERE project_id = :project_id "
-                            "AND period_start >= :start "
-                            "AND period_end <= :end "
-                            "ORDER BY ktu_value DESC"
+                            "AND period_end >= :start "
+                            "AND period_start <= :end "
+                            "ORDER BY ktu_value DESC, user_id ASC"
                         ),
                         {"project_id": project_id, "start": period_start, "end": period_end},
                     )
@@ -422,6 +409,8 @@ async def get_project_ktu(
     _user: CurrentUser = Depends(verify_project_access),
     period: PeriodParams = Depends(get_period_params),
 ) -> ProjectKtuResponse:
-    effective_start, effective_end = _resolve_ktu_period(period.periodStart, period.periodEnd)
+    effective_start, effective_end = resolve_ktu_period(
+        period.periodStart, period.periodEnd, reference_date=get_current_analytics_date()
+    )
     items = await fetch_project_ktu(projectId, effective_start, effective_end)
     return ProjectKtuResponse(items=items)

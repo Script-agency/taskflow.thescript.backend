@@ -1,3 +1,4 @@
+import calendar
 from datetime import UTC, date, datetime, timedelta
 
 import httpx
@@ -239,7 +240,8 @@ def test_all_five_routes_with_passport_sub_different_from_local_user_id(monkeypa
             assert resp.status_code == 200, f"Expected 200 for {url}, got {resp.status_code}"
 
         today = date.today()
-        assert captured_period == [(today.replace(day=1), today)]
+        last_day = calendar.monthrange(today.year, today.month)[1]
+        assert captured_period == [(today.replace(day=1), today.replace(day=last_day))]
 
         # Passport sub=502 -> local users.id=99 (non-member): all 5 routes return 403
         for url in five_routes:

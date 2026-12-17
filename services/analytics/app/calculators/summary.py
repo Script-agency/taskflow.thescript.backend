@@ -21,7 +21,7 @@ from app.infrastructure.db import (
     TaskDwellTimeModel,
     UserTaskLoadModel,
 )
-from app.infrastructure.php_client import PHPClient
+from app.infrastructure.php_client import PHPClient, resolve_php_token
 from app.infrastructure.redis_client import RedisClient, RedisUnavailableError
 from app.infrastructure.repositories import (
     ActionLogRepository,
@@ -1045,13 +1045,14 @@ class SummaryCalculator:
         *,
         board_id: int | None,
         project_id: int | None,
+        token: str | None = None,
     ) -> frozenset[int] | None:
         if self._php_client is None:
             return None
         if board_id is not None:
-            columns = await self._php_client.get_board_columns(board_id)
+            columns = await self._php_client.get_board_columns(board_id, token=token)
         elif project_id is not None:
-            columns = await self._php_client.get_project_columns(project_id)
+            columns = await self._php_client.get_project_columns(project_id, token=token)
         else:
             return None
 
@@ -1092,6 +1093,7 @@ class SummaryCalculator:
             fetched = await self._fetch_final_column_ids_from_php(
                 board_id=board_id,
                 project_id=project_id,
+                token=resolve_php_token(payload),
             )
             if fetched is not None:
                 effective_final_ids = fetched
