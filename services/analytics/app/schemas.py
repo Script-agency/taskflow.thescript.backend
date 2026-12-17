@@ -7,7 +7,7 @@ from typing import Any, Generic, Literal, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException, status
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.config import settings
 
@@ -236,6 +236,12 @@ class ActionLogItem(CamelModel):
     companyId: int | None = None
     metadata: dict[str, Any] | None = None
     createdAt: datetime
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def normalize_empty_metadata(cls, value: Any) -> Any:
+        """PHP сериализует пустой массив как []; в API это пустой объект."""
+        return {} if isinstance(value, list) and not value else value
 
 
 class TaskLoadSnapshot(CamelModel):

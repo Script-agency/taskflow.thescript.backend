@@ -450,3 +450,43 @@ async def test_php_event_redis_worker_mysql_api_pipeline(
         await producer._get_client().delete(stream)
         await producer.close()
         await php.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_php_metadata_in_action_endpoints(api_context) -> None:
+    ids, headers = api_context
+    values = [[], {"columnId": 47}, None]
+    async with async_session_factory() as session:
+        logs = [
+            ActionLogModel(
+                user_id=ids["user"],
+                action_type="ProjectCreated",
+                entity_type="Project",
+                entity_id=ids["project"] + index,
+                project_id=ids["project"],
+                metadata_=value,
+                created_at=dt.datetime(2025, 6, 12, 10, index),
+            )
+            for index, value in enumerate(values)
+        ]
+        session.add_all(logs)
+        await session.commit()
+        log_ids = [log.id for log in logs]
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            for path, params in [
+                (f"/api/analytics/users/{ids['user']}/actions", {}),
+                ("/api/analytics/system/actions", {"userId": ids["user"]}),
+            ]:
+                response = await client.get(path, headers=headers, params=params)
+                assert response.status_code == 200, response.text
+                items = {item["id"]: item["metadata"] for item in response.json()["items"]}
+                assert [items[key] for key in log_ids] == [{}, {"columnId": 47}, None]
+    finally:
+        from sqlalchemy import delete
+
+        async with async_session_factory() as session:
+            await session.execute(delete(ActionLogModel).where(ActionLogModel.id.in_(log_ids)))
+            await session.commit()
