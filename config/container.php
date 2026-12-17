@@ -100,7 +100,7 @@ $container->set(NotificationHub::class, function ($container) {
     return new NotificationHub(
         $container->get(EmailChannel::class),
         $container->get(TelegramChannel::class),
-        $container->get(PushChannel::class),
+        static fn (): PushChannel => $container->get(PushChannel::class),
     );
 });
 
