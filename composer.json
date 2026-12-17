@@ -67,7 +67,7 @@
         }
     },
     "scripts": {
-        "unclestan:6": "phpstan analyse core modules --level=6 --no-progress",
+        "unclestan:6": "phpstan analyse core modules --level=6 --no-progress --memory-limit=512M",
         "lint": "php-cs-fixer fix --dry-run --diff",
         "lint-fix": "php-cs-fixer fix",
         "post-install-cmd": [

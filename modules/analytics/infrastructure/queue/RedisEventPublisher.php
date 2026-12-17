@@ -9,6 +9,7 @@ use Exception;
 
 class RedisEventPublisher
 {
+    /** @var list<string> */
     private array $requiredKeys = [
         'action_log_id',
         'event_type',
@@ -22,6 +23,7 @@ class RedisEventPublisher
         'occurred_at',
     ];
 
+    /** @var list<string> */
     private array $notNullKeys = [
         'action_log_id',
         'event_type',
@@ -114,6 +116,7 @@ class RedisEventPublisher
         }
     }
 
+    /** @param array<string, mixed> $eventData */
     private function writeFallbackLog(array $eventData, string $reason): void
     {
         try {

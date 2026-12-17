@@ -1,3 +1,7 @@
+includes:
+    # Existing level-6 findings outside analytics; new findings still fail.
+    - phpstan-baseline.neon
+
 parameters:
     level: 5 # базовый уровень
     paths:
