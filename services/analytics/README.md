@@ -4,19 +4,47 @@ Python 3.11 / FastAPI обрабатывает события PHP, хранит 
 
 ## Быстрый запуск из корня репозитория
 
-Нужны Docker Compose и свободные порты 3307, 6379 и 8000. Команды ниже поднимают сервис аналитики, MySQL и Redis. Для запросов с JWT и данных PHP дополнительно нужны работающий PHP backend, его миграции и публичный ключ.
+Нужны Docker Compose и свободные порты 3307, 6379 и 8000. Выполняйте команды из корня репозитория. Сначала поднимем API и проверим его состояние. Для обработки событий и защищённых запросов затем подключим PHP и ключ JWT.
 
-1. Скопируйте `.env.example` в `.env`, а `services/analytics/.env.example` в `services/analytics/.env`. В корневом `.env` задайте `DB_USERNAME` и `DB_PASSWORD`. В файле аналитики задайте тот же логин/пароль в `MYSQL_DSN=mysql+aiomysql://<DB_USERNAME>:<DB_PASSWORD>@database:3306/crm`. Если пароль содержит специальные символы URL, закодируйте их. Файлы `.env` не коммитьте.
+1. Создайте файлы настроек. Если `.env` уже существует, сохраните его и проверьте значения вручную.
+
+   Windows PowerShell
+
+   ```powershell
+   Copy-Item .env.example .env
+   Copy-Item services/analytics/.env.example services/analytics/.env
+   ```
+
+   Linux/macOS
+
+   ```bash
+   cp -n .env.example .env
+   cp -n services/analytics/.env.example services/analytics/.env
+   ```
+
+   В корневом `.env` задайте `DB_USERNAME` и `DB_PASSWORD`. В файле аналитики задайте тот же логин и пароль в `MYSQL_DSN=mysql+aiomysql://<DB_USERNAME>:<DB_PASSWORD>@database:3306/crm`. Если пароль содержит специальные символы URL, закодируйте их. Файлы `.env` не коммитьте.
 2. Запустите из корня:
 
    ```bash
-   docker compose up -d --build database cache analytics-api analytics-worker
+   docker compose up -d --build database cache analytics-api
    docker compose ps
    curl http://localhost:8000/api/analytics/health
    ```
 
+   В PowerShell при необходимости используйте `curl.exe`. Пример успешного ответа — `{"status":"ok","mysql":"ok","redis":"ok"}`.
+
    Для запуска Swagger откройте `http://localhost:8000/api/analytics/docs`; схема доступна по `http://localhost:8000/api/analytics/openapi.json`. `200` с `status=ok` означает доступность MySQL и Redis; `200 degraded` означает отказ Redis при доступной MySQL, `503 degraded` — недоступность MySQL. Подъём контейнеров не создаёт таблицы аналитики.
-3. Для работы с реальными данными выполните PHP-миграции, включая `modules/analytics/infrastructure/migrations`, в подготовленном PHP/Yii окружении. Для запросов к PHP включите `app` и `webserver` из корневого Compose; для `webserver` требуются TLS-файлы, перечисленные в `docker-compose.yml`. Поместите публичный ключ JWT в `keys/public.key` (Compose монтирует `keys` в API и воркер) либо настройте `JWT_PUBLIC_KEY`. Используйте тот же ключ, которым PHP/Passport проверяет JWT.
+3. Проверьте ответ. При первом запуске БД может ещё инициализироваться. Повторите `curl http://localhost:8000/api/analytics/health` через несколько секунд. Если ответ содержит `mysql: error`, проверьте `docker compose logs database analytics-api` и совпадение паролей в двух `.env`.
+4. Для работы с данными подготовьте PHP/Yii по [руководству разработчика](../../docs/developer-guide.md). Укажите публичный ключ JWT в `keys/public.key` либо настройте `JWT_PUBLIC_KEY`. Используйте ключ вашего Passport. Для `webserver` нужны TLS-файлы из `docker-compose.yml`. После подготовки PHP запустите команды ниже.
+
+   ```bash
+   docker compose up -d --build app webserver
+   docker compose exec app php yii migrate --interactive=0
+   docker compose up -d --build analytics-worker
+   docker compose logs --tail=100 analytics-worker
+   ```
+
+   Миграции изменяют выбранную БД. Выполняйте их только в подготовленном окружении разработки. Проверьте `PHP_API_URL` в `services/analytics/.env`, если адрес PHP отличается от `https://webserver`.
 
 Окружение PHP и сертификаты описаны в [руководстве разработчика](../../docs/developer-guide.md). Запуск API и Swagger из шага 2 не требует готового PHP/Passport; защищённые методы и обработка событий требуют.
 
@@ -54,12 +82,27 @@ python -m venv .venv
 
 Активируйте окружение. На Windows используйте `.venv\Scripts\Activate.ps1`, на Linux/macOS — `source .venv/bin/activate`. Затем установите зависимости через `python -m pip install -r requirements-dev.txt`.
 
+Для API и воркера используйте отдельные терминалы из `services/analytics`.
+
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+```bash
 python -m app.worker
+```
+
+Для разового пересчёта замените ID, даты и `<JWT>` своими значениями. Команды изменяют показатели в выбранной БД.
+
+```bash
 python scripts/rebuild_analytics.py --project-id 42 --from 2026-12-01 --to 2026-12-15 --token '<JWT>'
 python scripts/calculate_ktu.py --project-id 42 --from 2026-12-01 --to 2026-12-15 --token '<JWT>'
 python scripts/calculate_ktu.py --all --token '<JWT>'
+```
+
+Для проверки кода используйте отдельную тестовую БД и Redis.
+
+```bash
 ruff check .
 ruff format --check .
 mypy app/
