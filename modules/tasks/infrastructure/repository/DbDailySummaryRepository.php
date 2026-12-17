@@ -50,14 +50,12 @@ class DbDailySummaryRepository implements IDailySummaryRepository
         if (!$ar->save()) {
             throw new RuntimeException('Failed to create daily summary');
         }
-        return new DailySummary(
-            new DailySummaryId((int)$ar->id),
-            $taskId,
-            $userId,
-            $date,
-            new Duration(0),
-            new DateTimeImmutable($ar->updated_at),
-        );
+        // Database defaults are not populated on the ActiveRecord after insert.
+        if (!$ar->refresh()) {
+            throw new RuntimeException('Failed to reload daily summary');
+        }
+
+        return $this->mapARToEntity($ar);
     }
 
     /**
