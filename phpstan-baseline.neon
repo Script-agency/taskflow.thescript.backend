@@ -223,24 +223,6 @@ parameters:
 			path: core/presentation/controller/BaseController.php
 
 		-
-			message: '#^Method modules\\analytics\\infrastructure\\queue\\RedisEventPublisher\:\:writeFallbackLog\(\) has parameter \$eventData with no value type specified in iterable type array\.$#'
-			identifier: missingType.iterableValue
-			count: 1
-			path: modules/analytics/infrastructure/queue/RedisEventPublisher.php
-
-		-
-			message: '#^Property modules\\analytics\\infrastructure\\queue\\RedisEventPublisher\:\:\$notNullKeys type has no value type specified in iterable type array\.$#'
-			identifier: missingType.iterableValue
-			count: 1
-			path: modules/analytics/infrastructure/queue/RedisEventPublisher.php
-
-		-
-			message: '#^Property modules\\analytics\\infrastructure\\queue\\RedisEventPublisher\:\:\$requiredKeys type has no value type specified in iterable type array\.$#'
-			identifier: missingType.iterableValue
-			count: 1
-			path: modules/analytics/infrastructure/queue/RedisEventPublisher.php
-
-		-
 			message: '#^Method modules\\company\\application\\dto\\CompanyDto\:\:__construct\(\) has parameter \$data with no value type specified in iterable type array\.$#'
 			identifier: missingType.iterableValue
 			count: 1

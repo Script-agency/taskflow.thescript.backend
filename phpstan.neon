@@ -1,5 +1,5 @@
 includes:
-    # Existing level-6 findings; new findings must still fail the check.
+    # Existing level-6 findings outside analytics; new findings still fail.
     - phpstan-baseline.neon
 
 parameters:
