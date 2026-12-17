@@ -101,7 +101,7 @@ _STATE_COMPLETED_TS = "task_state.completed_ts"
 _STATE_LIFETIME_COUNTED = "task_state.lifetime_counted"
 _STATE_LIFETIME_SECONDS = "task_state.lifetime_seconds"
 
-_MYSQL_RETRYABLE_ERRNOS: frozenset[int] = frozenset({1205, 1213})
+_MYSQL_RETRYABLE_ERRNOS: frozenset[int] = frozenset({1020, 1205, 1213})
 
 
 class _DuplicateSummaryEventError(Exception):

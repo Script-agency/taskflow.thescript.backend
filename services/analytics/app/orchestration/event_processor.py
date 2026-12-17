@@ -133,7 +133,7 @@ def normalize_event_payload(
 
 
 _TASK_STATE_MARKER_DATE = dt.date(1970, 1, 3)
-_MYSQL_RETRYABLE_ERRNOS: frozenset[int] = frozenset({1205, 1213})
+_MYSQL_RETRYABLE_ERRNOS: frozenset[int] = frozenset({1020, 1205, 1213})
 
 
 def _is_retryable_mysql_error(exc: BaseException) -> bool:
