@@ -1,102 +1,46 @@
 import hmac
-from typing import Any, Callable, Dict, Set
+import os
+from collections import OrderedDict
+from typing import Callable
 
-from pydantic import ValidationError as PydanticValidationError
+from fastapi import APIRouter, Depends, Header, HTTPException
 
 from .models import EventPayload
 
-class EventHandler:
-    def __init__(self, extension_token: str):
-        self.extension_token = extension_token
-        self.processed_events: Set[str] = set()
-        self.handlers: Dict[str, Callable] = {}
 
-    def on(self, event_type: str, callback: Callable = None):
-        def decorator(func):
-            self.handlers[event_type] = func
-            return func
+def require_token(x_extension_token: str | None = Header(default=None)) -> None:
+    expected = os.environ.get("EXTENSION_TOKEN", "")
+    if not expected or not hmac.compare_digest((x_extension_token or "").encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
-        if callback is not None:
-            return decorator(callback)
 
-        return decorator
+class Deduplicator:
+    """Хранит последние eventId в памяти процесса (после перезапуска очищается)."""
 
-    def handle(self, headers: Dict[str, str], body: Dict[str, Any]):
-        normalized_headers = {
-            key.lower(): value for key, value in headers.items()
-        }
-        token = normalized_headers.get("x-extension-token", "")
+    def __init__(self, size: int = 10000):
+        self._seen: OrderedDict[str, None] = OrderedDict()
+        self._size = size
 
-        if not hmac.compare_digest(token, self.extension_token):
-            return 401, {"success": False, "error": "Unauthorized"}
+    def seen(self, event_id: str) -> bool:
+        return event_id in self._seen
 
-        try:
-            event = EventPayload.model_validate(body)
-        except (PydanticValidationError, ValueError):
-            return 400, {"success": False, "error": "Invalid event payload"}
+    def remember(self, event_id: str) -> None:
+        self._seen[event_id] = None
+        if len(self._seen) > self._size:
+            self._seen.popitem(last=False)
 
-        if event.event_id in self.processed_events:
-            return 200, {
-                "success": True,
-                "message": "Event already processed",
-                "duplicate": True,
-            }
 
-        callback = self.handlers.get(event.event_type)
-
-        if callback is None:
-            return 200, {
-                "success": True,
-                "message": "No handler registered",
-            }
-
-        try:
-            callback(event)
-            self.processed_events.add(event.event_id)
-        except Exception:
-            return 500, {
-                "success": False,
-                "error": "Event processing failed",
-            }
-
-        return 200, {
-            "success": True,
-            "message": "Event processed",
-            "duplicate": False,
-        }
-
-def create_events_router(handler: EventHandler):
-    """Create a FastAPI router with the POST /__events endpoint."""
-    from fastapi import APIRouter, Request
-    from fastapi.responses import JSONResponse
-
+def events_router(handler: Callable[[EventPayload], None], path: str = "/__events") -> APIRouter:
     router = APIRouter()
+    dedup = Deduplicator()
 
-    @router.post("/__events")
-    async def receive_event(request: Request):
-        try:
-            body = await request.json()
-        except ValueError:
-            return JSONResponse(
-                status_code=400,
-                content={"success": False, "error": "Invalid JSON"},
-            )
-
-        if not isinstance(body, dict):
-            return JSONResponse(
-                status_code=400,
-                content={"success": False, "error": "Invalid event payload"},
-            )
-
-        status_code, result = handler.handle(dict(request.headers), body)
-        return JSONResponse(status_code=status_code, content=result)
+    # async: события обрабатываются по очереди, без гонки на дублях.
+    @router.post(path, dependencies=[Depends(require_token)])
+    async def receive(event: EventPayload) -> dict:
+        if dedup.seen(event.eventId):
+            return {"status": "duplicate"}
+        handler(event)
+        dedup.remember(event.eventId)  # только после успешной обработки
+        return {"status": "ok"}
 
     return router
-
-
-
-
-
-
-
-

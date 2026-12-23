@@ -27,7 +27,7 @@ class m261008_000004_create_project_user_permissions_table extends Migration
             'created_by' => $this->integer()->null(),
             'updated_by' => $this->integer()->null(),
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
             'PRIMARY KEY(project_id, user_id, permission_code)',
         ]);
 

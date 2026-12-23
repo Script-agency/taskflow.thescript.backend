@@ -29,7 +29,7 @@ class m260224_132707_create_tasks_table extends Migration
             'parent_id' => $this->integer()->null(),
             'overdue' => $this->boolean()->notNull()->defaultValue(false),
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
             'deleted_at' => $this->timestamp()->null(),
         ]);
 

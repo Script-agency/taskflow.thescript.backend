@@ -1,46 +1,30 @@
-from typing import Any, Dict, Optional
+import time
+from typing import Any
 
-def success(
-    data: Any = None,
-    meta: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    return {
-        "success": True,
-        "data": data,
-        "error": None,
-        "meta": meta or {},
-    }
+from fastapi import APIRouter
 
-def error(
-    code: str,
-    message: str,
-    details: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    return {
-        "success": False,
-        "data": None,
-        "error": {
-            "code": code,
-            "message": message,
-            "details": details,
-        },
-        "meta": {},
-    }
+from .models import ExtensionError, ExtensionResponse
 
-def health_response(
-    status: str = "ok",
-    version: str = "1.1.0",
-) -> Dict[str, Any]:
-    return {
-        "success": True,
-        "data": {
-            "status": status,
-            "version": version,
-        },
-        "error": None,
-        "meta": {},
-    }
 
-def health() -> Dict[str, Any]:
-    """Return a standard health-check response."""
-    return health_response()
+def success(data: Any, extension: str, version: str, started: float) -> ExtensionResponse:
+    return ExtensionResponse(success=True, data=data, meta=_meta(extension, version, started))
+
+
+def failure(code: str, message: str, extension: str, version: str, started: float) -> ExtensionResponse:
+    error = ExtensionError(code=code, message=message)
+    return ExtensionResponse(success=False, error=error, meta=_meta(extension, version, started))
+
+
+def _meta(extension: str, version: str, started: float) -> dict[str, Any]:
+    elapsed = int((time.monotonic() - started) * 1000)
+    return {"extension": extension, "version": version, "processingTime": elapsed}
+
+
+def health_router(extension: str, version: str) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/health")
+    def health() -> dict:
+        return {"status": "ok", "extension": extension, "version": version}
+
+    return router

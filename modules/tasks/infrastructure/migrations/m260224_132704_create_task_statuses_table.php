@@ -23,7 +23,7 @@ class m260224_132704_create_task_statuses_table extends Migration
             'sort_order' => $this->integer()->notNull()->defaultValue(0),
 //            'workflow_id' => $this->integer(),
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         // CHECK THIS

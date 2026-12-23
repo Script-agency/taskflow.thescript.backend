@@ -1,36 +1,5 @@
-from .client import TaskflowClient
-from .contract import error, health, health_response, success
-from .events import EventHandler
-from .exceptions import (
-    APIError,
-    AuthenticationError,
-    ConnectionError,
-    TaskflowSDKError,
-    ValidationError,
-)
-from .models import (
-    EventPayload,
-    ExtensionError,
-    ExtensionResponse,
-    Manifest,
-)
-
-__version__ = "1.1.0"
-
-__all__ = [
-    "TaskflowClient",
-    "EventHandler",
-    "EventPayload",
-    "ExtensionError",
-    "ExtensionResponse",
-    "Manifest",
-    "APIError",
-    "AuthenticationError",
-    "ConnectionError",
-    "TaskflowSDKError",
-    "ValidationError",
-    "success",
-    "error",
-    "health",
-    "health_response",
-]
+from .client import CoreClient
+from .contract import failure, health_router, success
+from .events import Deduplicator, events_router, require_token
+from .exceptions import ApiError, TaskflowError, UnauthorizedError
+from .models import EventPayload, ExtensionError, ExtensionResponse, Manifest

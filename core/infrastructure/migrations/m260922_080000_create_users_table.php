@@ -23,7 +23,7 @@ final class m260922_080000_create_users_table extends Migration
             'is_owner'       => $this->boolean()->notNull()->defaultValue(false),
             'synced_at'      => $this->timestamp()->null(),
             'created_at'     => $this->timestamp()->notNull()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at'     => $this->timestamp()->notNull()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at'     => $this->timestamp()->notNull()->defaultExpression('CURRENT_TIMESTAMP'),
         ], $opts);
 
         $this->createIndex('uniq_users_passport', '{{%users}}', 'passport_id', true);

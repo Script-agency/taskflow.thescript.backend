@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   app:
     build:
@@ -26,6 +24,10 @@ services:
       - "host.docker.internal:host-gateway"
     depends_on:
       - cache
+      - db
+    networks:
+      - default
+      - taskflow-network
 
   webserver:
     image: nginx:1.25-alpine
@@ -41,6 +43,9 @@ services:
       - ./local.taskflow.thescript.agency-key.pem:/etc/nginx/certs/local.taskflow.thescript.agency-key.pem
     depends_on:
       - app
+    networks:
+      - default
+      - taskflow-network
 
   cache:
     image: redis:7-alpine
@@ -52,31 +57,50 @@ services:
       - redis_data:/data
     command: redis-server --appendonly yes
 
-  database:
-    image: mysql:5.7
-    container_name: taskflow-database
+  example-python:
+    container_name: taskflow-ext-example-python
+    build:
+      context: .
+      dockerfile: services/example-python/bin/Dockerfile
+    environment:
+      EXTENSION_TOKEN: ${EXTENSION_TOKEN}
+      CORE_API_URL: http://webserver
+    ports:
+      - "127.0.0.1:8081:8081"
+    networks:
+      - taskflow-network
+
+  example-node:
+    container_name: taskflow-ext-example-node
+    build:
+      context: .
+      dockerfile: services/example-node/bin/Dockerfile
+    environment:
+      EXTENSION_TOKEN: ${EXTENSION_TOKEN}
+      CORE_API_URL: http://webserver
+    ports:
+      - "127.0.0.1:8082:8082"
+    networks:
+      - taskflow-network
+
+  db:
+    image: postgres:15-alpine
+    container_name: taskflow-db
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-rootsecret}
-      MYSQL_DATABASE: ${DB_NAME:-crm}
-      MYSQL_USER: ${DB_USERNAME:-crm}
-      MYSQL_PASSWORD: ${DB_PASSWORD:-secret}
-      TZ: ${TZ:-Europe/Moscow}
+      POSTGRES_DB: crm
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: taskflow_local_dev
     ports:
-      - "3306:3306"
+      - "5432:5432"
     volumes:
-      - mysql_data:/var/lib/mysql
-    command:
-      - --character-set-server=utf8mb4
-      - --collation-server=utf8mb4_general_ci
-      - --default-authentication-plugin=mysql_native_password
-    healthcheck:
-      test: [ "CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${DB_ROOT_PASSWORD:-rootsecret}" ]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - default
+
+networks:
+  taskflow-network:
 
 volumes:
   redis_data:
-  mysql_data:
+  postgres_data:

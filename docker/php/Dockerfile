@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y \
     p7zip-full \
     && docker-php-ext-install \
         pdo_mysql \
+        pdo_pgsql \
         intl \
         zip \
     && pecl install redis \

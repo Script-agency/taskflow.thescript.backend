@@ -22,10 +22,10 @@ class m260331_035731_create_project_invitation_table extends Migration
             'email' => $this->string(255)->notNull(),
             'invited_by' => $this->integer()->notNull(),
             'token' => $this->string(64)->notNull()->unique(),
-            'status' => "ENUM('pending','accepted','expired','cancelled') NOT NULL DEFAULT 'pending'",
+            'status' => "VARCHAR(32) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','expired','cancelled'))",
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
             'expires_at' => $this->timestamp()->notNull(),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         $this->addForeignKey(

@@ -19,11 +19,11 @@ class m261007_080001_create_feedback_idea_table extends Migration
         $this->createTable('{{%feedback_idea}}', [
             'id'            => $this->primaryKey(),
             'user_id'       => $this->bigInteger()->notNull(),
-            'type'          => "ENUM('idea', 'bug', 'feature', 'improvement', 'question') NOT NULL",
+            'type'          => "VARCHAR(32) NOT NULL CHECK (type IN ('idea', 'bug', 'feature', 'improvement', 'question'))",
             'comment'       => $this->text()->notNull(),
             'is_implemented' => $this->boolean()->defaultValue(false),
             'created_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         $this->addForeignKey(

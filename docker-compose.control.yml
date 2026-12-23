@@ -1,0 +1,5 @@
+# Даёт приложению доступ к Docker хоста (равносильно root). Только для локальной разработки.
+services:
+  app:
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

@@ -11,7 +11,7 @@ class m261019_000001_add_soft_leave_to_project_user extends Migration
 {
     public function safeUp(): void
     {
-        $this->addColumn('{{%project_user}}', 'is_left', 'TINYINT(1) NOT NULL DEFAULT 0');
+        $this->addColumn('{{%project_user}}', 'is_left', $this->boolean()->notNull()->defaultValue(false));
         $this->addColumn('{{%project_user}}', 'left_at', 'TIMESTAMP NULL');
         $this->createIndex('idx-project_user-active', '{{%project_user}}', ['project_id', 'is_left']);
     }

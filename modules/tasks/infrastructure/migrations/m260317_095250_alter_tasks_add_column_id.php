@@ -70,7 +70,7 @@ class m260317_095250_alter_tasks_add_column_id extends Migration
             'sort_order' => $this->integer()->notNull()->defaultValue(0),
             'workflow_id' => $this->integer(),
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         // Добавить внешний ключ на workflows (если нужен)

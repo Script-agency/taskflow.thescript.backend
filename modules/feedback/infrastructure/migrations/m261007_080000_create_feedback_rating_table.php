@@ -24,7 +24,7 @@ class m261007_080000_create_feedback_rating_table extends Migration
             'design'        => $this->tinyInteger()->notNull(),
             'usability'     => $this->tinyInteger()->notNull(),
             'created_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at'    => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         $this->addForeignKey(

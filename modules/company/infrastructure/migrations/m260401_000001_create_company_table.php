@@ -17,7 +17,7 @@ class m260401_000001_create_company_table extends Migration
             'id' => $this->primaryKey(),
             'name' => $this->string(255)->notNull()->unique(),
             'owner_id' => $this->integer()->notNull(),
-            'status' => "ENUM('active','archived') NOT NULL DEFAULT 'active'",
+            'status' => "VARCHAR(32) NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived'))",
             'verified' => $this->boolean()->notNull()->defaultValue(false),
             'email' => $this->string(255)->null(),
             'website' => $this->string(255)->null(),
@@ -29,7 +29,7 @@ class m260401_000001_create_company_table extends Migration
             'registration_num' => $this->string(50)->null(),
             'description' => $this->text()->null(),
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         $this->createIndex('idx-company-owner_id', '{{%company}}', 'owner_id');

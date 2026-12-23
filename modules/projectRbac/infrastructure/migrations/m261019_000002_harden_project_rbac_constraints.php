@@ -12,13 +12,10 @@ class m261019_000002_harden_project_rbac_constraints extends Migration
     public function safeUp(): void
     {
         $this->execute("
-            INSERT IGNORE INTO {{%project_permission_codes}} (code, `group`, description)
-            VALUES ('project.view', 'project', 'Просмотр проекта')
-        
-        " );
+            INSERT INTO {{%project_permission_codes}} (code, 'group', description) VALUES ('project.view', 'project', 'Просмотр проекта') ON CONFLICT DO NOTHING" );
 
         $duplicates = $this->db->createCommand("
-            SELECT project_id, slug, GROUP_CONCAT(id ORDER BY id ASC) AS ids
+            SELECT project_id, slug, STRING_AGG(id::text, ',' ORDER BY id ASC) AS ids
             FROM {{%project_roles}}
             GROUP BY project_id, slug
             HAVING COUNT(*) > 1
@@ -36,21 +33,23 @@ class m261019_000002_harden_project_rbac_constraints extends Migration
         $this->dropIndex('idx-project_roles-project_slug', '{{%project_roles}}');
 
         $this->execute("
-            INSERT IGNORE INTO {{%project_role_permissions}} (role_id, permission_code)
+            INSERT INTO {{%project_role_permissions}} (role_id, permission_code)
             SELECT pr.id, 'project.view' FROM {{%project_roles}} pr
-            WHERE (pr.slug IN ('admin', 'member') AND pr.is_system = 1)
-               OR (pr.slug = 'manager' AND pr.is_preset = 1)
+            WHERE (pr.slug IN ('admin', 'member') AND pr.is_system = TRUE)
+               OR (pr.slug = 'manager' AND pr.is_preset = TRUE)
+            ON CONFLICT DO NOTHING
         ");
 
         $this->execute("
             UPDATE {{%project_user}} pu
-            JOIN {{%project}} p ON p.id = pu.project_id AND p.owner_id = pu.user_id
-            JOIN {{%project_roles}} pr ON pr.project_id = pu.project_id AND pr.slug = 'admin'
-            SET pu.role_id = pr.id
+            SET role_id = pr.id
+            FROM {{%project}} p, {{%project_roles}} pr
+            WHERE p.id = pu.project_id AND p.owner_id = pu.user_id
+              AND pr.project_id = pu.project_id AND pr.slug = 'admin'
         ");
 
-        $this->execute("DELETE pup FROM {{%project_user_permissions}} pup LEFT JOIN {{%project_user}} pu ON pu.project_id = pup.project_id AND pu.user_id = pup.user_id WHERE pu.project_id IS NULL");
-        $membershipFkExists = (int)$this->db->createCommand("SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = 'project_user_permissions' AND CONSTRAINT_NAME = 'fk-user_perm-project_user'")->queryScalar() > 0;
+        $this->execute("DELETE FROM {{%project_user_permissions}} pup WHERE NOT EXISTS (SELECT 1 FROM {{%project_user}} pu WHERE pu.project_id = pup.project_id AND pu.user_id = pup.user_id)");
+        $membershipFkExists = (int)$this->db->createCommand("SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = current_schema() AND TABLE_NAME = 'project_user_permissions' AND CONSTRAINT_NAME = 'fk-user_perm-project_user'")->queryScalar() > 0;
         if (!$membershipFkExists) {
             $this->addForeignKey('fk-user_perm-project_user', '{{%project_user_permissions}}', ['project_id', 'user_id'], '{{%project_user}}', ['project_id', 'user_id'], 'CASCADE', 'CASCADE');
         }
@@ -58,7 +57,7 @@ class m261019_000002_harden_project_rbac_constraints extends Migration
 
     public function safeDown(): void
     {
-        $membershipFkExists = (int)$this->db->createCommand("SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND TABLE_NAME = 'project_user_permissions' AND CONSTRAINT_NAME = 'fk-user_perm-project_user'")->queryScalar() > 0;
+        $membershipFkExists = (int)$this->db->createCommand("SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = current_schema() AND TABLE_NAME = 'project_user_permissions' AND CONSTRAINT_NAME = 'fk-user_perm-project_user'")->queryScalar() > 0;
         if ($membershipFkExists) {
             $this->dropForeignKey('fk-user_perm-project_user', '{{%project_user_permissions}}');
         }

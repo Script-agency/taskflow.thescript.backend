@@ -1,0 +1,20 @@
+{
+  "name": "example-python",
+  "version": "1.0.0",
+  "description": "Пример расширения",
+  "language": "python",
+  "entrypoint": "main.py",
+  "port": 8081,
+  "contractVersion": "1.0",
+  "endpoints": {
+    "api": "/api/ext/example-python",
+    "health": "/health",
+    "events": "/__events"
+  },
+  "subscribedEvents": [
+    "TaskCreatedEvent"
+  ],
+  "permissions": {
+    "readTasks": true
+  }
+}

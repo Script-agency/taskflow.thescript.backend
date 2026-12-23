@@ -23,7 +23,7 @@ class m260317_174252_create_project_table extends Migration
             'owner_id' => $this->integer()->notNull(),
             'settings' => $this->json()->null(),
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         $this->createIndex('idx-project-owner_id', '{{%project}}', 'owner_id');

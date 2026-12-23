@@ -16,7 +16,7 @@ class m260401_000002_create_company_member_table extends Migration
         $this->createTable('{{%company_member}}', [
             'company_id' => $this->integer()->notNull(),
             'user_id' => $this->integer()->notNull(),
-            'role' => "ENUM('owner','admin','member') NOT NULL DEFAULT 'member'",
+            'role' => "VARCHAR(32) NOT NULL DEFAULT 'member' CHECK (role IN ('owner','admin','member'))",
             'invited_by' => $this->integer()->null(),
             'invited_at' => $this->timestamp()->null(),
             'accepted_at' => $this->timestamp()->null(),

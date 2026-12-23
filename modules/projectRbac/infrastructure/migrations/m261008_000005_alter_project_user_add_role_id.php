@@ -29,7 +29,7 @@ class m261008_000005_alter_project_user_add_role_id extends Migration
             INSERT INTO {{%project_roles}}
                 (project_id, name, slug, rank, is_system, is_preset, created_at, updated_at)
             SELECT
-                p.id, 'Admin', 'admin', 100, 1, 0, NOW(), NOW()
+                p.id, 'Admin', 'admin', 100, TRUE, FALSE, NOW(), NOW()
             FROM {{%project}} p
             WHERE NOT EXISTS (
                 SELECT 1 FROM {{%project_roles}} pr
@@ -42,7 +42,7 @@ class m261008_000005_alter_project_user_add_role_id extends Migration
             INSERT INTO {{%project_roles}}
                 (project_id, name, slug, rank, is_system, is_preset, created_at, updated_at)
             SELECT
-                p.id, 'Member', 'member', 10, 1, 0, NOW(), NOW()
+                p.id, 'Member', 'member', 10, TRUE, FALSE, NOW(), NOW()
             FROM {{%project}} p
             WHERE NOT EXISTS (
                 SELECT 1 FROM {{%project_roles}} pr
@@ -53,30 +53,29 @@ class m261008_000005_alter_project_user_add_role_id extends Migration
         // 4. Migrate existing role (varchar) → role_id (FK) by matching slug
         $this->execute("
             UPDATE {{%project_user}} pu
-            JOIN {{%project_roles}} pr
-                ON pr.project_id = pu.project_id
-                AND pr.slug = pu.role
-            SET pu.role_id = pr.id
-            WHERE pu.role_id IS NULL
+            SET role_id = pr.id
+            FROM {{%project_roles}} pr
+            WHERE pr.project_id = pu.project_id AND pr.slug = pu.role
+              AND pu.role_id IS NULL
         ");
 
         // 5. Fallback: any leftover NULL role_id → assign to 'member' role
         $this->execute("
             UPDATE {{%project_user}} pu
-            JOIN {{%project_roles}} pr
-                ON pr.project_id = pu.project_id
-                AND pr.slug = 'member'
-            SET pu.role_id = pr.id
-            WHERE pu.role_id IS NULL
+            SET role_id = pr.id
+            FROM {{%project_roles}} pr
+            WHERE pr.project_id = pu.project_id AND pr.slug = 'member'
+              AND pu.role_id IS NULL
         ");
 
         // 5a. The project owner must always have the project-local admin role,
         // regardless of the legacy role string stored before local RBAC.
         $this->execute("
             UPDATE {{%project_user}} pu
-            JOIN {{%project}} p ON p.id = pu.project_id AND p.owner_id = pu.user_id
-            JOIN {{%project_roles}} pr ON pr.project_id = pu.project_id AND pr.slug = 'admin'
-            SET pu.role_id = pr.id
+            SET role_id = pr.id
+            FROM {{%project}} p, {{%project_roles}} pr
+            WHERE p.id = pu.project_id AND p.owner_id = pu.user_id
+              AND pr.project_id = pu.project_id AND pr.slug = 'admin'
         ");
 
         // 6. Add foreign key constraint

@@ -24,7 +24,7 @@ class m260317_095225_create_board_columns_table extends Migration
             'color' => $this->string(20)->null(),
             'workflow_id' => $this->integer()->null(),
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         $this->createIndex('idx-board_columns-board_id', '{{%board_columns}}', 'board_id');

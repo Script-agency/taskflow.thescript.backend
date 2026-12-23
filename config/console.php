@@ -7,10 +7,12 @@ use yii\symfonymailer\Mailer;
 $params                 = require __DIR__ . '/params.php';
 $db                     = require __DIR__ . '/db.php';
 $migrationNamespaces    = require __DIR__ . '/migration_namespaces.php';
+$modules                = require __DIR__ . '/modules.php';
 $diConfigs          = [
     __DIR__ . '/../modules/projects/config/di.php',
     __DIR__ . '/../modules/tasks/config/di.php',
     __DIR__ . '/../modules/projectRbac/config/di.php',
+    __DIR__ . '/../modules/extensions/config/di.php',
 ];
 
 require __DIR__ . '/container.php';
@@ -24,7 +26,12 @@ foreach ($diConfigs as $diConfig) {
 $config = [
     'id' => $_ENV['APP_NAME'].'-console',
     'basePath' => dirname(__DIR__),
-    'bootstrap' => ['log'],
+    'bootstrap' => ['log', 'extensions'],
+    'modules' => [
+        'extensions' => array_merge($modules['extensions'], [
+            'controllerNamespace' => 'modules\\extensions\\presentation\\console',
+        ]),
+    ],
     'controllerNamespace' => 'app\commands',
     'aliases' => [
         '@bower'    => '@vendor/bower-asset',

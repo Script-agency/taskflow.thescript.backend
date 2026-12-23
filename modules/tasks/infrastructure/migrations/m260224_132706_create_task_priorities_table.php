@@ -22,7 +22,7 @@ class m260224_132706_create_task_priorities_table extends Migration
             'label' => $this->string(50)->notNull(),
             'color' => $this->string(20),
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         $priorities = [

@@ -232,7 +232,7 @@ class DbProjectRoleRepository implements IProjectRoleRepository
             'INSERT INTO {{%project_user_permissions}} '
             . '(project_id, user_id, permission_code, is_granted, created_by, updated_by, created_at, updated_at) '
             . 'VALUES (:projectId, :userId, :permissionCode, :isGranted, :createdBy, :updatedBy, :createdAt, :updatedAt) '
-            . 'ON DUPLICATE KEY UPDATE is_granted = VALUES(is_granted), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)',
+            . 'ON CONFLICT (project_id, user_id, permission_code) DO UPDATE SET is_granted = EXCLUDED.is_granted, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at',
             [
                 ':projectId' => $projectId,
                 ':userId' => $userId,

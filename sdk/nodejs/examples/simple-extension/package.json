@@ -1,0 +1,14 @@
+{
+  "name": "simple-extension",
+  "private": true,
+  "scripts": {
+    "start": "tsx server.ts"
+  },
+  "dependencies": {
+    "express": "^4.19.0",
+    "taskflow-ext": "file:../.."
+  },
+  "devDependencies": {
+    "tsx": "^4.7.0"
+  }
+}

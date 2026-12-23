@@ -1,18 +1,12 @@
-class TaskflowSDKError(Exception):
-    """Base exception for TASKFLOW SDK errors."""
+class TaskflowError(Exception):
+    """Базовая ошибка SDK."""
 
-class AuthenticationError(TaskflowSDKError):
-    """Invalid or missing extension token."""
 
-class APIError(TaskflowSDKError):
-    """Error returned by TASKFLOW API."""
+class UnauthorizedError(TaskflowError):
+    """Неверный X-Extension-Token."""
 
-    def __init__(self, message: str, status_code: int = None):
-        super().__init__(message)
-        self.status_code = status_code
 
-class ConnectionError(TaskflowSDKError):
-    """Unable to connect to TASKFLOW CRM."""
-
-class ValidationError(TaskflowSDKError):
-    """Invalid event or request data."""
+class ApiError(TaskflowError):
+    def __init__(self, status: int, body: str):
+        super().__init__(f"Core API вернул {status}: {body[:200]}")
+        self.status = status

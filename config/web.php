@@ -19,13 +19,14 @@ $diConfigs          = [
     __DIR__ . '/../modules/tasks/config/di.php',
     __DIR__ . '/../modules/feedback/config/di.php',
     __DIR__ . '/../modules/projectRbac/config/di.php',
+    __DIR__ . '/../modules/extensions/config/di.php',
 ];
 
 $config = [
     'id' => $_ENV['APP_NAME'],
     'basePath' => dirname(__DIR__),
     'controllerNamespace' => 'core\presentation\controller',
-    'bootstrap' => ['log'],
+    'bootstrap' => ['log', 'extensions'],
     'aliases' => [
         '@bower'    => '@vendor/bower-asset',
         '@npm'      => '@vendor/npm-asset',
@@ -103,6 +104,7 @@ $config = [
                 require __DIR__ . '/../modules/company/config/routing.php',
                 require __DIR__ . '/../modules/projectRbac/config/routing.php',
                 require __DIR__ . '/../modules/passport/proxy/config/routing.php',
+                require __DIR__ . '/../modules/extensions/config/routing.php',
                 [
                     // Role
                     'GET roles'                     => 'role/index',

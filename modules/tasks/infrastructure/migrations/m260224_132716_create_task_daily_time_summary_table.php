@@ -22,7 +22,7 @@ class m260224_132716_create_task_daily_time_summary_table extends Migration
             'user_id' => $this->integer()->notNull(),
             'date' => $this->date()->notNull(),
             'total_duration' => $this->integer()->notNull()->defaultValue(0),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         $this->addForeignKey(

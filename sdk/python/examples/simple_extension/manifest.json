@@ -1,0 +1,20 @@
+{
+  "name": "simple-extension",
+  "version": "1.0.0",
+  "description": "Пример расширения",
+  "language": "python",
+  "entrypoint": "main.py",
+  "port": 8083,
+  "contractVersion": "1.0",
+  "endpoints": {
+    "api": "/api/ext/simple-extension",
+    "health": "/health",
+    "events": "/__events"
+  },
+  "subscribedEvents": [
+    "TaskCreatedEvent"
+  ],
+  "permissions": {
+    "readTasks": true
+  }
+}

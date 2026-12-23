@@ -21,7 +21,7 @@ class m261008_000001_create_project_permission_codes_table extends Migration
             'group' => $this->string(50)->notNull(),
             'description' => $this->string(255)->null(),
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'PRIMARY KEY(`code`)',
+            'PRIMARY KEY(code)',
         ]);
 
         $this->seedPermissions();

@@ -19,13 +19,13 @@ class m260226_164536_create_stickers_table extends Migration
         $this->createTable('{{%stickers}}', [
             'id' => $this->primaryKey(),
             'name' => $this->string(100)->notNull(),
-            'type' => "ENUM('system', 'user') NOT NULL",
+            'type' => "VARCHAR(32) NOT NULL CHECK (type IN ('system', 'user'))",
             'project_id' => $this->integer()->null(),
             'data' => $this->json()->null(),
             'color' => $this->string(20)->null(),
             'created_by' => $this->integer()->notNull(),
             'created_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
-            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'),
+            'updated_at' => $this->timestamp()->defaultExpression('CURRENT_TIMESTAMP'),
         ]);
 
         $this->createIndex('idx-stickers-name', '{{%stickers}}', 'name');

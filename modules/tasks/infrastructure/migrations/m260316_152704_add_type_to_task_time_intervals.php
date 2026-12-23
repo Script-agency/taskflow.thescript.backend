@@ -13,7 +13,7 @@ class m260316_152704_add_type_to_task_time_intervals extends Migration
      */
     public function safeUp()
     {
-        $this->addColumn('{{%task_time_intervals}}', 'type', "ENUM('timer','plan') NOT NULL DEFAULT 'plan'");
+        $this->addColumn('{{%task_time_intervals}}', 'type', "VARCHAR(32) NOT NULL DEFAULT 'plan' CHECK (type IN ('timer','plan'))");
         $this->createIndex('idx-task_time_intervals-type', '{{%task_time_intervals}}', 'type');
     }
 
